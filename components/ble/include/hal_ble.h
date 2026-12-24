@@ -86,6 +86,14 @@ bool is_ble_ready(void);
  */
 struct esp_hidd_dev_s* ble_get_hid_dev(void);
 
+/** @brief Whether the BLE HID stack is ready and an active host is connected
+ *
+ * Serialized with BLE lifecycle/route changes. Fails closed (false) if the
+ * BLE HID lock is unavailable, the stack is not ready, there is no HID device,
+ * or esp_hidd_dev_connected() reports no active connection.
+ */
+bool ble_hid_host_connected(void);
+
 /** @brief Send a packed mouse report synchronously to the active BLE route
  *
  * The report uses HID report ID 2 (`REPORT_ID_MOUSE`). Delivery is serialized

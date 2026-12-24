@@ -8,6 +8,7 @@ idf_component_register(SRCS "lcd_hardware.c"
                               "keyboard_gui_nonleaf_menu.c"
                               "keyboard_gui_about.c"
                               "keyboard_gui_snake.c"
+                              "keyboard_gui_passwords.c"
                               "icons/keyboard_icon.c"
                               "icons/bluetooth_icon.c"
                               "icons/wifi_icon.c"
@@ -38,4 +39,4 @@ idf_component_register(SRCS "lcd_hardware.c"
                        INCLUDE_DIRS "include"
                        PRIV_INCLUDE_DIRS "private_include"
                        REQUIRES esp_lcd esp_driver_gpio esp_driver_spi esp_lvgl_port
-                       PRIV_REQUIRES driver drv_loop keymap ble control miscs)
+                       PRIV_REQUIRES driver drv_loop keymap ble control miscs password_manager freertos)

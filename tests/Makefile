@@ -4,6 +4,7 @@ INCLUDES = -I../components/ble/include -I../components/control/include
 TMK_COMMON_INC = -I../components/tmk_core/common
 BLE_POLICY_SRC = ../components/ble/ble_recovery_policy.c
 BOOT_GATE_POLICY_SRC = ../components/control/boot_gate_policy.c
+REPORT_TARGET_POLICY_SRC = ../components/control/report_target_policy.c
 MOUSE_REPORT_SRC = ../components/tmk_core/common/mouse_report.c
 MOUSEKEY_SRC = ../components/tmk_core/common/mousekey.c
 MOUSE_SESSION_SRC = ../components/tmk_core/common/mouse_session.c
@@ -11,6 +12,27 @@ MOUSE_MODE_SRC = ../components/tmk_core/common/mouse_mode.c
 ACTION_SRC = ../components/tmk_core/common/action.c
 ACTION_LAYER_SRC = ../components/tmk_core/common/action_layer.c
 KEY_DEF_SRC = ../components/keymap/key_definitions.c
+PASSWORD_POLICY_SRC = ../components/password_manager/password_policy.c
+PASSWORD_VAULT_SRC = ../components/password_manager/password_vault.c
+PASSWORD_CRYPTO_SRC = ../components/password_manager/password_crypto_mbedtls.c
+PASSWORD_INCLUDES = -I../components/password_manager/include
+# Host crypto test: require mbedTLS sources shipped with ESP-IDF and fail
+# loudly if they cannot be resolved (never silently skip crypto coverage).
+MBEDTLS_HOST_DIR ?= $(firstword $(wildcard $(IDF_PATH)/components/mbedtls/mbedtls \
+                    $(HOME)/esp/esp-idf-paul356/components/mbedtls/mbedtls \
+                    $(HOME)/esp/esp-idf*/components/mbedtls/mbedtls \
+                    /opt/esp/idf/components/mbedtls/mbedtls))
+MBEDTLS_HOST_SRCS = \
+    $(MBEDTLS_HOST_DIR)/library/aes.c \
+    $(MBEDTLS_HOST_DIR)/library/cipher.c \
+    $(MBEDTLS_HOST_DIR)/library/cipher_wrap.c \
+    $(MBEDTLS_HOST_DIR)/library/gcm.c \
+    $(MBEDTLS_HOST_DIR)/library/md.c \
+    $(MBEDTLS_HOST_DIR)/library/pkcs5.c \
+    $(MBEDTLS_HOST_DIR)/library/sha256.c \
+    $(MBEDTLS_HOST_DIR)/library/constant_time.c \
+    $(MBEDTLS_HOST_DIR)/library/platform_util.c \
+    $(MBEDTLS_HOST_DIR)/library/platform.c
 KEY_DEF_INCLUDES = -Istubs -I../components/keymap/include -I../components/quantum \
                    -I../components/tmk_core/common -I../components/display/include
 ACTION_INCLUDES = -Istubs -I../components/keymap/include -I../components/quantum \
@@ -19,10 +41,20 @@ ACTION_INCLUDES = -Istubs -I../components/keymap/include -I../components/quantum
 ACTION_CFLAGS = $(CFLAGS) -Wno-unused-parameter -Wno-type-limits \
                 -DMOUSEKEY_ENABLE -DNO_ACTION_TAPPING -DNO_ACTION_ONESHOT \
                 -DNO_PRINT -DNO_DEBUG -ffunction-sections -fdata-sections
-TEST_BINS = test_ble_recovery_policy test_boot_gate_policy \
-            test_mouse_report test_mousekey test_key_definitions test_mouse_actions
+TEST_BINS = test_ble_recovery_policy test_boot_gate_policy test_report_target_policy \
+            test_password_layout \
+            test_mouse_report test_mousekey test_key_definitions test_mouse_actions \
+            test_password_manager
+MBEDTLS_HOST_OK := $(and $(MBEDTLS_HOST_DIR),$(wildcard $(MBEDTLS_HOST_DIR)/include/mbedtls/gcm.h),$(wildcard $(MBEDTLS_HOST_DIR)/library/gcm.c))
+ifeq ($(MBEDTLS_HOST_OK),)
+TEST_BINS += test_password_crypto_unavailable
+CRYPTO_TEST_CMD = ./test_password_crypto_unavailable
+else
+TEST_BINS += test_password_crypto
+CRYPTO_TEST_CMD = ./test_password_crypto
+endif
 
-.PHONY: all test check clean
+.PHONY: all test check clean test_password_crypto_unavailable
 
 all: $(TEST_BINS)
 
@@ -31,6 +63,14 @@ test_ble_recovery_policy: test_ble_recovery_policy.c $(BLE_POLICY_SRC) ../compon
 
 test_boot_gate_policy: test_boot_gate_policy.c $(BOOT_GATE_POLICY_SRC) ../components/control/include/boot_gate_policy.h
 	$(CC) $(CFLAGS) $(INCLUDES) $(BOOT_GATE_POLICY_SRC) test_boot_gate_policy.c -o $@
+
+test_report_target_policy: test_report_target_policy.c $(REPORT_TARGET_POLICY_SRC) \
+                           ../components/control/include/report_target_policy.h
+	$(CC) $(CFLAGS) $(INCLUDES) $(REPORT_TARGET_POLICY_SRC) test_report_target_policy.c -o $@
+
+test_password_layout: test_password_layout.c ../components/display/include/password_layout.h \
+                      ../components/display/include/display_hardware_info.h
+	$(CC) $(CFLAGS) -I../components/display/include test_password_layout.c -o $@
 
 test_mouse_report: test_mouse_report.c $(MOUSE_REPORT_SRC) ../components/tmk_core/common/mouse_report.h
 	$(CC) $(CFLAGS) $(TMK_COMMON_INC) $(MOUSE_REPORT_SRC) test_mouse_report.c -o $@
@@ -47,16 +87,38 @@ test_mouse_actions: test_mouse_actions.c $(ACTION_SRC) $(ACTION_LAYER_SRC) $(MOU
 		$(MOUSEKEY_SRC) $(MOUSE_REPORT_SRC) $(MOUSE_MODE_SRC) $(MOUSE_SESSION_SRC) \
 		test_mouse_actions.c -Wl,--gc-sections -o $@
 
+test_password_manager: test_password_manager.c $(PASSWORD_POLICY_SRC) $(PASSWORD_VAULT_SRC) \
+                      ../components/password_manager/include/password_policy.h \
+                      ../components/password_manager/include/password_vault.h
+	$(CC) $(CFLAGS) $(PASSWORD_INCLUDES) $(PASSWORD_POLICY_SRC) $(PASSWORD_VAULT_SRC) \
+		test_password_manager.c -o $@
+
+test_password_crypto: test_password_crypto.c $(PASSWORD_POLICY_SRC) $(PASSWORD_VAULT_SRC) \
+                      $(PASSWORD_CRYPTO_SRC) mbedtls_host_config.h
+	$(CC) $(CFLAGS) -Wno-unused-function -DMBEDTLS_CONFIG_FILE='"mbedtls_host_config.h"' \
+		-I. $(PASSWORD_INCLUDES) -I$(MBEDTLS_HOST_DIR)/include \
+		$(PASSWORD_POLICY_SRC) $(PASSWORD_VAULT_SRC) $(PASSWORD_CRYPTO_SRC) \
+		$(MBEDTLS_HOST_SRCS) test_password_crypto.c -o $@
+
 test: $(TEST_BINS) check
 	./test_ble_recovery_policy
 	./test_boot_gate_policy
+	./test_report_target_policy
+	./test_password_layout
 	./test_mouse_report
 	./test_mousekey
 	./test_key_definitions
 	./test_mouse_actions
+	./test_password_manager
+	$(CRYPTO_TEST_CMD)
 
 check:
 	@python3 check_static.py ..
 
+test_password_crypto_unavailable:
+	@echo "ERROR: mbedTLS host sources not found under MBEDTLS_HOST_DIR='$(MBEDTLS_HOST_DIR)'." >&2
+	@echo "Set MBEDTLS_HOST_DIR to ESP-IDF's components/mbedtls/mbedtls (with include/mbedtls/gcm.h and library/gcm.c)." >&2
+	@exit 1
+
 clean:
-	rm -f $(TEST_BINS)
+	rm -f $(TEST_BINS) test_password_crypto

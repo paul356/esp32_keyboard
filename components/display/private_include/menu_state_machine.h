@@ -67,6 +67,11 @@ void menu_navigate_to(struct menu_item *target);
 bool menu_state_process_event(input_event_e event, unsigned char ch);
 
 /**
+ * @brief Refresh menu activity timestamp (used when async work completes)
+ */
+void menu_state_touch_activity(void);
+
+/**
  * @brief Get current timeout in ms
  */
 uint32_t menu_state_get_timeout_ms(void);

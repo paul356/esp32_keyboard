@@ -26,6 +26,7 @@ Merge requests are welcome. If you have advice or a feature request, please open
 - Web server for keyboard status and keymap management
 - Function keys: `info`, `intro`, `hotspot`, `toggle_nkro`, `clear_bonds`, `toggle_broadcast`
 - Mouse emulation over USB and BLE: cursor movement with acceleration, left/right click
+- Secure on-device password manager: local-password protected encrypted passwords with plaintext name metadata in NVS, typed to the active USB/BLE report target
 - Open-source firmware with deep customization support
 
 ### LCD Interface
@@ -43,9 +44,14 @@ The keyboard has an LCD in the upper-right corner. By default it shows the **inp
 ├── WiFi Settings
 │   ├── Enable / Disable WiFi
 │   └── WiFi Configuration
-└── LED Settings
-    ├── Enable / Disable LED
-    └── LED Mode Selection
+├── LED Settings
+│   ├── Enable / Disable LED
+│   └── LED Mode Selection
+└── Passwords
+    ├── Add Password
+    ├── List Passwords
+    ├── Input Password
+    └── Delete Password
 ```
 
 Navigate the menu by rotating the knob (left/right) to move between items, pressing **Enter** to select, and pressing **Esc** to go back. The keyboard captures all key input while the menu is active; press **Esc** repeatedly or wait 5 seconds to return to the input info screen.
@@ -93,6 +99,36 @@ Macros can contain special characters. Users can put ALT, SHFIT, CTRL, ENTER, ES
 | `\rgui(...)` | Hold Right GUI while sending `...` |
 
 Sequences can be nested, e.g. `\lctrl(\lalt(\d))` for Ctrl+Alt+Delete.
+
+### Password Manager
+
+The **Passwords** menu keeps website passwords encrypted on the keyboard and types them into the active host after local authentication. Names are plaintext non-secret metadata (like `gopass list`) and are visible in the list without the local password; passwords stay encrypted and are never shown. Nothing is sent to the host until a password is explicitly unlocked and selected.
+
+#### Menu flow
+- **Add Password** — On first use, set a local password (8–64 printable ASCII characters, no spaces) and enter it twice; both entries are masked. On later adds, enter the local password first. Then enter a memorable name (1–24 printable ASCII characters), choose **Generate** (default) or **Manual** with the Left/Right keys, and press Enter.
+  - Generate creates a 16-character password from the ESP32 CSPRNG (`esp_fill_random`) using upper-case, lower-case, digits and symbols.
+  - Manual accepts 8–64 printable ASCII characters without spaces.
+  - The record is saved under the lowest free numeric ID from 1 to 99; the screen confirms the assigned ID and name.
+- **List Passwords** — No local password is required. The keyboard reads saved plaintext name metadata directly from NVS and shows a scrollable list of `ID name` entries (three rows fit the 284x76 panel with title and page footer; Up/Down or Left/Right scrolls). Passwords are not decrypted or displayed. Names are cleared from RAM on exit or timeout. A structurally valid record whose plaintext name was tampered will display that tampered name here because names are not authenticated until password decryption; truncated or structurally invalid records fail parsing and show an error instead of partial/garbage data.
+- **Input Password** — Enter the numeric password ID (1–99) first. An unknown ID shows an error and does not prompt for the local password or output anything. Then enter the local password (masked). A wrong password shows an error and applies the lockout policy; nothing is output. On success only the password ciphertext is decrypted and validated; the selected HID report target's readiness is checked before typing, and if it is not ready an error is shown instead of "Typed". Typing runs on a dedicated output worker task while the driver loop keeps draining BLE/Broadcast report events; the screen shows `Typing...`, ignores menu keys, and only shows a success confirmation after the worker completes successfully. The password is copied to worker-owned memory, typed to the currently active HID report target (USB, BLE or Broadcast, without changing the Report Target), and wiped from RAM; failure or mid-typing disconnect is shown as an error. Before accepting the job and again at output start/end, readiness mirrors actual routing: USB requires USB stack readiness for USB/Broadcast targets or the legacy fallback when BLE is disabled; BLE requires BLE enabled, stack ready and an active connected HID host for BLE/Broadcast targets. A BLE target with BLE enabled but no connected host is reported not ready and does not fall back to USB. On the output-worker path, USB endpoint waits/retries are bounded to 100 ms per report; USB loss or timeout aborts the job, wipes the password, shows `Typing failed`, and releases the single-flight output job so the next Input works. Normal keyboard reporting keeps its original wait behavior.
+- **Delete Password** — Enter the local password, enter the ID to delete, then confirm with Enter (`Yes`) or cancel with Backspace (`No`). Only that record is erased.
+- **Esc** cancels the current screen and wipes secrets; the normal 5-second menu timeout also returns to the input info screen and wipes secrets. While the menu is active, keyboard text entry is consumed by the menu and is never forwarded to the host; password and local-password fields are always shown as `*`.
+
+#### Crypto and storage model
+- All vault data lives in a dedicated NVS namespace `pwvault` (`meta` for vault metadata and `r01`–`r99` for records). No plaintext password or local password is ever written to NVS; password names are deliberately stored as plaintext metadata.
+- **Metadata** contains a random 16-byte salt, a PBKDF2 iteration count (20,000 by default), and a random 32-byte vault key wrapped with AES-256-GCM. The key-encryption key is derived from the local password with PBKDF2-HMAC-SHA256; a wrong local password fails the GCM authentication of the wrapped key.
+- **Records** (format v2) store the name as plaintext metadata in the record header and encrypt only the password bytes with AES-256-GCM under the vault key using a fresh random 12-byte nonce for every save. The entire header (magic, format version, record ID, name length and name bytes) is bound as GCM additional authenticated data (AAD). Plaintext names are not authenticated until password decryption: a structurally valid tampered name is shown in the locked list (metadata-only reads), while decrypting the password fails the GCM AAD check closed with no plaintext output. Truncated or structurally invalid blobs fail parsing and are reported as errors; the stored blob contains only the header, nonce, password ciphertext and tag.
+- All random bytes (salt, vault key, record nonces and generated passwords) come from `esp_fill_random`; there is no ECB mode, static IV or plaintext fallback. The encryption uses ESP-IDF's mbedTLS (PBKDF2-HMAC-SHA256 and AES-256-GCM).
+- **Lockout (v1)** — After 5 consecutive failed local-password attempts, local-password entry is locked for 60 seconds. After the lock expires, each further failure doubles the lock duration (120 s, 240 s, … capped at 3600 s). A successful unlock resets the failure counter and lock. Attempts while locked are rejected without running PBKDF2/decryption. Lockout state is kept in RAM only and resets on reboot.
+- Metadata/records have magic and version fields; truncated or structurally invalid records fail parsing and are reported as an error. Password decryption authenticates the full record header and name as GCM AAD and fails closed on name/header tamper. Records and metadata persist in NVS across reboots. Listing reads plaintext names while locked; password decrypt and delete require an unlocked vault.
+
+#### Limitations and assumptions
+- This feature does **not** enable flash encryption, NVS encryption or eFuse security changes. Names are plaintext metadata and reveal site/credential labels on an NVS dump; only password ciphertext is protected by vault encryption. An attacker with physical access to the flash can copy the NVS contents and attempt an offline guessing attack against the local password (PBKDF2 20,000 iterations is not hardware-bound).
+- The lockout counter/time is RAM-only because the device has no reliable battery-backed wall clock; a reboot clears the lockout.
+- A forgotten local password cannot be recovered: the wrapped vault key is intentionally unrecoverable. There is no reset UI in v1; erasing only the `pwvault` NVS namespace would remove the vault without touching unrelated NVS data.
+- v1 provides Add, List, Input and Delete only. Setup happens on the first Add; changing the local password, renaming/editing records and import/export are out of scope.
+- Limits: name 1–24 printable ASCII characters (0x20–0x7E, space allowed); password and local password 8–64 printable ASCII characters without spaces (0x21–0x7E). Manual entry can type the printable ASCII characters reachable from the keyboard menu's US keymap. Generated passwords are 16 characters by default.
+- Typing uses the existing HID report path and the currently selected Report Target; the host keyboard layout must match the typed characters. Output is verified only after local-password authentication and record decryption succeed. Readiness mirrors actual routing: USB requires `tud_ready()` for target USB or Broadcast, or the legacy USB fallback when BLE is disabled; BLE requires BLE enabled, `is_ble_ready()` and an active connected HID host (`ble_hid_host_connected()`, based on `esp_hidd_dev_connected()`) for target BLE or Broadcast. A disconnected BLE target with BLE enabled is not ready even if USB is ready. On the async output worker, USB endpoint wait/retry is bounded to 100 ms per report and aborts on USB loss/timeout; normal keyboard report waits remain unchanged. Mid-typing loss is caught by the bounded abort or a post-check; there is no per-report acknowledgement and an already accepted report is not retracted.
 
 ### Mouse Emulation
 
