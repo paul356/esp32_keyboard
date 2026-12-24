@@ -22,6 +22,8 @@
  * @brief This file is a wrapper for the BLE-HID example of Espressif.
  */
 #include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "hal_ble.h"
 #include "esp_hidd.h"
 #include "esp_check.h"
@@ -40,17 +42,171 @@
 #define NVS_NAMESPACE "ble_device"
 
 #define REPORT_ID_KEYBOARD 0x1
+#define REPORT_ID_MOUSE 0x2
+#define BLE_MOUSE_MAP_INDEX 2
 #define REPORT_LEN 8
 
 uint8_t battery_report[1] = { 0 };
 uint8_t key_report[REPORT_LEN] = { 0 };
 
 static esp_hidd_dev_t* hid_dev;
-static bool ble_ready = false;
+static volatile bool ble_ready = false;
+static bool s_ble_deinit_in_progress = false;
+static SemaphoreHandle_t s_ble_hid_mutex = NULL;
+static portMUX_TYPE s_ble_hid_mutex_init = portMUX_INITIALIZER_UNLOCKED;
+
+void ble_hid_lock_init(void)
+{
+    if (s_ble_hid_mutex != NULL) {
+        return;
+    }
+
+    SemaphoreHandle_t mutex = xSemaphoreCreateRecursiveMutex();
+    if (mutex == NULL) {
+        return;
+    }
+
+    taskENTER_CRITICAL(&s_ble_hid_mutex_init);
+    if (s_ble_hid_mutex == NULL) {
+        s_ble_hid_mutex = mutex;
+        mutex = NULL;
+    }
+    taskEXIT_CRITICAL(&s_ble_hid_mutex_init);
+
+    if (mutex != NULL) {
+        vSemaphoreDelete(mutex);
+    }
+}
+
+bool ble_hid_lock(void)
+{
+    if (s_ble_hid_mutex == NULL) {
+        return false;
+    }
+    xSemaphoreTakeRecursive(s_ble_hid_mutex, portMAX_DELAY);
+    return true;
+}
+
+void ble_hid_unlock(void)
+{
+    if (s_ble_hid_mutex != NULL) {
+        xSemaphoreGiveRecursive(s_ble_hid_mutex);
+    }
+}
 
 // Make hid_dev accessible to other BLE modules
 esp_hidd_dev_t* ble_get_hid_dev(void) {
     return hid_dev;
+}
+
+static bool ble_hid_begin_deinit(void)
+{
+    if (!ble_hid_lock()) {
+        return false;
+    }
+    if (!ble_ready || s_ble_deinit_in_progress) {
+        ble_hid_unlock();
+        return false;
+    }
+
+    ble_ready = false;
+    s_ble_deinit_in_progress = true;
+    ble_hid_unlock();
+    return true;
+}
+
+esp_err_t ble_hid_send_mouse_report(const uint8_t* report_data, size_t report_len)
+{
+    if (report_data == NULL || report_len != MOUSE_REPORT_LEN) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!ble_hid_lock()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
+    if (ble_ready && hid_dev != NULL && esp_hidd_dev_connected(hid_dev)) {
+        uint8_t report[MOUSE_REPORT_LEN];
+        memcpy(report, report_data, sizeof(report));
+        ret = esp_hidd_dev_input_set(hid_dev, BLE_MOUSE_MAP_INDEX, REPORT_ID_MOUSE, report, sizeof(report));
+    }
+
+    ble_hid_unlock();
+    return ret;
+}
+
+esp_err_t ble_hid_set_active_connection(uint16_t conn_id)
+{
+    if (!ble_hid_lock()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
+    if (ble_ready && hid_dev != NULL) {
+        ret = esp_hidd_dev_set_active_conn(hid_dev, conn_id);
+    }
+    ble_hid_unlock();
+    return ret;
+}
+
+esp_err_t ble_hid_get_active_connection(uint16_t* conn_id)
+{
+    if (conn_id == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!ble_hid_lock()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
+    if (ble_ready && hid_dev != NULL) {
+        ret = esp_hidd_dev_get_active_conn(hid_dev, conn_id);
+    }
+    ble_hid_unlock();
+    return ret;
+}
+
+esp_err_t ble_hid_is_broadcast_mode(bool* enabled)
+{
+    if (enabled == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!ble_hid_lock()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
+    if (ble_ready && hid_dev != NULL) {
+        ret = esp_hidd_dev_is_broadcast_mode(hid_dev, enabled);
+    }
+    ble_hid_unlock();
+    return ret;
+}
+
+esp_err_t ble_hid_set_broadcast_mode(bool enabled)
+{
+    if (!ble_hid_lock()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
+    if (ble_ready && hid_dev != NULL) {
+        ret = esp_hidd_dev_set_broadcast_mode(hid_dev, enabled);
+    }
+    ble_hid_unlock();
+    return ret;
+}
+
+esp_err_t ble_hid_get_connections(esp_hidd_conn_info_t* conn_list, size_t max_count, size_t* count)
+{
+    if (conn_list == NULL || count == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!ble_hid_lock()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
+    if (ble_ready && hid_dev != NULL) {
+        ret = esp_hidd_dev_get_connections(hid_dev, conn_list, max_count, count);
+    }
+    ble_hid_unlock();
+    return ret;
 }
 
 static esp_hid_raw_report_map_t report_maps[HID_REPORT_DESC_MAX_NUM];
@@ -139,13 +295,18 @@ esp_err_t ble_get_connection_count(uint32_t *count)
     }
     *count = 0;
 
+    if (!ble_hid_lock()) {
+        return ESP_ERR_INVALID_STATE;
+    }
     if (!ble_ready || hid_dev == NULL) {
+        ble_hid_unlock();
         return ESP_ERR_INVALID_STATE;
     }
 
     esp_hidd_conn_info_t connections[4];
     size_t connected = 0;
     esp_err_t ret = esp_hidd_dev_get_connections(hid_dev, connections, 4, &connected);
+    ble_hid_unlock();
     if (ret != ESP_OK) {
         return ret;
     }
@@ -164,13 +325,18 @@ esp_err_t ble_set_adv_speed(bool slow)
 
 esp_err_t ble_update_conn_params(bool fast)
 {
+    if (!ble_hid_lock()) {
+        return ESP_ERR_INVALID_STATE;
+    }
     if (!ble_ready || hid_dev == NULL) {
+        ble_hid_unlock();
         return ESP_ERR_INVALID_STATE;
     }
 
     esp_hidd_conn_info_t connections[4];
     size_t count = 0;
     esp_err_t ret = esp_hidd_dev_get_connections(hid_dev, connections, 4, &count);
+    ble_hid_unlock();
     if (ret != ESP_OK || count == 0) {
         return ret;
     }
@@ -268,23 +434,40 @@ static esp_err_t init_bt_controller(uint8_t mode)
  * @see hid_ble */
 esp_err_t init_ble_device(const char *adv_name)
 {
+    ble_hid_lock_init();
+    if (!ble_hid_lock()) {
+        return ESP_ERR_NO_MEM;
+    }
+
     if (ble_ready) {
         ESP_LOGW(TAG, "BLE already initialized");
+        ble_hid_unlock();
         return ESP_OK;
+    }
+    if (s_ble_deinit_in_progress) {
+        ESP_LOGW(TAG, "BLE deinitialization in progress");
+        ble_hid_unlock();
+        return ESP_ERR_INVALID_STATE;
     }
 
     ESP_LOGI(TAG, "setting hid gap, mode:%d", ESP_BT_MODE_BLE);
     esp_err_t ret = init_bt_controller(ESP_BT_MODE_BLE);
-    ESP_ERROR_CHECK( ret );
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "init_bt_controller failed: %d", ret);
+        ble_hid_unlock();
+        return ret;
+    }
 
     if ((ret = esp_ble_gap_register_callback(ble_gap_event_handler)) != ESP_OK) {
         ESP_LOGE(TAG, "esp_ble_gap_register_callback failed: %d", ret);
+        ble_hid_unlock();
         return ret;
     }
 
     // Register our intermediary GATTS event handler instead of ESP-IDF's handler directly
     if ((ret = esp_ble_gatts_register_callback(top_gatts_event_handler)) != ESP_OK) {
         ESP_LOGE(TAG, "GATTS register callback failed: %d", ret);
+        ble_hid_unlock();
         return ret;
     }
 
@@ -300,14 +483,19 @@ esp_err_t init_ble_device(const char *adv_name)
 
     ble_hid_config.report_maps = &report_maps[0];
     ble_hid_config.report_maps_len = report_num;
-    ESP_ERROR_CHECK(
-        esp_hidd_dev_init(&ble_hid_config, ESP_HID_TRANSPORT_BLE, ble_hidd_event_callback, &hid_dev));
+    ret = esp_hidd_dev_init(&ble_hid_config, ESP_HID_TRANSPORT_BLE, ble_hidd_event_callback, &hid_dev);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_hidd_dev_init failed: %d", ret);
+        ble_hid_unlock();
+        return ret;
+    }
 
     // Initialize the custom layout service
     ESP_LOGI(TAG, "setting custom service");
     ret = layout_service_init();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to initialize layout service: %s", esp_err_to_name(ret));
+        ble_hid_unlock();
         return ret;
     }
 
@@ -315,18 +503,21 @@ esp_err_t init_ble_device(const char *adv_name)
     ret = ble_events_init();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to initialize BLE events: %s", esp_err_to_name(ret));
+        ble_hid_unlock();
         return ret;
     }
 
     ret = ble_gap_set_sec_params();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to set BLE security parameters: %s", esp_err_to_name(ret));
+        ble_hid_unlock();
         return ret;
     }
 
     ret = ble_gap_recovery_init();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to initialize BLE advertising recovery: %s", esp_err_to_name(ret));
+        ble_hid_unlock();
         return ret;
     }
 
@@ -340,6 +531,7 @@ esp_err_t init_ble_device(const char *adv_name)
     //set log level according to define
     esp_log_level_set(TAG, ESP_LOG_INFO);
     ble_ready = true;
+    ble_hid_unlock();
 
     return ESP_OK;
 }
@@ -355,18 +547,28 @@ esp_err_t deinit_ble_device(void)
 {
     esp_err_t ret = ESP_OK;
 
-    if (!ble_ready) {
+    ble_hid_lock_init();
+    if (!ble_hid_begin_deinit()) {
         ESP_LOGW(TAG, "BLE not initialized, nothing to deinit");
         return ESP_OK;
     }
 
     ESP_LOGI(TAG, "Deinitializing BLE device");
 
-    // Drop any held mouse buttons/acceleration state before tearing down HID.
-    keyboard_mouse_reset();
+    // BLE delivery is already suppressed (ble_ready=false): clear mouse state and
+    // flush any release to the remaining old route without posting BLE events.
+    keyboard_mouse_lock();
+    keyboard_mouse_release_locked();
+    keyboard_mouse_unlock();
 
     // Cancel advertising recovery before tearing down the stack.
     ble_gap_recovery_deinit();
+
+    if (!ble_hid_lock()) {
+        ESP_LOGE(TAG, "BLE HID lock unavailable during deinit");
+        s_ble_deinit_in_progress = false;
+        return ESP_ERR_INVALID_STATE;
+    }
 
     // Stop advertising if active
     ret = esp_ble_gap_stop_advertising();
@@ -374,7 +576,8 @@ esp_err_t deinit_ble_device(void)
         ESP_LOGW(TAG, "Failed to stop advertising: %s", esp_err_to_name(ret));
     }
 
-    // Deinitialize HID device
+    // Deinitialize HID device while holding the BLE HID lock so no sender or
+    // queued event handler can observe a freed HID handle.
     if (hid_dev != NULL) {
         ret = esp_hidd_dev_deinit(hid_dev);
         if (ret != ESP_OK) {
@@ -408,7 +611,8 @@ esp_err_t deinit_ble_device(void)
         ESP_LOGE(TAG, "esp_bt_controller_deinit failed: %s", esp_err_to_name(ret));
     }
 
-    ble_ready = false;
+    s_ble_deinit_in_progress = false;
+    ble_hid_unlock();
     ESP_LOGI(TAG, "BLE device deinitialized");
 
     return ret;

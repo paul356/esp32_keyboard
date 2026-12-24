@@ -687,18 +687,77 @@ esp_err_t update_report_target(target_conn_e target, const uint8_t* irk, uint32_
         return ESP_ERR_INVALID_ARG;
     }
 
+    // Keep the release and target change atomic with respect to mouse sends.
+    keyboard_mouse_lock();
+    keyboard_mouse_release_locked();
     if (target == TARGET_BLE) {
         memcpy(function_state.report_target.ble_irk, irk, ESP_BT_OCTET16_LEN);
     }
-
-    if (function_state.report_target.target != target) {
-        // Release any held mouse buttons/cursor state to the old host before switching.
-        keyboard_mouse_reset();
-    }
-
     function_state.report_target.target = target;
+    keyboard_mouse_unlock();
 
     return update_persisted_config(REPORT_TARGET);
+}
+
+esp_err_t update_ble_report_target_conn(uint16_t conn_id, const uint8_t* irk, uint32_t irk_len)
+{
+    if (irk == NULL || irk_len != ESP_BT_OCTET16_LEN) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    keyboard_mouse_lock();
+
+    // Release held mouse state through the old route/connection first.
+    keyboard_mouse_release_locked();
+
+    bool ble_ready = is_ble_ready();
+    esp_err_t ret = ble_hid_set_active_connection(conn_id);
+    if (ret != ESP_OK && ble_ready) {
+        ESP_LOGE(TAG, "Failed to set active BLE connection: %s", esp_err_to_name(ret));
+        keyboard_mouse_unlock();
+        return ret;
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "BLE not ready while selecting report target: %s", esp_err_to_name(ret));
+    }
+
+    memcpy(function_state.report_target.ble_irk, irk, ESP_BT_OCTET16_LEN);
+    function_state.report_target.target = TARGET_BLE;
+    keyboard_mouse_unlock();
+
+    return update_persisted_config(REPORT_TARGET);
+}
+
+esp_err_t toggle_ble_broadcast_mode(bool* enabled)
+{
+    if (enabled == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    keyboard_mouse_lock();
+
+    bool current_mode = false;
+    esp_err_t ret = ble_hid_is_broadcast_mode(&current_mode);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to get broadcast mode: %s", esp_err_to_name(ret));
+        keyboard_mouse_unlock();
+        return ret;
+    }
+
+    // Send the release to every currently receiving host before changing how
+    // BLE reports are routed.
+    keyboard_mouse_release_locked();
+
+    bool new_mode = !current_mode;
+    ret = ble_hid_set_broadcast_mode(new_mode);
+    if (ret == ESP_OK) {
+        *enabled = new_mode;
+    } else {
+        ESP_LOGE(TAG, "Failed to set broadcast mode: %s", esp_err_to_name(ret));
+    }
+
+    keyboard_mouse_unlock();
+    return ret;
 }
 
 target_conn_e get_report_target(void)

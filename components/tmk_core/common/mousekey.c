@@ -22,6 +22,7 @@
 #include "print.h"
 #include "debug.h"
 #include "mousekey.h"
+#include "mouse_session.h"
 
 static inline int8_t times_inv_sqrt2(int8_t x) {
     // 181/256 is pretty close to 1/sqrt(2)
@@ -145,6 +146,7 @@ static uint8_t wheel_unit(void) {
 #    endif /* #ifndef MK_COMBINED */
 
 void mousekey_task(void) {
+    mouse_session_lock();
     // report cursor and scroll movement independently
     report_mouse_t const tmpmr = mouse_report;
 
@@ -190,9 +192,11 @@ void mousekey_task(void) {
 
     if (mouse_report.x || mouse_report.y || mouse_report.v || mouse_report.h) mousekey_send();
     mouse_report = tmpmr;
+    mouse_session_unlock();
 }
 
 void mousekey_on(uint8_t code) {
+    mouse_session_lock();
     if (code == KC_MS_UP)
         mouse_report.y = move_unit() * -1;
     else if (code == KC_MS_DOWN)
@@ -225,9 +229,11 @@ void mousekey_on(uint8_t code) {
         mousekey_accel |= (1 << 1);
     else if (code == KC_MS_ACCEL2)
         mousekey_accel |= (1 << 2);
+    mouse_session_unlock();
 }
 
 void mousekey_off(uint8_t code) {
+    mouse_session_lock();
     if (code == KC_MS_UP && mouse_report.y < 0)
         mouse_report.y = 0;
     else if (code == KC_MS_DOWN && mouse_report.y > 0)
@@ -262,6 +268,7 @@ void mousekey_off(uint8_t code) {
         mousekey_accel &= ~(1 << 2);
     if (mouse_report.x == 0 && mouse_report.y == 0) mousekey_repeat = 0;
     if (mouse_report.v == 0 && mouse_report.h == 0) mousekey_wheel_repeat = 0;
+    mouse_session_unlock();
 }
 
 #else /* #ifndef MK_3_SPEED */
@@ -281,6 +288,7 @@ uint16_t        w_offsets[mkspd_COUNT]   = {MK_W_OFFSET_UNMOD, MK_W_OFFSET_0, MK
 uint16_t        w_intervals[mkspd_COUNT] = {MK_W_INTERVAL_UNMOD, MK_W_INTERVAL_0, MK_W_INTERVAL_1, MK_W_INTERVAL_2};
 
 void mousekey_task(void) {
+    mouse_session_lock();
     // report cursor and scroll movement independently
     report_mouse_t const tmpmr = mouse_report;
     mouse_report.x             = 0;
@@ -299,6 +307,7 @@ void mousekey_task(void) {
 
     if (mouse_report.x || mouse_report.y || mouse_report.v || mouse_report.h) mousekey_send();
     mouse_report = tmpmr;
+    mouse_session_unlock();
 }
 
 void adjust_speed(void) {
@@ -330,6 +339,7 @@ void adjust_speed(void) {
 }
 
 void mousekey_on(uint8_t code) {
+    mouse_session_lock();
     uint16_t const c_offset  = c_offsets[mk_speed];
     uint16_t const w_offset  = w_offsets[mk_speed];
     uint8_t const  old_speed = mk_speed;
@@ -366,9 +376,11 @@ void mousekey_on(uint8_t code) {
     else if (code == KC_MS_ACCEL2)
         mk_speed = mkspd_2;
     if (mk_speed != old_speed) adjust_speed();
+    mouse_session_unlock();
 }
 
 void mousekey_off(uint8_t code) {
+    mouse_session_lock();
 #    ifdef MK_MOMENTARY_ACCEL
     uint8_t const old_speed = mk_speed;
 #    endif
@@ -407,23 +419,35 @@ void mousekey_off(uint8_t code) {
         mk_speed = mkspd_DEFAULT;
     if (mk_speed != old_speed) adjust_speed();
 #    endif
+    mouse_session_unlock();
 }
 
 #endif /* #ifndef MK_3_SPEED */
 
 void mousekey_send(void) {
+    mouse_session_lock();
     mousekey_debug();
     uint16_t time = timer_read();
     if (mouse_report.x || mouse_report.y) last_timer_c = time;
     if (mouse_report.v || mouse_report.h) last_timer_w = time;
     host_mouse_send(&mouse_report);
+    mouse_session_unlock();
 }
 
 void mousekey_clear(void) {
+    mouse_session_lock();
     mouse_report          = (report_mouse_t){};
     mousekey_repeat       = 0;
     mousekey_wheel_repeat = 0;
     mousekey_accel        = 0;
+    mouse_session_unlock();
+}
+
+void mousekey_reset(void) {
+    mouse_session_lock();
+    mousekey_clear();
+    mousekey_send();
+    mouse_session_unlock();
 }
 
 static void mousekey_debug(void) {

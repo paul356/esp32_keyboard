@@ -58,6 +58,8 @@ bool is_led_enabled(void);
 led_pattern_type_e get_led_pattern(void);
 
 esp_err_t update_report_target(target_conn_e target, const uint8_t* irk, uint32_t irk_len);
+esp_err_t update_ble_report_target_conn(uint16_t conn_id, const uint8_t* irk, uint32_t irk_len);
+esp_err_t toggle_ble_broadcast_mode(bool* enabled);
 target_conn_e get_report_target(void);
 const char* get_ble_irk(void);
 

@@ -141,8 +141,7 @@ static void test_diagonal_and_mode_exit(void)
     CHECK(captured_report.buttons == MOUSE_BTN2);
     CHECK(captured_report.x < 0);
 
-    mousekey_clear();
-    mousekey_send();
+    mousekey_reset();
     CHECK(captured_report.buttons == 0);
     CHECK(captured_report.x == 0);
     CHECK(captured_report.y == 0);
