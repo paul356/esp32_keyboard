@@ -10,6 +10,7 @@
 
 #include "idle_detection.h"
 #include "hal_ble.h"
+#include "ble_recovery_policy.h"
 #include "function_control.h"
 #include "esp_log.h"
 #include "miscs.h"
@@ -41,10 +42,21 @@ static const ble_power_profile_t battery_profiles[] = {
 static void apply_ble_profile(const ble_power_profile_t *profile)
 {
     esp_err_t ret;
-    bool ble_enabled = is_ble_enabled();
-    bool ble_ready_now = is_ble_ready();
+    uint32_t active_connections = 0;
+    bool connections_known = (ble_get_connection_count(&active_connections) == ESP_OK);
+    ble_power_policy_input_t input = {
+        .user_ble_enabled = is_ble_enabled(),
+        .ble_enabled = profile->ble_enabled,
+        .ble_ready = is_ble_ready(),
+        .adv_slow = profile->adv_slow,
+        .conn_params_fast = profile->conn_params_fast,
+        .connections_known = connections_known,
+        .active_connections = active_connections,
+    };
+    ble_power_policy_plan_t plan;
+    ble_power_policy_evaluate(&input, &plan);
 
-    if (profile->ble_enabled && ble_enabled && !ble_ready_now) {
+    if (plan.enable_ble) {
         // Need to enable BLE (waking from long idle)
         const char* ble_name = get_ble_name();
         ret = init_ble_device(ble_name);
@@ -52,23 +64,39 @@ static void apply_ble_profile(const ble_power_profile_t *profile)
             ESP_LOGE(TAG, "Failed to enable BLE: %s", esp_err_to_name(ret));
         } else {
             ESP_LOGI(TAG, "BLE enabled (power save mode ended)");
+            if (plan.restart_advertising_on_enable) {
+                ret = ble_set_adv_speed(plan.adv_slow);
+                if (ret != ESP_OK) {
+                    ESP_LOGW(TAG, "Failed to start advertising after enable: %s", esp_err_to_name(ret));
+                }
+            }
         }
-    } else if (!profile->ble_enabled && ble_ready_now) {
-        // Need to disable BLE (entering long idle on battery)
+    } else if (plan.disable_ble) {
+        // No active connection: deinit is allowed on battery long idle
+        ESP_LOGI(TAG, "Disabling BLE: no active connections (power save mode)");
         ret = deinit_ble_device();
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "Failed to disable BLE: %s", esp_err_to_name(ret));
         } else {
             ESP_LOGI(TAG, "BLE disabled (power save mode)");
         }
-    } else if (profile->ble_enabled && ble_ready_now) {
-        // BLE is running - adjust advertising speed
-        ret = ble_set_adv_speed(profile->adv_slow);
+    } else if (plan.keep_alive_for_connections) {
+        if (connections_known) {
+            ESP_LOGI(TAG, "Keeping BLE enabled for %lu active connection(s) during idle",
+                     (unsigned long)active_connections);
+        } else {
+            ESP_LOGW(TAG, "BLE connection count unknown; keeping BLE enabled");
+        }
+    }
+
+    if (plan.apply_adv_speed) {
+        ret = ble_set_adv_speed(plan.adv_slow);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "Failed to set adv speed: %s", esp_err_to_name(ret));
         }
-        // Adjust connection interval for all active connections
-        ret = ble_update_conn_params(profile->conn_params_fast);
+    }
+    if (plan.apply_conn_params) {
+        ret = ble_update_conn_params(plan.conn_params_fast);
         if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
             ESP_LOGW(TAG, "Failed to update conn params: %s", esp_err_to_name(ret));
         }

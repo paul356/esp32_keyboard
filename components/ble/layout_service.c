@@ -307,12 +307,20 @@ static void layout_event_handler(void* handler_args, esp_event_base_t base, int3
 
 static esp_err_t layout_events_init(void)
 {
+    static bool events_registered = false;
+
+    if (events_registered) {
+        ESP_LOGD(TAG, "Layout event handler already registered");
+        return ESP_OK;
+    }
+
     ESP_LOGI(TAG, "Initializing layout events");
 
     // Register event handler using the generic drv_loop interface
     ESP_ERROR_CHECK(drv_loop_register_handler(LAYOUT_EVENTS, LAYOUT_UPDATE_EVENT,
                                              layout_event_handler, NULL));
 
+    events_registered = true;
     ESP_LOGI(TAG, "Layout event handler registered");
     return ESP_OK;
 }

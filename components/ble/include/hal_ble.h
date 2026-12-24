@@ -25,6 +25,7 @@
 #define _HAL_BLE_H_
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <esp_err.h>
 #include "esp_gap_ble_api.h"
 
@@ -82,6 +83,16 @@ bool is_ble_ready(void);
  * @return esp_hidd_dev_t* pointer, or NULL if BLE is not initialized
  */
 struct esp_hidd_dev_s* ble_get_hid_dev(void);
+
+/** @brief Get the number of active BLE connections
+ *
+ * Fails closed: callers must treat any non-ESP_OK return as "connections
+ * unknown" and avoid deinitializing BLE.
+ *
+ * @param count Output for the number of active BLE connections
+ * @return ESP_OK on success, error code if BLE is not ready or the query fails
+ */
+esp_err_t ble_get_connection_count(uint32_t *count);
 
 /** @brief Set BLE advertising speed
  *

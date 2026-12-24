@@ -107,6 +107,13 @@ esp_err_t ble_post_clear_bonds_event(void)
 
 esp_err_t ble_events_init(void)
 {
+    static bool events_registered = false;
+
+    if (events_registered) {
+        ESP_LOGD(TAG, "BLE event handlers already registered");
+        return ESP_OK;
+    }
+
     ESP_LOGI(TAG, "Initializing BLE events");
 
     // Register event handlers using the generic drv_loop interface
@@ -117,6 +124,7 @@ esp_err_t ble_events_init(void)
     ESP_ERROR_CHECK(drv_loop_register_handler(BLE_EVENTS, BLE_CLEAR_BONDS_EVENT,
                                              clear_bonds_event_handler, NULL));
 
+    events_registered = true;
     ESP_LOGI(TAG, "BLE event handlers registered");
     return ESP_OK;
 }
