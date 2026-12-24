@@ -485,6 +485,62 @@ def check_boot_gate_wiring(root, errors):
         errors.append("mk32_main.c: missing guarded pwr_mgmt_process call")
 
 
+def check_mouse_invariants(root, errors):
+    hid_desc_path = root / "components" / "hid_desc" / "hid_desc.c"
+    if not hid_desc_path.is_file():
+        errors.append(f"missing {hid_desc_path}")
+        return
+    hid_code = strip_c(hid_desc_path.read_text(encoding="utf-8"))
+    match = re.search(r"\bdesc_hid_report\s*\[\s*\]\s*=\s*\{", hid_code)
+    if not match:
+        errors.append("hid_desc.c: missing desc_hid_report initializer")
+    else:
+        open_brace = match.end() - 1
+        close_brace = _match_delimiter(hid_code, open_brace, "{", "}")
+        if close_brace < 0:
+            errors.append("hid_desc.c: unterminated desc_hid_report initializer")
+        else:
+            body = hid_code[open_brace + 1 : close_brace]
+            ids = re.findall(r"\bREPORT_ID_[A-Z0-9_]+\b", body)
+            expected = {"REPORT_ID_KEYBOARD", "REPORT_ID_NKRO", "REPORT_ID_MOUSE"}
+            if sorted(ids) != sorted(expected):
+                errors.append(
+                    "hid_desc.c: desc_hid_report must contain each report ID once "
+                    f"(expected {sorted(expected)}, found {sorted(ids)})"
+                )
+            if ids.count("REPORT_ID_MOUSE") != 1:
+                errors.append("hid_desc.c: REPORT_ID_MOUSE must appear exactly once")
+            if len(ids) != len(set(ids)):
+                errors.append("hid_desc.c: duplicate report IDs in desc_hid_report")
+            if len(re.findall(r"\bHID_REPORT_DESC_MOUSE_5BTN\b", body)) != 1:
+                errors.append("hid_desc.c: mouse report descriptor must appear exactly once")
+
+    hid_hdr_path = root / "components" / "hid_desc" / "include" / "hid_desc.h"
+    if not hid_hdr_path.is_file():
+        errors.append(f"missing {hid_hdr_path}")
+    else:
+        hid_hdr = strip_c(hid_hdr_path.read_text(encoding="utf-8"))
+        if not re.search(r"#\s*define\s+HID_REPORT_DESC_MAX_NUM\s+3\b", hid_hdr):
+            errors.append("hid_desc.h: HID_REPORT_DESC_MAX_NUM must be 3 for keyboard/NKRO/mouse")
+
+    mouse_paths = [
+        root / "components" / "tmk_core" / "common" / "mousekey.c",
+        root / "components" / "tmk_core" / "common" / "mouse_report.c",
+        root / "components" / "tmk_core" / "common" / "esp32s3" / "keyboard_report.c",
+        root / "components" / "ble" / "ble_events.c",
+        root / "components" / "ble" / "ble_device.c",
+    ]
+    for path in mouse_paths:
+        if not path.is_file():
+            errors.append(f"missing mouse path file {path}")
+            continue
+        code = strip_c(path.read_text(encoding="utf-8"))
+        if re.search(r"\bupdate_report_target\b", code):
+            errors.append(f"{path}: mouse path must not call update_report_target")
+        if re.search(r"\b(?:report_target(?:\.target)?|target)\s*=\s*TARGET_[A-Z0-9_]+", code):
+            errors.append(f"{path}: mouse path must not mutate report target directly")
+
+
 def main():
     root = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
         pathlib.Path(__file__).resolve().parent.parent
@@ -526,6 +582,7 @@ def main():
             )
 
     check_boot_gate_wiring(root, errors)
+    check_mouse_invariants(root, errors)
 
     if errors:
         for error in errors:
@@ -535,7 +592,8 @@ def main():
     print(
         "Static checks passed: no update_report_target references; "
         "GAP/GATTS callback registration and advertising start call sites are unique; "
-        "USB boot gating and deferred-init wiring invariants hold"
+        "USB boot gating and deferred-init wiring invariants hold; "
+        "mouse report ID/descriptor and mouse-path routing invariants hold"
     )
     return 0
 

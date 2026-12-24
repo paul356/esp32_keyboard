@@ -43,8 +43,8 @@ void free_layer_names(char*** layer_names, uint32_t layers)
 //convert string array to a single string
 void str_arr_to_str(char **layer_names, uint8_t layers, char **buffer){
 
-	char str[(layers+(layers*MAX_LAYOUT_NAME_LENGTH))*sizeof(char)];
-	memset( str, 0, (layers+(layers*MAX_LAYOUT_NAME_LENGTH))*sizeof(char) );
+	char str[(layers+(layers*MAX_LAYOUT_NAME_LENGTH)+1)*sizeof(char)];
+	memset( str, 0, (layers+(layers*MAX_LAYOUT_NAME_LENGTH)+1)*sizeof(char) );
 	for (uint8_t i=0;i<layers;i++){
 		strcat(str,layer_names[i]);
 		strcat(str,",");

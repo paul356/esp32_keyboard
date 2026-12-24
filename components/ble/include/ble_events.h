@@ -36,6 +36,15 @@ esp_err_t ble_post_battery_event(uint8_t battery_level);
 esp_err_t ble_post_keyboard_event(const uint8_t* report_data, size_t report_len, bool nkro_bits);
 
 /**
+ * @brief Post a mouse report event
+ *
+ * @param report_data Pointer to packed mouse report data (buttons, X, Y, wheel, pan)
+ * @param report_len Length of the report data
+ * @return ESP_OK on success, error code otherwise
+ */
+esp_err_t ble_post_mouse_event(const uint8_t* report_data, size_t report_len);
+
+/**
  * @brief Post an event to clear all bonded BLE devices
  *
  * This function posts an event to the driver loop to clear all bonded devices.

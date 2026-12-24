@@ -80,16 +80,60 @@ enum {
 
   #endif
 
+// Standard relative mouse report: 5 buttons, X/Y, wheel and horizontal pan.
+#define HID_REPORT_DESC_MOUSE_5BTN(...) \
+  HID_USAGE_PAGE ( HID_USAGE_PAGE_DESKTOP                 ) ,\
+  HID_USAGE      ( 0x02 /* Mouse */                       ) ,\
+  HID_COLLECTION ( HID_COLLECTION_APPLICATION             ) ,\
+    __VA_ARGS__ \
+    /* 5 buttons + 3 bits padding */ \
+    HID_USAGE_PAGE ( 0x09 /* Button */                      ) ,\
+      HID_USAGE_MIN    ( 1                                    ) ,\
+      HID_USAGE_MAX    ( 5                                    ) ,\
+      HID_LOGICAL_MIN  ( 0                                    ) ,\
+      HID_LOGICAL_MAX  ( 1                                    ) ,\
+      HID_REPORT_COUNT ( 5                                    ) ,\
+      HID_REPORT_SIZE  ( 1                                    ) ,\
+      HID_INPUT        ( HID_DATA | HID_VARIABLE | HID_ABSOLUTE ) ,\
+      HID_REPORT_COUNT ( 1                                    ) ,\
+      HID_REPORT_SIZE  ( 3                                    ) ,\
+      HID_INPUT        ( HID_CONSTANT | HID_VARIABLE | HID_ABSOLUTE ) ,\
+    /* Relative X, Y and vertical wheel (signed int8) */ \
+    HID_USAGE_PAGE ( HID_USAGE_PAGE_DESKTOP                 ) ,\
+      HID_USAGE        ( 0x30 /* X */                         ) ,\
+      HID_USAGE        ( 0x31 /* Y */                         ) ,\
+      HID_USAGE        ( 0x38 /* Wheel */                     ) ,\
+      HID_LOGICAL_MIN  ( -127                                 ) ,\
+      HID_LOGICAL_MAX  ( 127                                  ) ,\
+      HID_REPORT_COUNT ( 3                                    ) ,\
+      HID_REPORT_SIZE  ( 8                                    ) ,\
+      HID_INPUT        ( HID_DATA | HID_VARIABLE | HID_RELATIVE ) ,\
+    /* Relative horizontal pan (signed int8) */ \
+    HID_USAGE_PAGE ( 0x0C /* Consumer */                    ) ,\
+      HID_USAGE        ( 0x0238 /* AC Pan */                  ) ,\
+      HID_LOGICAL_MIN  ( -127                                 ) ,\
+      HID_LOGICAL_MAX  ( 127                                  ) ,\
+      HID_REPORT_COUNT ( 1                                    ) ,\
+      HID_REPORT_SIZE  ( 8                                    ) ,\
+      HID_INPUT        ( HID_DATA | HID_VARIABLE | HID_RELATIVE ) ,\
+  HID_COLLECTION_END \
+
 // Helper macros to calculate descriptor sizes
 #define BOOT_KEYBOARD_DESC_SIZE sizeof((uint8_t[]){TUD_HID_REPORT_DESC_KEYBOARD(HID_REPORT_ID(REPORT_ID_KEYBOARD))})
 #ifdef NKRO_ENABLE
 #define NKRO_KEYBOARD_DESC_SIZE sizeof((uint8_t[]){TUD_HID_REPORT_DESC_NKRO_KEYBOARD(HID_REPORT_ID(REPORT_ID_NKRO))})
 #endif
+#ifdef MOUSEKEY_ENABLE
+#define MOUSE_DESC_SIZE sizeof((uint8_t[]){HID_REPORT_DESC_MOUSE_5BTN(HID_REPORT_ID(REPORT_ID_MOUSE))})
+#endif
 
 uint8_t const desc_hid_report[] = {
     TUD_HID_REPORT_DESC_KEYBOARD(HID_REPORT_ID(REPORT_ID_KEYBOARD)),
 #ifdef NKRO_ENABLE
-    TUD_HID_REPORT_DESC_NKRO_KEYBOARD(HID_REPORT_ID(REPORT_ID_NKRO))
+    TUD_HID_REPORT_DESC_NKRO_KEYBOARD(HID_REPORT_ID(REPORT_ID_NKRO)),
+#endif
+#ifdef MOUSEKEY_ENABLE
+    HID_REPORT_DESC_MOUSE_5BTN(HID_REPORT_ID(REPORT_ID_MOUSE))
 #endif
 };
 
@@ -162,6 +206,16 @@ int get_hid_report_desc(const uint8_t** report_start, size_t* report_len, int ar
         report_start[report_count] = &desc_hid_report[offset];
         report_len[report_count] = NKRO_KEYBOARD_DESC_SIZE;
         offset += NKRO_KEYBOARD_DESC_SIZE;
+        report_count++;
+    }
+#endif
+
+#ifdef MOUSEKEY_ENABLE
+    // Relative Mouse Report Descriptor
+    if (report_count < arr_len) {
+        report_start[report_count] = &desc_hid_report[offset];
+        report_len[report_count] = MOUSE_DESC_SIZE;
+        offset += MOUSE_DESC_SIZE;
         report_count++;
     }
 #endif

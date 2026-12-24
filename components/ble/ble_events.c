@@ -42,10 +42,20 @@ typedef struct {
     bool nkro;
 } ble_keyboard_event_t;
 
+typedef struct {
+    uint8_t report_data[MOUSE_REPORT_LEN];
+    size_t report_len;
+} ble_mouse_event_t;
+
+// Hard-coded report map indices from get_hid_report_desc():
+// 0 = boot/keyboard report map, 1 = NKRO report map, 2 = mouse report map.
+#define BLE_MOUSE_MAP_INDEX 2
+
 // BLE Event IDs
 enum {
     BLE_BATTERY_UPDATE_EVENT,     // Battery level update event
     BLE_KEYBOARD_REPORT_EVENT,    // Keyboard report event
+    BLE_MOUSE_REPORT_EVENT,       // Mouse report event
     BLE_CLEAR_BONDS_EVENT,        // Clear all bonded devices event
 };
 
@@ -55,6 +65,7 @@ ESP_EVENT_DEFINE_BASE(BLE_EVENTS);
 // Forward declarations for event handlers
 static void battery_event_handler(void* handler_args, esp_event_base_t base, int32_t id, void* event_data);
 static void keyboard_event_handler(void* handler_args, esp_event_base_t base, int32_t id, void* event_data);
+static void mouse_event_handler(void* handler_args, esp_event_base_t base, int32_t id, void* event_data);
 static void clear_bonds_event_handler(void* handler_args, esp_event_base_t base, int32_t id, void* event_data);
 
 esp_err_t ble_post_battery_event(uint8_t battery_level)
@@ -94,6 +105,27 @@ esp_err_t ble_post_keyboard_event(const uint8_t* report_data, size_t report_len,
     return err;
 }
 
+esp_err_t ble_post_mouse_event(const uint8_t* report_data, size_t report_len)
+{
+    if (!report_data || report_len == 0 || report_len > MOUSE_REPORT_LEN) {
+        ESP_LOGE(TAG, "Invalid mouse report data parameters");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    ble_mouse_event_t event_data = {
+        .report_len = report_len
+    };
+    memcpy(event_data.report_data, report_data, report_len);
+
+    esp_err_t err = drv_loop_post_event(BLE_EVENTS, BLE_MOUSE_REPORT_EVENT, &event_data, sizeof(event_data),
+                                        BLE_EVENTS_POST_TIMEOUT);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Fail to post mouse events timeout: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
 esp_err_t ble_post_clear_bonds_event(void)
 {
     esp_err_t err = drv_loop_post_event(BLE_EVENTS, BLE_CLEAR_BONDS_EVENT, NULL, 0,
@@ -121,6 +153,8 @@ esp_err_t ble_events_init(void)
                                              battery_event_handler, NULL));
     ESP_ERROR_CHECK(drv_loop_register_handler(BLE_EVENTS, BLE_KEYBOARD_REPORT_EVENT,
                                              keyboard_event_handler, NULL));
+    ESP_ERROR_CHECK(drv_loop_register_handler(BLE_EVENTS, BLE_MOUSE_REPORT_EVENT,
+                                             mouse_event_handler, NULL));
     ESP_ERROR_CHECK(drv_loop_register_handler(BLE_EVENTS, BLE_CLEAR_BONDS_EVENT,
                                              clear_bonds_event_handler, NULL));
 
@@ -166,6 +200,22 @@ static void keyboard_event_handler(void* handler_args, esp_event_base_t base, in
         // If it is 6nkro, use the failback report id in the report maps
         esp_hidd_dev_input_set(hid_dev, 0, REPORT_ID_KEYBOARD, kbd_data->report_data, kbd_data->report_len);
     }
+}
+
+static void mouse_event_handler(void* handler_args, esp_event_base_t base, int32_t id, void* event_data) {
+    ble_mouse_event_t* mouse_data = (ble_mouse_event_t*)event_data;
+
+    if (!is_ble_ready()) {
+        ESP_LOGW(TAG, "Skip BLE mouse report because ble is turned off.");
+        return;
+    }
+
+    esp_hidd_dev_t* hid_dev = ble_get_hid_dev();
+    if (!hid_dev || !esp_hidd_dev_connected(hid_dev))
+        return;
+
+    esp_hidd_dev_input_set(hid_dev, BLE_MOUSE_MAP_INDEX, REPORT_ID_MOUSE,
+                           mouse_data->report_data, mouse_data->report_len);
 }
 
 static void clear_bonds_event_handler(void* handler_args, esp_event_base_t base, int32_t id, void* event_data) {

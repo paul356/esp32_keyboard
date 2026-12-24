@@ -33,6 +33,7 @@
 #include "nvs.h"
 #include "function_control.h"
 #include "hid_desc.h"
+#include "esp32s3/keyboard_report.h"
 
 #define TAG "hal_ble"
 
@@ -360,6 +361,9 @@ esp_err_t deinit_ble_device(void)
     }
 
     ESP_LOGI(TAG, "Deinitializing BLE device");
+
+    // Drop any held mouse buttons/acceleration state before tearing down HID.
+    keyboard_mouse_reset();
 
     // Cancel advertising recovery before tearing down the stack.
     ble_gap_recovery_deinit();

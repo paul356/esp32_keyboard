@@ -31,6 +31,7 @@
 #include "led_ctrl.h"
 #include "drv_loop.h"
 #include "keymap_server.h"
+#include "esp32s3/keyboard_report.h"
 
 #define TAG "FUNC_CTRL"
 #define FUNCTION_CTRL_NAMESPACE "FUNC_CTRL"
@@ -688,6 +689,11 @@ esp_err_t update_report_target(target_conn_e target, const uint8_t* irk, uint32_
 
     if (target == TARGET_BLE) {
         memcpy(function_state.report_target.ble_irk, irk, ESP_BT_OCTET16_LEN);
+    }
+
+    if (function_state.report_target.target != target) {
+        // Release any held mouse buttons/cursor state to the old host before switching.
+        keyboard_mouse_reset();
     }
 
     function_state.report_target.target = target;

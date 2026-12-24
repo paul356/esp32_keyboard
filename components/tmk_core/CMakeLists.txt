@@ -7,6 +7,8 @@ set(SRC_FILES
     common/action_util.c
     common/report.c
     common/host.c
+    common/mousekey.c
+    common/mouse_report.c
     common/debug.c
     common/magic.c
     common/util.c

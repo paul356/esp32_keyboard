@@ -10,10 +10,19 @@
 #include "keycode_config.h"
 #include "report.h"
 #include "function_control.h"
+#include "mousekey.h"
+#include "mouse_report.h"
+
+#define USB_MOUSE_SEND_RETRIES 5
 
 static void send_keyboard_to_queue(report_keyboard_t*);
+static void send_mouse_to_queue(report_mouse_t*);
 static uint8_t keyboard_leds_status(void);
-static host_driver_t keyboard_driver = {.send_keyboard = send_keyboard_to_queue, .keyboard_leds = keyboard_leds_status};
+static host_driver_t keyboard_driver = {
+    .keyboard_leds = keyboard_leds_status,
+    .send_keyboard = send_keyboard_to_queue,
+    .send_mouse = send_mouse_to_queue,
+};
 
 int register_keyboard_reporter(void)
 {
@@ -24,6 +33,40 @@ int register_keyboard_reporter(void)
 static uint8_t keyboard_leds_status(void)
 {
     return is_caps_on() ? 0x2 : 0;
+}
+
+void keyboard_mouse_reset(void)
+{
+    mousekey_clear();
+    mousekey_send();
+}
+
+static bool send_usb_composite_report(int report_id, const uint8_t* report, uint8_t report_len)
+{
+    for (uint8_t attempt = 0; attempt < USB_MOUSE_SEND_RETRIES; attempt++) {
+        if (tud_hid_n_ready(ITF_NUM_COMPOSITE) &&
+            tud_hid_n_report(ITF_NUM_COMPOSITE, report_id, report, report_len)) {
+            return true;
+        }
+        wait_ms(1);
+    }
+    return false;
+}
+
+static void send_mouse_to_queue(report_mouse_t *report)
+{
+    uint8_t report_state[MOUSE_REPORT_LEN];
+    mouse_report_pack(report->buttons, report->x, report->y, report->v, report->h, report_state);
+
+    target_conn_e target = get_report_target();
+
+    if ((target == TARGET_USB || target == TARGET_BROADCAST || !is_ble_enabled()) && tud_ready()) {
+        (void)send_usb_composite_report(REPORT_ID_MOUSE, report_state, sizeof(report_state));
+    }
+
+    if ((target == TARGET_BLE || target == TARGET_BROADCAST) && is_ble_ready()) {
+        ble_post_mouse_event(report_state, sizeof(report_state));
+    }
 }
 
 static void send_keyboard_to_queue(report_keyboard_t *report)
