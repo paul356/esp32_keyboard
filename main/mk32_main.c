@@ -58,18 +58,34 @@
 #include "led_ctrl.h"
 #include "idle_detection.h"
 #include "keymap_server.h"
+#include "boot_gate_policy.h"
 
 extern void wifi_init_softap(void);
 extern void rtc_matrix_deinit(void);
 
 #define TAG "main"
 
+/* Wait for USB enumeration before enabling high-current peripherals on USB power.
+ * USB 2.0 permits only a small unconfigured current budget; 2 s covers normal
+ * host enumeration while letting charge-only/charger boot fall back quickly. */
+#define USB_BOOT_ENUM_TIMEOUT_MS 2000u
+
 static int32_t encoder_last_pos;
 static bool pos_inited = false;
+
+static boot_gate_state_t s_boot_gate_state;
+static bool s_boot_initialized = false;
+static bool s_usb_boot_waiting = false;
+static int64_t s_usb_wait_start_us = 0;
+
 //How to handle key reports
 static void detect_user_actions(void)
 {
-    keyboard_task();
+    // Do not process key actions before deferred peripherals are initialized;
+    // actions such as function keys can start WiFi/BLE or alter LEDs.
+    if (s_boot_initialized) {
+        keyboard_task();
+    }
 
     // Set the initial encoder position
     if (!pos_inited) {
@@ -80,15 +96,96 @@ static void detect_user_actions(void)
     int32_t curr_pos = miscs_encoder_get_position();
     if (curr_pos != encoder_last_pos) {
         encoder_last_pos = curr_pos;
-        miscs_encoder_direction_t encoder_direct = miscs_encoder_get_direction();
-        if (encoder_direct == MISCS_ENCODER_CW) {
-            keyboard_gui_post_input_event_isr(INPUT_EVENT_ENCODER_CW, 0);
-        } else if (encoder_direct == MISCS_ENCODER_CCW) {
-            keyboard_gui_post_input_event_isr(INPUT_EVENT_ENCODER_CCW, 0);
+        if (s_boot_initialized) {
+            miscs_encoder_direction_t encoder_direct = miscs_encoder_get_direction();
+            if (encoder_direct == MISCS_ENCODER_CW) {
+                keyboard_gui_post_input_event_isr(INPUT_EVENT_ENCODER_CW, 0);
+            } else if (encoder_direct == MISCS_ENCODER_CCW) {
+                keyboard_gui_post_input_event_isr(INPUT_EVENT_ENCODER_CCW, 0);
+            }
         }
 
         idle_detection_reset();
     }
+}
+
+static void init_led_and_gui(void)
+{
+    esp_err_t ret = led_ctrl_init();
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to initialize led ctrl: %s", esp_err_to_name(ret));
+    }
+    log_memory_usage("After led_ctrl_init");
+
+    ESP_ERROR_CHECK(keyboard_gui_init());
+    log_memory_usage("After keyboard_gui_init");
+}
+
+static void init_saved_state_and_services(void)
+{
+    ESP_ERROR_CHECK(restore_saved_state());
+    log_memory_usage("After restore_saved_state");
+
+    if (is_wifi_enabled()) {
+        ESP_ERROR_CHECK(start_file_server());
+        log_memory_usage("After start_file_server");
+    }
+
+    // Run idle detection init after all deferred peripherals/services so its
+    // activity clock starts only once boot initialization is complete.
+    idle_detection_init();
+}
+
+static void try_complete_usb_boot(void)
+{
+    if (!s_usb_boot_waiting) {
+        return;
+    }
+
+    int64_t now_us = esp_timer_get_time();
+    uint64_t elapsed_us = (now_us >= s_usb_wait_start_us)
+                              ? (uint64_t)(now_us - s_usb_wait_start_us)
+                              : 0u;
+    bool usb_powered = miscs_is_usb_powered();
+    bool usb_ready = tud_ready() && tud_mounted();
+
+    boot_gate_input_t input = {
+        .usb_powered = usb_powered,
+        .usb_ready = usb_ready,
+        .elapsed_ms = elapsed_us / 1000u,
+        .timeout_ms = USB_BOOT_ENUM_TIMEOUT_MS,
+    };
+
+    boot_gate_action_t action = boot_gate_evaluate(&s_boot_gate_state, &input);
+    switch (action) {
+        case BOOT_GATE_WAIT:
+            return;
+        case BOOT_GATE_ALREADY:
+            ESP_LOGE(TAG, "Boot gate invariant violated: deferred init already marked; forcing initialization");
+            break;
+        case BOOT_GATE_INITIALIZE:
+            break;
+        case BOOT_GATE_ERROR:
+        default:
+            ESP_LOGE(TAG, "Boot gate evaluation failed: action=%d; forcing initialization", (int)action);
+            break;
+    }
+
+    if (!usb_powered) {
+        ESP_LOGI(TAG, "USB power removed while waiting; initializing deferred peripherals");
+    } else if (usb_ready) {
+        ESP_LOGI(TAG, "USB enumerated and configured; initializing deferred peripherals");
+    } else {
+        ESP_LOGI(TAG, "USB enumeration timed out after %u ms; initializing deferred peripherals",
+                 (unsigned)USB_BOOT_ENUM_TIMEOUT_MS);
+    }
+
+    init_led_and_gui();
+    init_saved_state_and_services();
+
+    s_boot_initialized = true;
+    s_usb_boot_waiting = false;
+    log_memory_usage("Keyboard initialization complete");
 }
 
 // for test only
@@ -153,14 +250,13 @@ void app_main()
     }
     log_memory_usage("After miscs_init");
 
-    ret = led_ctrl_init();
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to initialize led ctrl: %s", esp_err_to_name(ret));
-    }
-    log_memory_usage("After led_ctrl_init");
+    bool usb_powered = miscs_is_usb_powered();
+    ESP_LOGI(TAG, "Power source: %s", usb_powered ? "USB" : "Battery");
 
-    ESP_ERROR_CHECK(keyboard_gui_init());
-    log_memory_usage("After keyboard_gui_init");
+    // Battery-powered boot keeps the original startup order and never waits for USB.
+    if (!usb_powered) {
+        init_led_and_gui();
+    }
 
     matrix_setup();
     log_memory_usage("After matrix_setup");
@@ -175,25 +271,31 @@ void app_main()
     nvs_load_layouts();
     log_memory_usage("After nvs_load_layouts");
 
-    ESP_ERROR_CHECK(restore_saved_state());
-    log_memory_usage("After restore_saved_state");
-
-    if (is_wifi_enabled())
-    {
-        ESP_ERROR_CHECK(start_file_server());
-        log_memory_usage("After start_file_server");
+    if (!usb_powered) {
+        init_saved_state_and_services();
+        s_boot_initialized = true;
+    } else {
+        s_usb_boot_waiting = true;
+        s_usb_wait_start_us = esp_timer_get_time();
+        ESP_LOGI(TAG, "USB powered: waiting up to %u ms for USB enumeration before initializing deferred peripherals",
+                 (unsigned)USB_BOOT_ENUM_TIMEOUT_MS);
     }
 
-    // Initialize idle detection system
-    idle_detection_init();
-
-    log_memory_usage("Keyboard initialization complete");
+    if (s_boot_initialized) {
+        log_memory_usage("Keyboard initialization complete");
+    } else {
+        log_memory_usage("Low-current initialization complete; deferred initialization pending USB enumeration");
+    }
 
     uint32_t count = 0;
     while (1) {
         detect_user_actions();
 
-        if (((count++) % 200) == 0) {
+        if (s_usb_boot_waiting) {
+            try_complete_usb_boot();
+        }
+
+        if (s_boot_initialized && ((count++) % 200) == 0) {
             // Process power management based on idle state
             pwr_mgmt_process();
             //uint8_t percentage;

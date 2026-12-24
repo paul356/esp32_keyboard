@@ -1,21 +1,26 @@
 CC ?= gcc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
-INCLUDES = -I../components/ble/include
-POLICY_SRC = ../components/ble/ble_recovery_policy.c
-TEST_BIN = test_ble_recovery_policy
+INCLUDES = -I../components/ble/include -I../components/control/include
+BLE_POLICY_SRC = ../components/ble/ble_recovery_policy.c
+BOOT_GATE_POLICY_SRC = ../components/control/boot_gate_policy.c
+TEST_BINS = test_ble_recovery_policy test_boot_gate_policy
 
 .PHONY: all test check clean
 
-all: $(TEST_BIN)
+all: $(TEST_BINS)
 
-$(TEST_BIN): test_ble_recovery_policy.c $(POLICY_SRC) ../components/ble/include/ble_recovery_policy.h
-	$(CC) $(CFLAGS) $(INCLUDES) $(POLICY_SRC) test_ble_recovery_policy.c -o $(TEST_BIN)
+test_ble_recovery_policy: test_ble_recovery_policy.c $(BLE_POLICY_SRC) ../components/ble/include/ble_recovery_policy.h
+	$(CC) $(CFLAGS) $(INCLUDES) $(BLE_POLICY_SRC) test_ble_recovery_policy.c -o $@
 
-test: $(TEST_BIN) check
-	./$(TEST_BIN)
+test_boot_gate_policy: test_boot_gate_policy.c $(BOOT_GATE_POLICY_SRC) ../components/control/include/boot_gate_policy.h
+	$(CC) $(CFLAGS) $(INCLUDES) $(BOOT_GATE_POLICY_SRC) test_boot_gate_policy.c -o $@
+
+test: $(TEST_BINS) check
+	./test_ble_recovery_policy
+	./test_boot_gate_policy
 
 check:
 	@python3 check_static.py ..
 
 clean:
-	rm -f $(TEST_BIN)
+	rm -f $(TEST_BINS)
