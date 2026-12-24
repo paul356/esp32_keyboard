@@ -38,22 +38,22 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #    endif
 
 #    ifndef MOUSEKEY_MOVE_DELTA
-#        define MOUSEKEY_MOVE_DELTA 5
+#        define MOUSEKEY_MOVE_DELTA 1
 #    endif
 #    ifndef MOUSEKEY_WHEEL_DELTA
 #        define MOUSEKEY_WHEEL_DELTA 1
 #    endif
 #    ifndef MOUSEKEY_DELAY
-#        define MOUSEKEY_DELAY 300
+#        define MOUSEKEY_DELAY 0
 #    endif
 #    ifndef MOUSEKEY_INTERVAL
-#        define MOUSEKEY_INTERVAL 50
+#        define MOUSEKEY_INTERVAL 10
 #    endif
 #    ifndef MOUSEKEY_MAX_SPEED
-#        define MOUSEKEY_MAX_SPEED 10
+#        define MOUSEKEY_MAX_SPEED 20
 #    endif
 #    ifndef MOUSEKEY_TIME_TO_MAX
-#        define MOUSEKEY_TIME_TO_MAX 20
+#        define MOUSEKEY_TIME_TO_MAX 50
 #    endif
 #    ifndef MOUSEKEY_WHEEL_DELAY
 #        define MOUSEKEY_WHEEL_DELAY 300
@@ -138,6 +138,7 @@ void mousekey_on(uint8_t code);
 void mousekey_off(uint8_t code);
 void mousekey_clear(void);
 void mousekey_send(void);
+void mousekey_reset(void);
 
 #ifdef __cplusplus
 }

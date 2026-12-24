@@ -36,6 +36,18 @@ esp_err_t ble_post_battery_event(uint8_t battery_level);
 esp_err_t ble_post_keyboard_event(const uint8_t* report_data, size_t report_len, bool nkro_bits);
 
 /**
+ * @brief Post a mouse report event tagged with the current route generation
+ *
+ * Returns ESP_ERR_INVALID_STATE without posting when BLE is not ready.
+ *
+ * @param report_data Pointer to packed mouse report data (buttons, X, Y, wheel, pan)
+ * @param report_len Length of the report data
+ * @param generation Mouse route generation captured under the mouse session lock
+ * @return ESP_OK on success, error code otherwise
+ */
+esp_err_t ble_post_mouse_event(const uint8_t* report_data, size_t report_len, uint32_t generation);
+
+/**
  * @brief Post an event to clear all bonded BLE devices
  *
  * This function posts an event to the driver loop to clear all bonded devices.

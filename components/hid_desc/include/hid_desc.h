@@ -26,6 +26,7 @@
 #define ESP32S3_EPSIZE 16 // MAX interrupt packet size for esp32s3
 #define BOOT_REPORT_LEN 8
 #define BOOT_REPORT_OFFSET 2
+#define MOUSE_REPORT_LEN 5
 
 #ifdef NKRO_ENABLE
 #define MAX_REPORT_LEN (KEYBOARD_REPORT_BITS + 1)
@@ -39,7 +40,7 @@ enum {
     ITF_NUM_TOTAL
 };
 
-#define HID_REPORT_DESC_MAX_NUM 2
+#define HID_REPORT_DESC_MAX_NUM 3
 
 void enable_usb_hid(void);
 

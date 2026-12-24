@@ -21,7 +21,8 @@
 #ifndef KEYBOARD_CONFIG_H
 #define KEYBOARD_CONFIG_H
 
-#define LAYERS 3
+#define LAYERS 4
+#define MOUSE_LAYER 3
 #define MAX_LAYOUT_NAME_LENGTH 15
 
 #endif

@@ -485,6 +485,218 @@ def check_boot_gate_wiring(root, errors):
         errors.append("mk32_main.c: missing guarded pwr_mgmt_process call")
 
 
+def _c_function_body(code, name):
+    match = re.search(r"\b" + re.escape(name) + r"\s*\([^;{]*\)\s*\{", code)
+    if not match:
+        return None
+    open_brace = match.end() - 1
+    close_brace = _match_delimiter(code, open_brace, "{", "}")
+    if close_brace < 0:
+        return None
+    return code[open_brace + 1 : close_brace]
+
+
+def _require_call_order(label, code, func_name, markers, errors):
+    body = _c_function_body(code, func_name)
+    if body is None:
+        errors.append(f"{label}: missing function {func_name}")
+        return
+    positions = []
+    for marker in markers:
+        pos = body.find(marker)
+        if pos < 0:
+            errors.append(f"{label}: {func_name} missing {marker}")
+            return
+        positions.append(pos)
+    if positions != sorted(positions) or len(set(positions)) != len(positions):
+        errors.append(f"{label}: {func_name} must call {markers} in that order")
+
+
+def check_mouse_invariants(root, errors):
+    hid_desc_path = root / "components" / "hid_desc" / "hid_desc.c"
+    if not hid_desc_path.is_file():
+        errors.append(f"missing {hid_desc_path}")
+        return
+    hid_code = strip_c(hid_desc_path.read_text(encoding="utf-8"))
+    match = re.search(r"\bdesc_hid_report\s*\[\s*\]\s*=\s*\{", hid_code)
+    if not match:
+        errors.append("hid_desc.c: missing desc_hid_report initializer")
+    else:
+        open_brace = match.end() - 1
+        close_brace = _match_delimiter(hid_code, open_brace, "{", "}")
+        if close_brace < 0:
+            errors.append("hid_desc.c: unterminated desc_hid_report initializer")
+        else:
+            body = hid_code[open_brace + 1 : close_brace]
+            ids = re.findall(r"\bREPORT_ID_[A-Z0-9_]+\b", body)
+            expected = {"REPORT_ID_KEYBOARD", "REPORT_ID_NKRO", "REPORT_ID_MOUSE"}
+            if sorted(ids) != sorted(expected):
+                errors.append(
+                    "hid_desc.c: desc_hid_report must contain each report ID once "
+                    f"(expected {sorted(expected)}, found {sorted(ids)})"
+                )
+            if ids.count("REPORT_ID_MOUSE") != 1:
+                errors.append("hid_desc.c: REPORT_ID_MOUSE must appear exactly once")
+            if len(ids) != len(set(ids)):
+                errors.append("hid_desc.c: duplicate report IDs in desc_hid_report")
+            if len(re.findall(r"\bHID_REPORT_DESC_MOUSE_5BTN\b", body)) != 1:
+                errors.append("hid_desc.c: mouse report descriptor must appear exactly once")
+
+    hid_hdr_path = root / "components" / "hid_desc" / "include" / "hid_desc.h"
+    if not hid_hdr_path.is_file():
+        errors.append(f"missing {hid_hdr_path}")
+    else:
+        hid_hdr = strip_c(hid_hdr_path.read_text(encoding="utf-8"))
+        if not re.search(r"#\s*define\s+HID_REPORT_DESC_MAX_NUM\s+3\b", hid_hdr):
+            errors.append("hid_desc.h: HID_REPORT_DESC_MAX_NUM must be 3 for keyboard/NKRO/mouse")
+
+    mouse_paths = [
+        root / "components" / "tmk_core" / "common" / "mousekey.c",
+        root / "components" / "tmk_core" / "common" / "mouse_report.c",
+        root / "components" / "tmk_core" / "common" / "esp32s3" / "keyboard_report.c",
+        root / "components" / "ble" / "ble_events.c",
+        root / "components" / "ble" / "ble_device.c",
+    ]
+    for path in mouse_paths:
+        if not path.is_file():
+            errors.append(f"missing mouse path file {path}")
+            continue
+        code = strip_c(path.read_text(encoding="utf-8"))
+        if re.search(r"\bupdate_report_target\b", code):
+            errors.append(f"{path}: mouse path must not call update_report_target")
+        if re.search(r"\b(?:report_target(?:\.target)?|target)\s*=\s*TARGET_[A-Z0-9_]+", code):
+            errors.append(f"{path}: mouse path must not mutate report target directly")
+
+    action_path = root / "components" / "tmk_core" / "common" / "action.c"
+    if not action_path.is_file():
+        errors.append(f"missing {action_path}")
+    else:
+        action_code = strip_c(action_path.read_text(encoding="utf-8"))
+        guard_count = len(
+            re.findall(r"\bmouse_mode_active\s*\(\s*layer_state\s*,\s*default_layer_state\s*\)", action_code)
+        )
+        if guard_count != 3:
+            errors.append(
+                "action.c: all three mouse-key guards must use mouse_mode_active(layer_state, default_layer_state)"
+            )
+        clear_body = _c_function_body(action_code, "clear_keyboard_but_mods_and_keys")
+        if clear_body is None or "mousekey_reset();" not in clear_body:
+            errors.append("action.c: layer clear must call atomic mousekey_reset()")
+        if clear_body is not None and (
+            "mousekey_clear" in clear_body or "mousekey_send" in clear_body
+        ):
+            errors.append("action.c: layer clear must not split mousekey_clear()/mousekey_send()")
+
+    ble_events_path = root / "components" / "ble" / "ble_events.c"
+    if not ble_events_path.is_file():
+        errors.append(f"missing {ble_events_path}")
+    else:
+        ble_events_code = strip_c(ble_events_path.read_text(encoding="utf-8"))
+        for handler in ("battery_event_handler", "keyboard_event_handler", "clear_bonds_event_handler"):
+            body = _c_function_body(ble_events_code, handler)
+            if body is None or "ble_hid_lock(" not in body or "ble_hid_unlock(" not in body:
+                errors.append(f"ble_events.c: {handler} must hold the BLE HID lifecycle lock")
+        post_body = _c_function_body(ble_events_code, "ble_post_mouse_event")
+        if post_body is None:
+            errors.append("ble_events.c: missing guarded ble_post_mouse_event")
+        else:
+            if "is_ble_ready()" not in post_body:
+                errors.append("ble_events.c: ble_post_mouse_event must check is_ble_ready()")
+            if "drv_loop_post_event" not in post_body:
+                errors.append("ble_events.c: ble_post_mouse_event must post the event")
+        mouse_handler_body = _c_function_body(ble_events_code, "mouse_event_handler")
+        if mouse_handler_body is None:
+            errors.append("ble_events.c: missing mouse_event_handler")
+        else:
+            for needed in (
+                "keyboard_mouse_generation_is_current(",
+                "ble_hid_lock()",
+                "is_ble_ready()",
+                "ble_hid_unlock()",
+            ):
+                if needed not in mouse_handler_body:
+                    errors.append(f"ble_events.c: mouse_event_handler must check {needed}")
+
+    keyboard_report_path = root / "components" / "tmk_core" / "common" / "esp32s3" / "keyboard_report.c"
+    if not keyboard_report_path.is_file():
+        errors.append(f"missing {keyboard_report_path}")
+    else:
+        keyboard_report_code = strip_c(keyboard_report_path.read_text(encoding="utf-8"))
+        for needed in ("ble_hid_send_mouse_report", "ble_post_mouse_event",
+                       "s_mouse_force_direct_send", "s_mouse_route_generation"):
+            if needed not in keyboard_report_code:
+                errors.append(f"keyboard_report.c: missing mouse routing element {needed}")
+        release_body = _c_function_body(keyboard_report_code, "keyboard_mouse_release_locked")
+        if release_body is None or "__atomic_add_fetch(&s_mouse_route_generation" not in release_body:
+            errors.append("keyboard_report.c: release must invalidate queued mouse reports")
+        else:
+            _require_call_order(
+                "keyboard_report.c", keyboard_report_code, "keyboard_mouse_release_locked",
+                ["__atomic_add_fetch(&s_mouse_route_generation", "s_mouse_force_direct_send = true", "mousekey_reset()"],
+                errors,
+            )
+        send_body = _c_function_body(keyboard_report_code, "send_mouse_to_queue")
+        if send_body is None or "s_mouse_force_direct_send" not in send_body:
+            errors.append("keyboard_report.c: send_mouse_to_queue must force direct send for releases")
+
+    control_path = root / "components" / "control" / "function_control.c"
+    if not control_path.is_file():
+        errors.append(f"missing {control_path}")
+    else:
+        control_code = strip_c(control_path.read_text(encoding="utf-8"))
+        _require_call_order(
+            "function_control.c", control_code, "update_report_target",
+            ["keyboard_mouse_release_locked", "function_state.report_target.target = target"],
+            errors,
+        )
+        _require_call_order(
+            "function_control.c", control_code, "update_ble_report_target_conn",
+            ["keyboard_mouse_release_locked", "ble_hid_set_active_connection",
+             "function_state.report_target.target = TARGET_BLE"],
+            errors,
+        )
+        _require_call_order(
+            "function_control.c", control_code, "toggle_ble_broadcast_mode",
+            ["keyboard_mouse_release_locked", "ble_hid_set_broadcast_mode"],
+            errors,
+        )
+
+    ble_device_path = root / "components" / "ble" / "ble_device.c"
+    if not ble_device_path.is_file():
+        errors.append(f"missing {ble_device_path}")
+    else:
+        ble_device_code = strip_c(ble_device_path.read_text(encoding="utf-8"))
+        _require_call_order(
+            "ble_device.c", ble_device_code, "deinit_ble_device",
+            ["ble_hid_begin_deinit", "keyboard_mouse_release_locked", "esp_hidd_dev_deinit"],
+            errors,
+        )
+        if "keyboard_mouse_reset();" in ble_device_code:
+            errors.append("ble_device.c: deinit must not use unsuppressed keyboard_mouse_reset()")
+
+    display_bt_path = root / "components" / "display" / "keyboard_gui_bluetooth.c"
+    if display_bt_path.is_file():
+        display_bt_code = strip_c(display_bt_path.read_text(encoding="utf-8"))
+        for forbidden in ("esp_hidd_dev_set_active_conn", "esp_hidd_dev_set_broadcast_mode",
+                          "esp_hidd_dev_input_set"):
+            if forbidden in display_bt_code:
+                errors.append(f"keyboard_gui_bluetooth.c: must use synchronized BLE helpers, not {forbidden}")
+    function_key_path = root / "components" / "keymap" / "function_key.c"
+    if function_key_path.is_file():
+        function_key_code = strip_c(function_key_path.read_text(encoding="utf-8"))
+        for forbidden in ("esp_hidd_dev_set_active_conn", "esp_hidd_dev_set_broadcast_mode"):
+            if forbidden in function_key_code:
+                errors.append(f"function_key.c: must use synchronized BLE helpers, not {forbidden}")
+
+    for path in (root / "components").rglob("*"):
+        if path.suffix in (".c", ".h") and path.is_file():
+            code = strip_c(path.read_text(encoding="utf-8"))
+            if "ble_post_mouse_event" in code and path.name not in (
+                "ble_events.c", "ble_events.h", "keyboard_report.c",
+            ):
+                errors.append(f"{path}: ble_post_mouse_event must only be used by the guarded BLE mouse path")
+
+
 def main():
     root = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
         pathlib.Path(__file__).resolve().parent.parent
@@ -526,6 +738,7 @@ def main():
             )
 
     check_boot_gate_wiring(root, errors)
+    check_mouse_invariants(root, errors)
 
     if errors:
         for error in errors:
@@ -535,7 +748,8 @@ def main():
     print(
         "Static checks passed: no update_report_target references; "
         "GAP/GATTS callback registration and advertising start call sites are unique; "
-        "USB boot gating and deferred-init wiring invariants hold"
+        "USB boot gating and deferred-init wiring invariants hold; "
+        "mouse report ID/descriptor and mouse-path routing invariants hold"
     )
     return 0
 

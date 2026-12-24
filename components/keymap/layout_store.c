@@ -92,6 +92,12 @@ static void nvs_read_keymap_cfg(void){
 		ESP_LOGI(NVS_TAG, "Success getting layout num");
 	}
 
+	if (layers == 0 || layers > LAYERS) {
+		ESP_LOGW(NVS_TAG, "Stored layout count %u is unsupported (max %u), using defaults", layers, LAYERS);
+		nvs_close(keymap_handle);
+		return;
+	}
+
 	// get layout version
 	err = nvs_get_u64(keymap_handle, LAYOUT_VERSION, &current_layout_version);
 	if (err != ESP_OK) {
@@ -102,7 +108,7 @@ static void nvs_read_keymap_cfg(void){
 		ESP_LOGI(NVS_TAG, "Success getting layout version: %llu", (unsigned long long)current_layout_version);
 	}
 
-	size_t str_size = (MAX_LAYOUT_NAME_LENGTH + 1) * layers;
+	size_t str_size = (MAX_LAYOUT_NAME_LENGTH + 1) * layers + 1;
 	char *layer_names = (char*)malloc(str_size);
 	if (!layer_names) {
 		ESP_LOGE(NVS_TAG, "no memory for layer name buffer");
@@ -248,6 +254,52 @@ esp_err_t nvs_reset_layouts(void)
 	return nvs_save_layouts();
 }
 
+static char *dup_layer_name(const char *name)
+{
+	size_t len = strlen(name) + 1;
+	char *copy = malloc(len);
+	if (copy) {
+		memcpy(copy, name, len);
+	}
+	return copy;
+}
+
+static esp_err_t nvs_append_missing_default_layers(void)
+{
+	if (layers_num >= LAYERS) {
+		return ESP_OK;
+	}
+
+	char **new_names = calloc(LAYERS, sizeof(char *));
+	if (!new_names) {
+		return ESP_ERR_NO_MEM;
+	}
+
+	for (uint8_t i = 0; i < layers_num; i++) {
+		new_names[i] = dup_layer_name(layer_names_arr[i]);
+		if (!new_names[i]) {
+			free_layer_names(&new_names, i);
+			return ESP_ERR_NO_MEM;
+		}
+	}
+
+	for (uint8_t i = layers_num; i < LAYERS; i++) {
+		new_names[i] = dup_layer_name(default_layout_names[i]);
+		if (!new_names[i]) {
+			free_layer_names(&new_names, i);
+			return ESP_ERR_NO_MEM;
+		}
+		memcpy(&keymaps[i][0][0], &_LAYERS[i][0][0], sizeof(keymaps[i]));
+	}
+
+	free_layer_names(&layer_names_arr, layers_num);
+	layer_names_arr = new_names;
+	layers_num = LAYERS;
+
+	ESP_LOGI(NVS_TAG, "Preserved stored layouts and added missing default layers (now %u layers)", layers_num);
+	return nvs_save_layouts();
+}
+
 //load the layouts from nvs
 void nvs_load_layouts(void)
 {
@@ -260,6 +312,12 @@ void nvs_load_layouts(void)
 		for(uint8_t i = 0; i < layers_num; i++){
 			size_t arr_size = sizeof(uint16_t) * MATRIX_ROWS * MATRIX_COLS;
 			nvs_read_blob(KEYMAP_NAMESPACE, layer_names_arr[i], &keymaps[i][0][0], &arr_size);
+		}
+		if (layers_num < LAYERS) {
+			esp_err_t err = nvs_append_missing_default_layers();
+			if (err != ESP_OK) {
+				ESP_LOGE(NVS_TAG, "Failed to migrate stored layouts: %s", esp_err_to_name(err));
+			}
 		}
 	} else {
 		ESP_LOGI(NVS_TAG,"Layouts not found on NVS, loading default layouts");

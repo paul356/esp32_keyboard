@@ -25,9 +25,11 @@
 #define _HAL_BLE_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <esp_err.h>
 #include "esp_gap_ble_api.h"
+#include "esp_hidd.h"
 
 // Forward declaration
 struct esp_hidd_dev_s;
@@ -83,6 +85,20 @@ bool is_ble_ready(void);
  * @return esp_hidd_dev_t* pointer, or NULL if BLE is not initialized
  */
 struct esp_hidd_dev_s* ble_get_hid_dev(void);
+
+/** @brief Send a packed mouse report synchronously to the active BLE route
+ *
+ * The report uses HID report ID 2 (`REPORT_ID_MOUSE`). Delivery is serialized
+ * with BLE init/deinit and connection-route changes.
+ */
+esp_err_t ble_hid_send_mouse_report(const uint8_t* report_data, size_t report_len);
+
+/** @brief Serialized BLE HID route operations used by report-target changes */
+esp_err_t ble_hid_set_active_connection(uint16_t conn_id);
+esp_err_t ble_hid_get_active_connection(uint16_t* conn_id);
+esp_err_t ble_hid_is_broadcast_mode(bool* enabled);
+esp_err_t ble_hid_set_broadcast_mode(bool enabled);
+esp_err_t ble_hid_get_connections(esp_hidd_conn_info_t* conn_list, size_t max_count, size_t* count);
 
 /** @brief Get the number of active BLE connections
  *

@@ -28,7 +28,6 @@
 #include "lvgl.h"
 #include "menu_icons.h"
 #include "menu_state_machine.h"
-#include "esp_hidd.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -639,8 +638,7 @@ static void fetch_and_display_conn_info(report_target_gui_t *gui, bool initializ
     }
 
     // TARGET_BLE - Get current BLE connections
-    esp_hidd_dev_t* hid_dev = ble_get_hid_dev();
-    if (!hid_dev) {
+    if (!is_ble_ready()) {
         gui->ble_device_count = 0;
         gui->ble_device_index = 0;
         lv_label_set_text(gui->conn_info_label, "BLE not ready");
@@ -648,7 +646,7 @@ static void fetch_and_display_conn_info(report_target_gui_t *gui, bool initializ
     }
 
     // Check if in broadcast mode
-    esp_err_t ret = esp_hidd_dev_is_broadcast_mode(hid_dev, &gui->is_broadcast_mode);
+    esp_err_t ret = ble_hid_is_broadcast_mode(&gui->is_broadcast_mode);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Failed to query broadcast mode: %s", esp_err_to_name(ret));
         gui->is_broadcast_mode = false;
@@ -675,7 +673,7 @@ static void fetch_and_display_conn_info(report_target_gui_t *gui, bool initializ
 
     esp_hidd_conn_info_t conn_list[CONFIG_BT_ACL_CONNECTIONS];
     size_t count = 0;
-    ret = esp_hidd_dev_get_connections(hid_dev, conn_list, CONFIG_BT_ACL_CONNECTIONS, &count);
+    ret = ble_hid_get_connections(conn_list, CONFIG_BT_ACL_CONNECTIONS, &count);
 
     if (ret != ESP_OK) {
         gui->ble_device_count = 0;
@@ -697,7 +695,7 @@ static void fetch_and_display_conn_info(report_target_gui_t *gui, bool initializ
     if (initialize_index) {
         // Find the active connection to set initial device index
         uint16_t active_conn_id = 0;
-        ret = esp_hidd_dev_get_active_conn(hid_dev, &active_conn_id);
+        ret = ble_hid_get_active_connection(&active_conn_id);
         if (ret == ESP_OK) {
             // Find the index of the active connection
             bool found = false;
@@ -984,19 +982,11 @@ esp_err_t keyboard_gui_report_target_action(void *user_ctx)
     esp_err_t ret = ESP_OK;
 
     if (target == TARGET_BLE) {
-        // Get IRK from current BLE connection
+        // Get IRK from current BLE connection target
         const char* irk = get_ble_irk();
 
-        // Set active connection (ble_conn_id can be 0, which is valid)
-        esp_hidd_dev_t* hid_dev = ble_get_hid_dev();
-        if (hid_dev) {
-            ret = esp_hidd_dev_set_active_conn(hid_dev, gui->ble_conn_id);
-            if (ret != ESP_OK) {
-                ESP_LOGE(TAG, "Failed to set active BLE connection: %s", esp_err_to_name(ret));
-            }
-        }
-
-        ret = update_report_target(target, (const uint8_t*)irk, ESP_BT_OCTET16_LEN);
+        // Releases old route, then switches active connection, then target.
+        ret = update_ble_report_target_conn(gui->ble_conn_id, (const uint8_t*)irk, ESP_BT_OCTET16_LEN);
     } else {
         ret = update_report_target(target, NULL, 0);
     }

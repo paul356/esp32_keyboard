@@ -22,6 +22,7 @@
 #include <string.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "esp_err.h"
 #include "esp_log.h"
 #include "quantum_keycodes.h"
@@ -285,6 +286,32 @@ const char* basic_key_codes[] = {
     "RShift",
     "RAlt",
     "RWin",
+    /* 0xE8 - 0xEF reserved */
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    /* Mouse keys (0xF0 - 0xFF) */
+    "MS_UP",
+    "MS_DOWN",
+    "MS_LEFT",
+    "MS_RIGHT",
+    "MS_BTN1",
+    "MS_BTN2",
+    "MS_BTN3",
+    "MS_BTN4",
+    "MS_BTN5",
+    "MS_WH_UP",
+    "MS_WH_DOWN",
+    "MS_WH_LEFT",
+    "MS_WH_RIGHT",
+    "MS_ACCEL0",
+    "MS_ACCEL1",
+    "MS_ACCEL2",
 };
 
 const quantum_funct_desc_t quantum_functs[] = {
@@ -388,7 +415,7 @@ int get_funct_arg_num(int idx)
 
 static const quantum_funct_desc_t* get_funct_from_name(const char* name)
 {
-    for (int i = 0; i < sizeof(quantum_functs) / sizeof(quantum_functs[0]); i++) {
+    for (size_t i = 0; i < sizeof(quantum_functs) / sizeof(quantum_functs[0]); i++) {
         if (name && strcmp(name, quantum_functs[i].desc) == 0) {
             return &quantum_functs[i];
         }
@@ -399,7 +426,7 @@ static const quantum_funct_desc_t* get_funct_from_name(const char* name)
 
 static const quantum_funct_desc_t* get_funct_from_code(uint16_t key_code)
 {
-    for (int i = 0; i < sizeof(quantum_functs) / sizeof(quantum_functs[0]); i++) {
+    for (size_t i = 0; i < sizeof(quantum_functs) / sizeof(quantum_functs[0]); i++) {
         if (key_code >= quantum_functs[i].min_code && key_code <= quantum_functs[i].max_code) {
             return &quantum_functs[i];
         }
@@ -423,7 +450,7 @@ static esp_err_t fill_mod_bit_name(uint16_t mod_code, char* buf, int buf_len)
     char* output = buf;
     int buf_size = buf_len;
     
-    int i;
+    size_t i;
     if (mod_code >= MOD_RCTL) {
         i = (sizeof(mod_bit_name) / sizeof(mod_bit_name[0])) >> 1;
     } else {
@@ -454,7 +481,7 @@ static esp_err_t fill_mod_bit_name(uint16_t mod_code, char* buf, int buf_len)
 
 static uint16_t get_mod_bit_from_name(const char* name)
 {
-    for (int i = 0; i < sizeof(mod_bit_name) / sizeof(mod_bit_name[0]); i++) {
+    for (size_t i = 0; i < sizeof(mod_bit_name) / sizeof(mod_bit_name[0]); i++) {
         if (strcmp(mod_bit_name[i].desc, name) == 0) {
             return mod_bit_name[i].mod_bit;
         }
@@ -626,6 +653,7 @@ esp_err_t parse_full_key_name(const char* full_name, uint16_t* keycode)
     int arg_idx = 0;
     while(head) {
         const char* prev_head = head;
+        (void)prev_head;
         err = copy_next_token(&head, ' ', scratch, sizeof(scratch));
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "get next token from key name %s, err=%d", prev_head, err);

@@ -43,7 +43,7 @@ enum custom_keycodes {
 
 // array to hold names of layouts for oled
 char default_layout_names[LAYERS][MAX_LAYOUT_NAME_LENGTH] = {
-    "Layer 0", "Layer 1", "Layer 2",
+    "Layer 0", "Layer 1", "Layer 2", "Mouse",
 };
 
 //NOTE: For this keymap due to wiring constraints the the two last rows on the left are wired unconventionally
@@ -64,9 +64,16 @@ uint16_t _LAYERS[LAYERS][MATRIX_ROWS][MATRIX_COLS] = {
         {_______,       _______,    _______,    _______,    XXXXXXX,    XXXXXXX,    XXXXXXX,    XXXXXXX,    _______,    KC_PGUP,    KC_PGDN,    _______,    XXXXXXX,    XXXXXXX}
     },
     {
-        {FUNCTION_KEY_INTRO, FUNCTION_KEY_DEVICE_INFO, FUNCTION_KEY_HOTSPOT, _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,   _______,    _______,    _______},
+        {FUNCTION_KEY_INTRO, FUNCTION_KEY_DEVICE_INFO, FUNCTION_KEY_HOTSPOT, TG(MOUSE_LAYER), _______,    _______,    _______,    _______,    _______,    _______,    _______,   _______,    _______,    _______},
         {_______,       _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______},
         {_______,       _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    XXXXXXX},
+        {_______,       _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    XXXXXXX,    XXXXXXX},
+        {_______,       _______,    _______,    _______,    XXXXXXX,    XXXXXXX,    XXXXXXX,    XXXXXXX,    _______,    _______,    _______,    _______,    XXXXXXX,    XXXXXXX}
+    },
+    {
+        {TG(MOUSE_LAYER), _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______},
+        {_______,       _______,    _______,    _______,    _______,    _______,    _______,    _______,    KC_MS_UP,   _______,    _______,    _______,    _______,    _______},
+        {_______,       _______,    _______,    _______,    _______,    _______,    _______,    KC_MS_LEFT, KC_MS_DOWN, KC_MS_RIGHT, KC_MS_BTN1, KC_MS_BTN2, _______,    XXXXXXX},
         {_______,       _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    XXXXXXX,    XXXXXXX},
         {_______,       _______,    _______,    _______,    XXXXXXX,    XXXXXXX,    XXXXXXX,    XXXXXXX,    _______,    _______,    _______,    _______,    XXXXXXX,    XXXXXXX}
     }

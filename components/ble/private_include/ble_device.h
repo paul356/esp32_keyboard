@@ -22,3 +22,6 @@
 #include "esp_hidd.h"
 
 esp_hidd_dev_t* ble_get_hid_dev(void);
+void ble_hid_lock_init(void);
+bool ble_hid_lock(void);
+void ble_hid_unlock(void);
