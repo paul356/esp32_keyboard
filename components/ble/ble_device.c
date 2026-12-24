@@ -99,6 +99,19 @@ esp_hidd_dev_t* ble_get_hid_dev(void) {
     return hid_dev;
 }
 
+bool ble_hid_host_connected(void)
+{
+    if (!ble_ready || !ble_hid_lock()) {
+        return false;
+    }
+    bool connected = false;
+    if (ble_ready && hid_dev != NULL) {
+        connected = esp_hidd_dev_connected(hid_dev);
+    }
+    ble_hid_unlock();
+    return connected;
+}
+
 static bool ble_hid_begin_deinit(void)
 {
     if (!ble_hid_lock()) {

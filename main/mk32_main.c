@@ -44,6 +44,8 @@
 #include "function_control.h"
 #include "keyboard_gui.h"
 #include "hid_desc.h"
+#include "password_manager.h"
+#include "quantum.h"
 
 //MK32 functions
 #include "matrix.h"
@@ -69,6 +71,34 @@ extern void rtc_matrix_deinit(void);
  * USB 2.0 permits only a small unconfigured current budget; 2 s covers normal
  * host enumeration while letting charge-only/charger boot fall back quickly. */
 #define USB_BOOT_ENUM_TIMEOUT_MS 2000u
+
+static bool password_output_ready(void *ctx)
+{
+    (void)ctx;
+    return keyboard_report_output_ready();
+}
+
+static bool password_type_to_host(const char *password, void *ctx)
+{
+    (void)ctx;
+    target_conn_e target = get_report_target();
+    if (!keyboard_report_target_ready(target)) {
+        return false;
+    }
+
+    keyboard_gui_set_input_bypass(true);
+    keyboard_report_output_begin();
+    send_string(password);
+    bool sent = keyboard_report_output_end();
+    keyboard_gui_set_input_bypass(false);
+    if (!sent) {
+        return false;
+    }
+
+    /* Best-effort post check: a disconnect or target change mid-typing must
+     * be reported as failure rather than claiming success. */
+    return get_report_target() == target && keyboard_report_target_ready(target);
+}
 
 static int32_t encoder_last_pos;
 static bool pos_inited = false;
@@ -238,6 +268,9 @@ void app_main()
     log_memory_usage("After NVS flash init");
 
     (void)register_keyboard_reporter();
+    password_manager_init();
+    password_manager_set_output_ready_callback(password_output_ready, NULL);
+    password_manager_set_output_callback(password_type_to_host, NULL);
     log_memory_usage("After keyboard reporter registration");
 
     enable_usb_hid();

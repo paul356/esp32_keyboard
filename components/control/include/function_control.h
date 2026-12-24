@@ -27,13 +27,7 @@
 #include "esp_wifi.h"
 #include "led_ctrl.h"
 #include "esp_gap_ble_api.h"
-
-typedef enum _target_conn_e {
-    TARGET_USB,
-    TARGET_BLE,
-    TARGET_BROADCAST,
-    TARGET_BUTT
-} target_conn_e;
+#include "report_target_policy.h"
 
 esp_err_t update_wifi_switch(bool flag);
 esp_err_t update_wifi_mode(wifi_mode_t mode, const char* ssid, const char* passwd);

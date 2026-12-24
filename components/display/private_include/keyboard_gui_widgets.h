@@ -348,3 +348,28 @@ esp_err_t keyboard_gui_prepare_about(struct menu_item *self);
  * @return esp_err_t ESP_OK on success
  */
 esp_err_t keyboard_gui_post_about(struct menu_item *self);
+
+/**
+ * @brief Prepare/Post functions for the secure password manager screens
+ */
+esp_err_t keyboard_gui_prepare_passwords_add(struct menu_item *self);
+esp_err_t keyboard_gui_prepare_passwords_list(struct menu_item *self);
+esp_err_t keyboard_gui_prepare_passwords_input(struct menu_item *self);
+esp_err_t keyboard_gui_prepare_passwords_delete(struct menu_item *self);
+esp_err_t keyboard_gui_post_passwords(struct menu_item *self);
+
+/**
+ * @brief Shared input handler and ENTER action for password manager screens
+ */
+bool keyboard_gui_passwords_handle_input(void *user_ctx, input_event_e input_event, char key_code);
+esp_err_t keyboard_gui_passwords_action(void *user_ctx);
+
+/**
+ * @brief Poll async password output completion from the GUI update tick
+ */
+void keyboard_gui_passwords_poll(void);
+
+/**
+ * @brief True while the Input Password screen is waiting for its output worker
+ */
+bool keyboard_gui_passwords_is_typing(void);

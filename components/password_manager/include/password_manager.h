@@ -1,0 +1,68 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * Firmware password manager facade: ESP-IDF adapter wiring mbedTLS,
+ * NVS, esp_fill_random and esp_timer into the pure vault core.
+ */
+
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "password_vault.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Called with a NUL-terminated printable password to type to the active
+ * HID report target. Runs on the dedicated output worker task and returns
+ * true only when the full string was sent successfully. */
+typedef bool (*password_manager_output_fn)(const char *password, void *ctx);
+
+/* Synchronous readiness probe for the currently selected report target. */
+typedef bool (*password_manager_output_ready_fn)(void *ctx);
+
+void password_manager_init(void);
+void password_manager_set_output_callback(password_manager_output_fn fn, void *ctx);
+void password_manager_set_output_ready_callback(password_manager_output_ready_fn fn, void *ctx);
+bool password_manager_has_output_callback(void);
+
+pm_status_t password_manager_vault_probe(bool *initialized);
+pm_status_t password_manager_setup_local(const char *local_password, size_t local_len);
+pm_status_t password_manager_unlock(const char *local_password, size_t local_len);
+void password_manager_lock(void);
+bool password_manager_is_unlocked(void);
+uint32_t password_manager_lockout_remaining_s(void);
+
+pm_status_t password_manager_exists(uint8_t id, bool *exists);
+pm_status_t password_manager_add(const char *name, size_t name_len,
+                                 const char *password, size_t password_len,
+                                 uint8_t *out_id);
+/* Plaintext metadata access; does not require an unlocked vault. */
+pm_status_t password_manager_list(pm_entry_t *entries, size_t max_entries, size_t *count_out);
+pm_status_t password_manager_get_name(uint8_t id, char *out, size_t out_cap, size_t *out_len);
+/* Password decryption and deletion require an unlocked vault. */
+pm_status_t password_manager_get_password(uint8_t id, char *out, size_t out_cap, size_t *out_len);
+pm_status_t password_manager_delete(uint8_t id);
+
+/* Generate a strong random password (character classes guaranteed). */
+bool password_manager_generate_password(char *out, size_t out_size, size_t length);
+
+/* Validate and queue a decrypted password for typing on the dedicated output
+ * worker. Returns PM_OK once accepted (UI should then show "Typing..."), or
+ * PM_ERR_OUTPUT immediately if the target is not ready / callbacks are absent,
+ * PM_ERR_BUSY if another output job is active, or a validation error. */
+pm_status_t password_manager_type_password_async(const char *password, size_t password_len);
+
+/* Query the async output worker state and last result. result_out is PM_OK on
+ * success and PM_ERR_OUTPUT on worker/target failure (meaningful when state is
+ * SUCCESS or FAILED). */
+pm_output_state_t password_manager_output_state(pm_status_t *result_out);
+bool password_manager_output_is_typing(void);
+
+#ifdef __cplusplus
+}
+#endif

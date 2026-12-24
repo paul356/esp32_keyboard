@@ -195,6 +195,11 @@ struct menu_item* menu_state_get_current_menu(void)
     return s_menu_context.current_menu;
 }
 
+void menu_state_touch_activity(void)
+{
+    s_menu_context.last_activity_time = esp_timer_get_time() / 1000;
+}
+
 uint32_t menu_state_get_timeout_ms(void)
 {
     return s_menu_context.timeout_ms;
@@ -487,6 +492,17 @@ static void menu_setup_tree(void)
     struct menu_item *snake_game = menu_item_create("Snake", &snake_icon, keyboard_gui_prepare_snake, keyboard_gui_post_snake, keyboard_gui_snake_handle_input, keyboard_gui_snake_action);
     menu_item_add_child(games_menu, snake_game);
 
+    // Create Passwords menu and its sub-items
+    struct menu_item *passwords_menu = menu_item_create("Passwords", NULL, keyboard_gui_prepare_nonleaf_item, keyboard_gui_post_nonleaf_item, NULL, NULL);
+    struct menu_item *pw_add = menu_item_create("Add Password", NULL, keyboard_gui_prepare_passwords_add, keyboard_gui_post_passwords, keyboard_gui_passwords_handle_input, keyboard_gui_passwords_action);
+    struct menu_item *pw_list = menu_item_create("List Passwords", NULL, keyboard_gui_prepare_passwords_list, keyboard_gui_post_passwords, keyboard_gui_passwords_handle_input, keyboard_gui_passwords_action);
+    struct menu_item *pw_input = menu_item_create("Input Password", NULL, keyboard_gui_prepare_passwords_input, keyboard_gui_post_passwords, keyboard_gui_passwords_handle_input, keyboard_gui_passwords_action);
+    struct menu_item *pw_delete = menu_item_create("Delete Password", NULL, keyboard_gui_prepare_passwords_delete, keyboard_gui_post_passwords, keyboard_gui_passwords_handle_input, keyboard_gui_passwords_action);
+    menu_item_add_child(passwords_menu, pw_add);
+    menu_item_add_child(passwords_menu, pw_list);
+    menu_item_add_child(passwords_menu, pw_input);
+    menu_item_add_child(passwords_menu, pw_delete);
+
     // Add main menu children
     menu_item_add_child(s_menu_context.root_menu, keyboard_mode_menu);
     menu_item_add_child(s_menu_context.root_menu, bluetooth_menu);
@@ -494,6 +510,7 @@ static void menu_setup_tree(void)
     menu_item_add_child(s_menu_context.root_menu, led_menu);
     //menu_item_add_child(s_menu_context.root_menu, advanced_menu);
     menu_item_add_child(s_menu_context.root_menu, games_menu);
+    menu_item_add_child(s_menu_context.root_menu, passwords_menu);
     menu_item_add_child(s_menu_context.root_menu, about);
 
     // Create keyboard mode submenu items

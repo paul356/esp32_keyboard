@@ -117,3 +117,13 @@ esp_err_t keyboard_gui_suspend(void);
  * @return esp_err_t ESP_OK on success
  */
 esp_err_t keyboard_gui_resume(void);
+
+/**
+ * @brief Temporarily let HID reports from the calling task bypass menu key capture.
+ *
+ * Used by the password manager output path so send_string() reaches the active
+ * report target while the menu is still active. Other tasks remain intercepted.
+ *
+ * @param bypass true to bypass menu capture for the current task, false to restore
+ */
+void keyboard_gui_set_input_bypass(bool bypass);

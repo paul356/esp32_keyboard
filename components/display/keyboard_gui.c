@@ -29,6 +29,8 @@
 #include "key_definitions.h"
 #include "action_code.h"
 #include "keycode.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "keyboard_gui.h"
 #include "lcd_hardware_internal.h"
 #include "menu_state_machine.h"
@@ -61,6 +63,7 @@ ESP_EVENT_DEFINE_BASE(KEYBOARD_GUI_EVENTS);
 static bool s_gui_initialized = false;
 static esp_timer_handle_t s_update_timer = NULL;
 static uint32_t s_current_update_period_ms = UPDATE_LVGL_PERIOD_MS;
+static void *volatile s_input_bypass_owner = NULL;
 
 static void update_lvgl_timer_func(void *arg)
 {
@@ -85,6 +88,9 @@ static void update_lvgl_event_handler(void *arg, esp_event_base_t base, int32_t 
 static void gui_input_event_handler(void *arg, esp_event_base_t base, int32_t id, void *event_data)
 {
     if (base == KEYBOARD_GUI_EVENTS && id == GUI_INPUT_EVENT) {
+        if (keyboard_gui_passwords_is_typing()) {
+            return;
+        }
         input_event_data_t* input_evt_data = ((input_event_data_t *)event_data);
         menu_state_process_event(input_evt_data->input_event, input_evt_data->keycode);
     }
@@ -155,8 +161,11 @@ void keyboard_gui_update(void)
         return;
     }
 
-    // Update menu timeout
-    menu_state_update_timeout();
+    // Poll async password output result and pause menu timeout while typing.
+    keyboard_gui_passwords_poll();
+    if (!keyboard_gui_passwords_is_typing()) {
+        menu_state_update_timeout();
+    }
 
     // The menu state machine handles all state transitions via prepare_gui_func and post_gui_func
     // No special handling needed here - all menu items manage themselves
@@ -182,6 +191,11 @@ bool keyboard_gui_handle_key_input(uint8_t mods, uint8_t *scan_code, int code_le
 {
     if (!s_gui_initialized) {
         ESP_LOGW(TAG, "Keyboard GUI not initialized");
+        return false;
+    }
+
+    if (s_input_bypass_owner != NULL &&
+        s_input_bypass_owner == (void *)xTaskGetCurrentTaskHandle()) {
         return false;
     }
 
@@ -265,6 +279,11 @@ bool keyboard_gui_handle_key_input(uint8_t mods, uint8_t *scan_code, int code_le
         keyboard_gui_update_stats(keycode_count);
         return false;
     }
+}
+
+void keyboard_gui_set_input_bypass(bool bypass)
+{
+    s_input_bypass_owner = bypass ? (void *)xTaskGetCurrentTaskHandle() : NULL;
 }
 
 esp_err_t keyboard_gui_post_input_event_isr(input_event_e event, char keycode)
