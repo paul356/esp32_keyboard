@@ -23,6 +23,7 @@
 #include "esp_gattc_api.h"
 #include "esp_gatt_defs.h"
 #include "esp_gap_ble_api.h"
+#include "ble_recovery_policy.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,6 +32,10 @@ extern "C" {
 esp_err_t ble_gap_set_sec_params(void);
 void ble_gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param);
 esp_err_t ble_gap_adv_to_any(const char* adv_name, bool slow);
+esp_err_t ble_gap_recovery_init(void);
+void ble_gap_recovery_deinit(void);
+void ble_gap_notify_connected(void);
+void ble_gap_request_adv_recovery(void);
 esp_err_t ble_gap_update_conn_params_for_addr(esp_bd_addr_t bda, bool fast);
 esp_err_t ble_clear_all_bonds(void);
 

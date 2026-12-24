@@ -106,7 +106,14 @@ static void ble_hidd_event_callback(void *handler_args, esp_event_base_t base, i
         break;
     }
     case ESP_HIDD_DISCONNECT_EVENT: {
-        ESP_LOGI(TAG, "DISCONNECT: %s", esp_hid_disconnect_reason_str(esp_hidd_dev_transport_get(param->disconnect.dev), param->disconnect.reason));
+        const char *reason = esp_hid_disconnect_reason_str(
+            esp_hidd_dev_transport_get(param->disconnect.dev),
+            param->disconnect.reason);
+        ESP_LOGW(TAG, "DISCONNECT: reason=%d (0x%x, %s)",
+                 param->disconnect.reason,
+                 (unsigned)param->disconnect.reason,
+                 reason);
+        ble_gap_request_adv_recovery();
         break;
     }
     case ESP_HIDD_STOP_EVENT: {
@@ -122,6 +129,27 @@ static void ble_hidd_event_callback(void *handler_args, esp_event_base_t base, i
 bool is_ble_ready()
 {
     return ble_ready;
+}
+
+esp_err_t ble_get_connection_count(uint32_t *count)
+{
+    if (count == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *count = 0;
+
+    if (!ble_ready || hid_dev == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_hidd_conn_info_t connections[4];
+    size_t connected = 0;
+    esp_err_t ret = esp_hidd_dev_get_connections(hid_dev, connections, 4, &connected);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    *count = (uint32_t)connected;
+    return ESP_OK;
 }
 
 esp_err_t ble_set_adv_speed(bool slow)
@@ -163,12 +191,15 @@ void top_gatts_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if,
 {
     if (event == ESP_GATTS_CONNECT_EVT && gatts_if == layout_service_get_gatts_if()) {
         // Restart advertising to allow additional connections (only once per physical connection)
-        const char *ble_name = get_ble_name();
-        esp_err_t ret = ble_gap_adv_to_any(ble_name, false);
-        if (ret != ESP_OK)
-        {
-            ESP_LOGE(TAG, "Failed to start advertising for bonded devices: %s", esp_err_to_name(ret));
-        }
+        ble_gap_notify_connected();
+    }
+    if (event == ESP_GATTS_DISCONNECT_EVT) {
+        ESP_LOGW(TAG, "GATTS DISCONNECT: conn_id=%u reason=0x%x (%s) bda=" ESP_BD_ADDR_STR,
+                 (unsigned)param->disconnect.conn_id,
+                 (unsigned)param->disconnect.reason,
+                 esp_hid_disconnect_reason_str(ESP_HID_TRANSPORT_BLE, param->disconnect.reason),
+                 ESP_BD_ADDR_HEX(param->disconnect.remote_bda));
+        ble_gap_request_adv_recovery();
     }
     // Check if this is a registration event for our custom service
     if ((event == ESP_GATTS_REG_EVT && param->reg.app_id == LAYOUT_SERVICE_UUID) ||
@@ -292,6 +323,12 @@ esp_err_t init_ble_device(const char *adv_name)
         return ret;
     }
 
+    ret = ble_gap_recovery_init();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to initialize BLE advertising recovery: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
     ret = ble_gap_adv_to_any(adv_name, false);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "GAP adv_start failed: %d", ret);
@@ -323,6 +360,9 @@ esp_err_t deinit_ble_device(void)
     }
 
     ESP_LOGI(TAG, "Deinitializing BLE device");
+
+    // Cancel advertising recovery before tearing down the stack.
+    ble_gap_recovery_deinit();
 
     // Stop advertising if active
     ret = esp_ble_gap_stop_advertising();
