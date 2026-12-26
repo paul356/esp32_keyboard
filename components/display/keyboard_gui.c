@@ -35,6 +35,7 @@
 #include "lcd_hardware_internal.h"
 #include "menu_state_machine.h"
 #include "keyboard_gui_widgets.h"
+#include "function_key.h"
 
 #define UPDATE_LVGL_PERIOD_MS  250  // Update LVGL every second
 
@@ -55,6 +56,7 @@ enum {
     UPDATE_LVGL_EVENT = 0,  // Update LVGL display
     GUI_INPUT_EVENT,
     PROMPT_FOR_PASSKEY_EVENT,
+    OPEN_PASSWORD_PICKER_EVENT,
 };
 
 ESP_EVENT_DEFINE_BASE(KEYBOARD_GUI_EVENTS);
@@ -104,6 +106,16 @@ static void prompt_for_passkey_event_handler(void *arg, esp_event_base_t base, i
     }
 }
 
+static void open_password_picker_event_handler(void *arg, esp_event_base_t base, int32_t id, void *event_data)
+{
+    if (base == KEYBOARD_GUI_EVENTS && id == OPEN_PASSWORD_PICKER_EVENT) {
+        if (keyboard_gui_passwords_is_typing()) {
+            return;
+        }
+        keyboard_gui_passwords_open_picker();
+    }
+}
+
 static esp_err_t start_gui_routine_task(void)
 {
     ESP_RETURN_ON_ERROR(drv_loop_register_handler(KEYBOARD_GUI_EVENTS, UPDATE_LVGL_EVENT, update_lvgl_event_handler, NULL), TAG, "Failed to register LVGL update event handler");
@@ -111,6 +123,8 @@ static esp_err_t start_gui_routine_task(void)
     ESP_RETURN_ON_ERROR(drv_loop_register_handler(KEYBOARD_GUI_EVENTS, GUI_INPUT_EVENT, gui_input_event_handler, NULL), TAG, "Failed to register gui input event handler");
 
     ESP_RETURN_ON_ERROR(drv_loop_register_handler(KEYBOARD_GUI_EVENTS, PROMPT_FOR_PASSKEY_EVENT, prompt_for_passkey_event_handler, NULL), TAG, "Failed to register prompt for passkey event handler");
+
+    ESP_RETURN_ON_ERROR(drv_loop_register_handler(KEYBOARD_GUI_EVENTS, OPEN_PASSWORD_PICKER_EVENT, open_password_picker_event_handler, NULL), TAG, "Failed to register open password picker event handler");
 
     const esp_timer_create_args_t update_timer_args = {
         .callback = &update_lvgl_timer_func,
@@ -140,6 +154,8 @@ esp_err_t keyboard_gui_init(void)
         ESP_LOGE(TAG, "Menu state machine init failed");
         return ESP_FAIL;
     }
+
+    function_key_set_password_picker_callback(keyboard_gui_passwords_request_open);
 
     keyboard_gui_init_keyboard_stats();
 
@@ -294,6 +310,16 @@ esp_err_t keyboard_gui_post_input_event_isr(input_event_e event, char keycode)
     };
 
     return drv_loop_post_event_isr(KEYBOARD_GUI_EVENTS, GUI_INPUT_EVENT, &input_evt_data, sizeof(input_evt_data));
+}
+
+void keyboard_gui_passwords_request_open(void)
+{
+    esp_err_t ret = drv_loop_post_event(KEYBOARD_GUI_EVENTS,
+                                        OPEN_PASSWORD_PICKER_EVENT,
+                                        NULL, 0, 0);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to post open password picker event: %s", esp_err_to_name(ret));
+    }
 }
 
 esp_err_t keyboard_gui_post_prompt_for_passkey_event(struct menu_item *bt_pair_pc,

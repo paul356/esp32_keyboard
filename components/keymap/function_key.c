@@ -29,37 +29,12 @@
 
 #define TAG "FunctionKey"
 
-// need a string for each function key code
-// string should be strictly less than MAX_TOKEN_LEN
-const char* function_key_strs[FUNCTION_KEY_NUM] = {
-    "info",
-    "intro",
-    "hotspot",
-    "toggle_nkro",
-    "clear_bonds",
-    "toggle_broadcast"
-};
-
 static char ip_str[20];
+static function_key_password_picker_fn s_password_picker_fn = NULL;
 
-const char *get_function_key_str(uint16_t keycode)
+void function_key_set_password_picker_callback(function_key_password_picker_fn fn)
 {
-    if (keycode >= FUNCTION_KEY_MIN && keycode <= FUNCTION_KEY_MAX) {
-        return function_key_strs[keycode - FUNCTION_KEY_MIN];
-    } else {
-        return NULL;
-    }
-}
-
-esp_err_t parse_function_key_str(const char* str, uint16_t *keycode)
-{
-    for (int i = 0; i < sizeof(function_key_strs) / sizeof(function_key_strs[0]); i++) {
-        if (strcmp(str, function_key_strs[i]) == 0) {
-            *keycode = FUNCTION_KEY_MIN + (uint16_t)i;
-            return ESP_OK;
-        }
-    }
-    return ESP_FAIL;
+    s_password_picker_fn = fn;
 }
 
 const int title_length = 20;
@@ -189,6 +164,13 @@ esp_err_t process_function_key(uint16_t keycode)
         }
         break;
     }
+    case FUNCTION_KEY_INPUT_PASSWORD:
+        if (s_password_picker_fn) {
+            s_password_picker_fn();
+        } else {
+            ESP_LOGW(TAG, "Password picker is not available");
+        }
+        break;
     default:
         SEND_STRING("Unkonwn function key!");
     }

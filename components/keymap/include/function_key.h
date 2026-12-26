@@ -34,10 +34,17 @@ enum {
     FUNCTION_KEY_TOGGLE_NKRO,
     FUNCTION_KEY_CLEAR_BLE_BONDS,
     FUNCTION_KEY_TOGGLE_BROADCAST_MODE,
+    FUNCTION_KEY_INPUT_PASSWORD,
     FUNCTION_KEY_BUTT
 };
+
+typedef void (*function_key_password_picker_fn)(void);
 
 const char *get_function_key_str(uint16_t keycode);
 esp_err_t parse_function_key_str(const char* str, uint16_t *keycode);
 esp_err_t process_function_key(uint16_t keycode);
+
+/* Register the UI callback used by FUNCTION_KEY_INPUT_PASSWORD. The callback
+ * only requests the picker UI; it must not send HID input itself. */
+void function_key_set_password_picker_callback(function_key_password_picker_fn fn);
 

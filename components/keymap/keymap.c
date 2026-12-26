@@ -64,7 +64,7 @@ uint16_t _LAYERS[LAYERS][MATRIX_ROWS][MATRIX_COLS] = {
         {_______,       _______,    _______,    _______,    XXXXXXX,    XXXXXXX,    XXXXXXX,    XXXXXXX,    _______,    KC_PGUP,    KC_PGDN,    _______,    XXXXXXX,    XXXXXXX}
     },
     {
-        {FUNCTION_KEY_INTRO, FUNCTION_KEY_DEVICE_INFO, FUNCTION_KEY_HOTSPOT, TG(MOUSE_LAYER), _______,    _______,    _______,    _______,    _______,    _______,    _______,   _______,    _______,    _______},
+        {FUNCTION_KEY_INTRO, FUNCTION_KEY_DEVICE_INFO, FUNCTION_KEY_HOTSPOT, TG(MOUSE_LAYER), FUNCTION_KEY_INPUT_PASSWORD, _______,    _______,    _______,    _______,    _______,    _______,   _______,    _______,    _______},
         {_______,       _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______},
         {_______,       _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    XXXXXXX},
         {_______,       _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    _______,    XXXXXXX,    XXXXXXX},

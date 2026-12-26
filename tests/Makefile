@@ -14,9 +14,24 @@ ACTION_LAYER_SRC = ../components/tmk_core/common/action_layer.c
 KEY_DEF_SRC = ../components/keymap/key_definitions.c
 PASSWORD_POLICY_SRC = ../components/password_manager/password_policy.c
 PASSWORD_SETUP_POLICY_SRC = ../components/password_manager/password_setup_policy.c
+PASSWORD_PICKER_POLICY_SRC = ../components/password_manager/password_picker_policy.c
 PASSWORD_VAULT_SRC = ../components/password_manager/password_vault.c
 PASSWORD_CRYPTO_SRC = ../components/password_manager/password_crypto_mbedtls.c
 PASSWORD_INCLUDES = -I../components/password_manager/include
+FUNCTION_KEY_NAMES_SRC = ../components/keymap/function_key_names.c
+FUNCTION_KEY_TEST_CFLAGS = $(CFLAGS) -Wno-unused-parameter -DMOUSEKEY_ENABLE \
+                          -DNO_ACTION_TAPPING -DNO_ACTION_ONESHOT -DNO_PRINT \
+                          -DNO_DEBUG '-DPSTR(x)=x' -include stddef.h
+FUNCTION_KEY_TEST_INCLUDES = -Istubs -I../components/keymap/include \
+                             -I../components/quantum -I../components/quantum/audio \
+                             -I../components/quantum/process_keycode \
+                             -I../components/tmk_core/common \
+                             -I../components/display/include \
+                             -I../components/display/private_include \
+                             -I../components/led_ctrl/include -I../components/miscs/include \
+                             -I../components/pwr_mgmt/include -I../components/wifi/include \
+                             -I../components/hid_desc/include -I../components/ble/include \
+                             -I../components/control/include
 # Host crypto test: require mbedTLS sources shipped with ESP-IDF and fail
 # loudly if they cannot be resolved (never silently skip crypto coverage).
 MBEDTLS_HOST_DIR ?= $(firstword $(wildcard $(IDF_PATH)/components/mbedtls/mbedtls \
@@ -42,10 +57,13 @@ ACTION_INCLUDES = -Istubs -I../components/keymap/include -I../components/quantum
 ACTION_CFLAGS = $(CFLAGS) -Wno-unused-parameter -Wno-type-limits \
                 -DMOUSEKEY_ENABLE -DNO_ACTION_TAPPING -DNO_ACTION_ONESHOT \
                 -DNO_PRINT -DNO_DEBUG -ffunction-sections -fdata-sections
+MENU_STATE_TEST_INCLUDES = -Istubs -I../components/display/include \
+                           -I../components/display/private_include
 TEST_BINS = test_ble_recovery_policy test_boot_gate_policy test_report_target_policy \
             test_password_layout \
             test_mouse_report test_mousekey test_key_definitions test_mouse_actions \
-            test_password_manager test_password_setup_policy
+            test_password_manager test_password_setup_policy \
+            test_password_picker_policy test_function_key test_menu_state_timeout
 MBEDTLS_HOST_OK := $(and $(MBEDTLS_HOST_DIR),$(wildcard $(MBEDTLS_HOST_DIR)/include/mbedtls/gcm.h),$(wildcard $(MBEDTLS_HOST_DIR)/library/gcm.c))
 ifeq ($(MBEDTLS_HOST_OK),)
 TEST_BINS += test_password_crypto_unavailable
@@ -79,8 +97,36 @@ test_mouse_report: test_mouse_report.c $(MOUSE_REPORT_SRC) ../components/tmk_cor
 test_mousekey: test_mousekey.c $(MOUSEKEY_SRC) $(MOUSE_SESSION_SRC) ../components/tmk_core/common/mousekey.h
 	$(CC) $(CFLAGS) -DNO_PRINT -DNO_DEBUG $(TMK_COMMON_INC) $(MOUSEKEY_SRC) $(MOUSE_SESSION_SRC) test_mousekey.c -o $@
 
-test_key_definitions: test_key_definitions.c $(KEY_DEF_SRC) stubs/esp_err.h stubs/esp_log.h
-	$(CC) $(CFLAGS) $(KEY_DEF_INCLUDES) $(KEY_DEF_SRC) test_key_definitions.c -o $@
+test_key_definitions: test_key_definitions.c $(KEY_DEF_SRC) $(FUNCTION_KEY_NAMES_SRC) \
+                      stubs/esp_err.h stubs/esp_log.h
+	$(CC) $(CFLAGS) $(KEY_DEF_INCLUDES) $(KEY_DEF_SRC) $(FUNCTION_KEY_NAMES_SRC) \
+		test_key_definitions.c -o $@
+
+test_password_picker_policy: test_password_picker_policy.c $(PASSWORD_PICKER_POLICY_SRC) \
+                             ../components/password_manager/include/password_picker_policy.h
+	$(CC) $(CFLAGS) $(PASSWORD_INCLUDES) $(PASSWORD_PICKER_POLICY_SRC) \
+		test_password_picker_policy.c -o $@
+
+test_function_key: test_function_key.c ../components/keymap/keymap.c \
+                   ../components/keymap/function_key.c $(FUNCTION_KEY_NAMES_SRC) \
+                   stubs/esp_err.h stubs/esp_log.h stubs/esp_event.h \
+                   stubs/esp_wifi.h stubs/esp_gap_ble_api.h
+	$(CC) $(FUNCTION_KEY_TEST_CFLAGS) $(FUNCTION_KEY_TEST_INCLUDES) \
+		../components/keymap/keymap.c ../components/keymap/function_key.c \
+		$(FUNCTION_KEY_NAMES_SRC) test_function_key.c -o $@
+
+test_menu_state_timeout: test_menu_state_timeout.c \
+                         ../components/display/menu_state_machine.c \
+                         ../components/display/keyboard_gui_password_picker.c \
+                         ../components/display/private_include/menu_state_machine.h \
+                         ../components/display/private_include/keyboard_gui_widgets.h \
+                         ../components/display/private_include/keyboard_gui_internal.h \
+                         stubs/esp_err.h stubs/esp_log.h stubs/lvgl.h \
+                         stubs/esp_timer.h stubs/esp_heap_caps.h stubs/hal_ble.h
+	$(CC) $(CFLAGS) $(MENU_STATE_TEST_INCLUDES) \
+		../components/display/menu_state_machine.c \
+		../components/display/keyboard_gui_password_picker.c \
+		test_menu_state_timeout.c -o $@
 
 test_mouse_actions: test_mouse_actions.c $(ACTION_SRC) $(ACTION_LAYER_SRC) $(MOUSEKEY_SRC) \
                     $(MOUSE_REPORT_SRC) $(MOUSE_MODE_SRC) $(MOUSE_SESSION_SRC)
@@ -118,6 +164,9 @@ test: $(TEST_BINS) check
 	./test_mouse_actions
 	./test_password_manager
 	./test_password_setup_policy
+	./test_password_picker_policy
+	./test_function_key
+	./test_menu_state_timeout
 	$(CRYPTO_TEST_CMD)
 
 check:
