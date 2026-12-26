@@ -17,6 +17,7 @@
 #include "keyboard_gui_widgets.h"
 #include "password_manager.h"
 #include "password_setup_policy.h"
+#include "password_picker_policy.h"
 #include "password_layout.h"
 
 #define TAG "gui_passwords"
@@ -33,6 +34,7 @@ typedef enum {
     PW_GUI_ADD = 0,
     PW_GUI_LIST,
     PW_GUI_INPUT,
+    PW_GUI_PICKER,
     PW_GUI_DELETE
 } password_gui_mode_t;
 
@@ -65,6 +67,14 @@ typedef enum {
     DELETE_STATE_DONE
 } delete_state_t;
 
+typedef enum {
+    PICKER_STATE_LIST = 0,
+    PICKER_STATE_LOCAL,
+    PICKER_STATE_TYPING,
+    PICKER_STATE_DONE,
+    PICKER_STATE_FAILED
+} picker_state_t;
+
 typedef struct {
     password_gui_mode_t mode;
     int state;
@@ -88,12 +98,14 @@ typedef struct {
     pm_entry_t *entries;
     size_t entry_count;
     size_t scroll_offset;
+    pm_picker_state_t picker;
 
     char status[PW_STATUS_BUF_SIZE];
 } password_gui_t;
 
 static void password_gui_render(password_gui_t *gui);
 static void password_gui_load_list(password_gui_t *gui);
+static void password_gui_load_picker(password_gui_t *gui);
 static password_gui_t *s_active_input_gui = NULL;
 
 static void password_gui_appendf(char *buf, size_t cap, size_t *len, const char *fmt, ...)
@@ -239,6 +251,10 @@ static void password_gui_reset_flow(password_gui_t *gui)
         break;
     case PW_GUI_INPUT:
         gui->state = INPUT_STATE_ID;
+        break;
+    case PW_GUI_PICKER:
+        gui->state = PICKER_STATE_LIST;
+        pm_picker_init(&gui->picker, 0, PW_LIST_VISIBLE_ITEMS);
         break;
     case PW_GUI_DELETE:
         gui->state = DELETE_STATE_UNLOCK;
@@ -439,6 +455,70 @@ static void password_gui_render(password_gui_t *gui)
         }
         break;
 
+    case PW_GUI_PICKER:
+        switch (gui->state) {
+        case PICKER_STATE_LIST:
+            title = "Select password ID";
+            if (gui->entry_count == 0) {
+                password_gui_appendf(body, sizeof(body), &len,
+                                     "No saved passwords\nEsc: exit");
+            } else {
+                size_t start = pm_picker_visible_start(&gui->picker);
+                size_t visible = pm_picker_visible_count(&gui->picker);
+                for (size_t i = 0; i < visible; i++) {
+                    size_t index = start + i;
+                    const pm_entry_t *entry = &gui->entries[index];
+                    password_gui_appendf(body, sizeof(body), &len,
+                                         "%s%c ID %02u  %s",
+                                         i == 0 ? "" : "\n",
+                                         index == gui->picker.selected ? '>' : ' ',
+                                         (unsigned)entry->id, entry->name);
+                }
+                if (gui->entry_count > visible) {
+                    password_gui_appendf(body, sizeof(body), &len,
+                                         "\n%u-%u of %u  Up/Dn",
+                                         (unsigned)(start + 1u),
+                                         (unsigned)(start + visible),
+                                         (unsigned)gui->entry_count);
+                } else {
+                    password_gui_appendf(body, sizeof(body), &len,
+                                         "\n%u of %u  Up/Dn",
+                                         (unsigned)(gui->picker.selected + 1u),
+                                         (unsigned)gui->entry_count);
+                }
+            }
+            break;
+        case PICKER_STATE_LOCAL:
+            title = "Input Password";
+            password_gui_masked_input(masked, sizeof(masked), gui);
+            password_gui_appendf(body, sizeof(body), &len,
+                                 "ID %02u local password\n> %s",
+                                 (unsigned)gui->id, masked);
+            show_lockout = true;
+            break;
+        case PICKER_STATE_TYPING:
+            title = "Input Password";
+            password_gui_appendf(body, sizeof(body), &len,
+                                 "Typing ID %02u to host...\nPlease wait",
+                                 (unsigned)gui->id);
+            break;
+        case PICKER_STATE_DONE:
+            title = "Input Password";
+            password_gui_appendf(body, sizeof(body), &len,
+                                 "Typed ID %02u to host\nEnter: new  Esc: exit",
+                                 (unsigned)gui->id);
+            break;
+        case PICKER_STATE_FAILED:
+            title = "Input Password";
+            password_gui_appendf(body, sizeof(body), &len,
+                                 "Typing ID %02u failed\nEnter: new  Esc: exit",
+                                 (unsigned)gui->id);
+            break;
+        default:
+            break;
+        }
+        break;
+
     case PW_GUI_DELETE:
         title = "Delete Password";
         switch (gui->state) {
@@ -501,11 +581,11 @@ static esp_err_t password_gui_prepare(struct menu_item *self, password_gui_mode_
     }
     password_gui_t *gui = (password_gui_t *)self->user_ctx;
     gui->mode = mode;
-    if (mode == PW_GUI_INPUT) {
+    if (mode == PW_GUI_INPUT || mode == PW_GUI_PICKER) {
         s_active_input_gui = gui;
     }
 
-    if (mode == PW_GUI_LIST && !gui->entries) {
+    if ((mode == PW_GUI_LIST || mode == PW_GUI_PICKER) && !gui->entries) {
         gui->entries = malloc(PM_ID_MAX * sizeof(pm_entry_t));
         if (!gui->entries) {
             ESP_LOGE(TAG, "Failed to allocate password list buffer");
@@ -516,6 +596,8 @@ static esp_err_t password_gui_prepare(struct menu_item *self, password_gui_mode_
     password_gui_reset_flow(gui);
     if (mode == PW_GUI_LIST) {
         password_gui_load_list(gui);
+    } else if (mode == PW_GUI_PICKER) {
+        password_gui_load_picker(gui);
     }
     lv_obj_remove_flag(gui->container, LV_OBJ_FLAG_HIDDEN);
     password_gui_render(gui);
@@ -689,6 +771,30 @@ bool keyboard_gui_passwords_handle_input(void *user_ctx, input_event_e input_eve
         case INPUT_STATE_TYPING:
         case INPUT_STATE_DONE:
         case INPUT_STATE_FAILED:
+        default:
+            return true;
+        }
+
+    case PW_GUI_PICKER:
+        switch (gui->state) {
+        case PICKER_STATE_LIST:
+            if (input_event == INPUT_EVENT_UP_ARROW ||
+                input_event == INPUT_EVENT_ENCODER_CCW) {
+                if (pm_picker_move(&gui->picker, -1)) {
+                    password_gui_render(gui);
+                }
+            } else if (input_event == INPUT_EVENT_DOWN_ARROW ||
+                       input_event == INPUT_EVENT_ENCODER_CW) {
+                if (pm_picker_move(&gui->picker, 1)) {
+                    password_gui_render(gui);
+                }
+            }
+            return true;
+        case PICKER_STATE_LOCAL:
+            return password_gui_handle_password_key(gui, input_event, key_code);
+        case PICKER_STATE_TYPING:
+        case PICKER_STATE_DONE:
+        case PICKER_STATE_FAILED:
         default:
             return true;
         }
@@ -913,9 +1019,98 @@ static void password_gui_load_list(password_gui_t *gui)
     }
 }
 
+static void password_gui_load_picker(password_gui_t *gui)
+{
+    gui->state = PICKER_STATE_LIST;
+    pm_picker_init(&gui->picker, 0, PW_LIST_VISIBLE_ITEMS);
+    if (!gui->entries) {
+        gui->entry_count = 0;
+        snprintf(gui->status, sizeof(gui->status), "No memory");
+        return;
+    }
+    pm_secure_zero(gui->entries, PM_ID_MAX * sizeof(pm_entry_t));
+    size_t count = 0;
+    pm_status_t list_status = password_manager_list(gui->entries, PM_ID_MAX, &count);
+    if (list_status == PM_OK) {
+        pm_picker_sort_entries(gui->entries, count);
+        gui->entry_count = count;
+        pm_picker_init(&gui->picker, count, PW_LIST_VISIBLE_ITEMS);
+        gui->status[0] = '\0';
+    } else {
+        gui->entry_count = 0;
+        password_gui_wipe_entry_names(gui);
+        password_gui_set_error(gui, list_status);
+    }
+}
+
 static void password_gui_action_list(password_gui_t *gui)
 {
     password_gui_load_list(gui);
+}
+
+static void password_gui_set_typing_state(password_gui_t *gui)
+{
+    gui->state = gui->mode == PW_GUI_PICKER ? PICKER_STATE_TYPING
+                                            : INPUT_STATE_TYPING;
+}
+
+static void password_gui_set_result_state(password_gui_t *gui, bool success)
+{
+    if (gui->mode == PW_GUI_PICKER) {
+        gui->state = success ? PICKER_STATE_DONE : PICKER_STATE_FAILED;
+    } else {
+        gui->state = success ? INPUT_STATE_DONE : INPUT_STATE_FAILED;
+    }
+}
+
+static void password_gui_verify_and_type(password_gui_t *gui)
+{
+    if (pm_validate_local_password(gui->input, gui->input_len) != PM_OK) {
+        snprintf(gui->status, sizeof(gui->status), "Use 8-64 chars, no spaces");
+        return;
+    }
+
+    pm_status_t st = password_manager_unlock(gui->input, gui->input_len);
+    pm_secure_zero(gui->input, sizeof(gui->input));
+    gui->input_len = 0;
+    if (st != PM_OK) {
+        password_gui_set_error(gui, st);
+        return;
+    }
+
+    char password[PM_PASSWORD_MAX_LEN + 1];
+    memset(password, 0, sizeof(password));
+    size_t password_len = 0;
+    pm_status_t get_status = password_manager_get_password(
+        gui->id, password, sizeof(password), &password_len);
+    password_manager_lock();
+    if (get_status != PM_OK) {
+        password_gui_set_error(gui, get_status);
+        pm_secure_zero(password, sizeof(password));
+        return;
+    }
+
+    bool valid = password_len >= PM_PASSWORD_MIN_LEN &&
+                 password_len <= PM_PASSWORD_MAX_LEN &&
+                 password[password_len] == '\0' &&
+                 pm_validate_password(password, password_len) == PM_OK;
+    if (!valid) {
+        snprintf(gui->status, sizeof(gui->status), "Record error");
+    } else {
+        pm_status_t out_status = password_manager_type_password_async(
+            password, password_len);
+        if (out_status == PM_OK) {
+            password_gui_set_typing_state(gui);
+            gui->status[0] = '\0';
+        } else if (out_status == PM_ERR_BUSY) {
+            snprintf(gui->status, sizeof(gui->status), "Output busy");
+        } else if (out_status == PM_ERR_OUTPUT) {
+            snprintf(gui->status, sizeof(gui->status), "Target not ready");
+        } else {
+            password_gui_set_error(gui, out_status);
+        }
+    }
+    pm_secure_zero(password, sizeof(password));
 }
 
 static void password_gui_action_input(password_gui_t *gui)
@@ -948,51 +1143,7 @@ static void password_gui_action_input(password_gui_t *gui)
     }
 
     case INPUT_STATE_LOCAL:
-        if (pm_validate_local_password(gui->input, gui->input_len) != PM_OK) {
-            snprintf(gui->status, sizeof(gui->status), "Use 8-64 chars, no spaces");
-            return;
-        }
-        {
-            pm_status_t st = password_manager_unlock(gui->input, gui->input_len);
-            pm_secure_zero(gui->input, sizeof(gui->input));
-            gui->input_len = 0;
-            if (st != PM_OK) {
-                password_gui_set_error(gui, st);
-                return;
-            }
-            char password[PM_PASSWORD_MAX_LEN + 1];
-            memset(password, 0, sizeof(password));
-            size_t password_len = 0;
-            pm_status_t get_status = password_manager_get_password(
-                gui->id, password, sizeof(password), &password_len);
-            password_manager_lock();
-            if (get_status != PM_OK) {
-                password_gui_set_error(gui, get_status);
-                pm_secure_zero(password, sizeof(password));
-                return;
-            }
-            bool valid = password_len >= PM_PASSWORD_MIN_LEN &&
-                         password_len <= PM_PASSWORD_MAX_LEN &&
-                         password[password_len] == '\0' &&
-                         pm_validate_password(password, password_len) == PM_OK;
-            if (!valid) {
-                snprintf(gui->status, sizeof(gui->status), "Record error");
-            } else {
-                pm_status_t out_status = password_manager_type_password_async(
-                    password, password_len);
-                if (out_status == PM_OK) {
-                    gui->state = INPUT_STATE_TYPING;
-                    gui->status[0] = '\0';
-                } else if (out_status == PM_ERR_BUSY) {
-                    snprintf(gui->status, sizeof(gui->status), "Output busy");
-                } else if (out_status == PM_ERR_OUTPUT) {
-                    snprintf(gui->status, sizeof(gui->status), "Target not ready");
-                } else {
-                    password_gui_set_error(gui, out_status);
-                }
-            }
-            pm_secure_zero(password, sizeof(password));
-        }
+        password_gui_verify_and_type(gui);
         break;
 
     case INPUT_STATE_TYPING:
@@ -1011,10 +1162,24 @@ static void password_gui_action_input(password_gui_t *gui)
     }
 }
 
+static bool password_gui_is_typing_state(const password_gui_t *gui)
+{
+    if (!gui) {
+        return false;
+    }
+    if (gui->mode == PW_GUI_INPUT) {
+        return gui->state == INPUT_STATE_TYPING;
+    }
+    if (gui->mode == PW_GUI_PICKER) {
+        return gui->state == PICKER_STATE_TYPING;
+    }
+    return false;
+}
+
 void keyboard_gui_passwords_poll(void)
 {
     password_gui_t *gui = s_active_input_gui;
-    if (!gui || gui->mode != PW_GUI_INPUT || gui->state != INPUT_STATE_TYPING) {
+    if (!password_gui_is_typing_state(gui)) {
         return;
     }
 
@@ -1023,11 +1188,7 @@ void keyboard_gui_passwords_poll(void)
         return;
     }
 
-    if (state == PM_OUTPUT_SUCCESS) {
-        gui->state = INPUT_STATE_DONE;
-    } else {
-        gui->state = INPUT_STATE_FAILED;
-    }
+    password_gui_set_result_state(gui, state == PM_OUTPUT_SUCCESS);
     gui->status[0] = '\0';
     menu_state_touch_activity();
     password_gui_render(gui);
@@ -1035,8 +1196,40 @@ void keyboard_gui_passwords_poll(void)
 
 bool keyboard_gui_passwords_is_typing(void)
 {
-    password_gui_t *gui = s_active_input_gui;
-    return gui && gui->mode == PW_GUI_INPUT && gui->state == INPUT_STATE_TYPING;
+    return password_gui_is_typing_state(s_active_input_gui);
+}
+
+static void password_gui_action_picker(password_gui_t *gui)
+{
+    switch (gui->state) {
+    case PICKER_STATE_LIST: {
+        uint8_t id = 0;
+        if (!pm_picker_confirm(&gui->picker, gui->entries, gui->entry_count, &id)) {
+            return;
+        }
+        gui->id = id;
+        gui->state = PICKER_STATE_LOCAL;
+        gui->status[0] = '\0';
+        pm_secure_zero(gui->input, sizeof(gui->input));
+        gui->input_len = 0;
+        password_gui_wipe_entry_names(gui);
+        break;
+    }
+
+    case PICKER_STATE_LOCAL:
+        password_gui_verify_and_type(gui);
+        break;
+
+    case PICKER_STATE_DONE:
+    case PICKER_STATE_FAILED:
+        password_gui_reset_flow(gui);
+        password_gui_load_picker(gui);
+        password_manager_lock();
+        break;
+
+    default:
+        break;
+    }
 }
 
 static void password_gui_action_delete(password_gui_t *gui)
@@ -1126,6 +1319,9 @@ esp_err_t keyboard_gui_passwords_action(void *user_ctx)
     case PW_GUI_INPUT:
         password_gui_action_input(gui);
         break;
+    case PW_GUI_PICKER:
+        password_gui_action_picker(gui);
+        break;
     case PW_GUI_DELETE:
         password_gui_action_delete(gui);
         break;
@@ -1159,4 +1355,9 @@ esp_err_t keyboard_gui_prepare_passwords_delete(struct menu_item *self)
 esp_err_t keyboard_gui_post_passwords(struct menu_item *self)
 {
     return password_gui_post(self);
+}
+
+esp_err_t keyboard_gui_passwords_prepare_picker(struct menu_item *self)
+{
+    return password_gui_prepare(self, PW_GUI_PICKER);
 }

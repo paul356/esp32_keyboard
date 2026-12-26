@@ -37,19 +37,6 @@ esp_err_t parse_macro_name(const char* macro_name, uint16_t* keycode)
     return ESP_FAIL;
 }
 
-const char* get_function_key_str(uint16_t keycode)
-{
-    (void)keycode;
-    return "stub";
-}
-
-esp_err_t parse_function_key_str(const char* str, uint16_t* keycode)
-{
-    (void)str;
-    (void)keycode;
-    return ESP_FAIL;
-}
-
 static void test_mouse_key_names(void)
 {
     static const struct {
@@ -107,10 +94,52 @@ static void test_existing_and_layer_names(void)
     CHECK(get_max_basic_key_code() == 256);
 }
 
+static void test_function_key_names(void)
+{
+    static const struct {
+        uint16_t code;
+        const char* token;
+    } cases[] = {
+        {FUNCTION_KEY_DEVICE_INFO, "info"},
+        {FUNCTION_KEY_INTRO, "intro"},
+        {FUNCTION_KEY_HOTSPOT, "hotspot"},
+        {FUNCTION_KEY_TOGGLE_NKRO, "toggle_nkro"},
+        {FUNCTION_KEY_CLEAR_BLE_BONDS, "clear_bonds"},
+        {FUNCTION_KEY_TOGGLE_BROADCAST_MODE, "toggle_broadcast"},
+        {FUNCTION_KEY_INPUT_PASSWORD, "input_password"},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char* token = get_function_key_str(cases[i].code);
+        CHECK(token != NULL && strcmp(token, cases[i].token) == 0);
+
+        char expected[40];
+        char full[40];
+        snprintf(expected, sizeof(expected), "FT %s", cases[i].token);
+        CHECK(get_full_key_name(cases[i].code, full, sizeof(full)) == ESP_OK);
+        CHECK(strcmp(full, expected) == 0);
+
+        uint16_t parsed = 0;
+        CHECK(parse_full_key_name(full, &parsed) == ESP_OK);
+        CHECK(parsed == cases[i].code);
+
+        uint16_t token_code = 0;
+        CHECK(parse_function_key_str(cases[i].token, &token_code) == ESP_OK);
+        CHECK(token_code == cases[i].code);
+    }
+
+    CHECK(get_function_key_str(FUNCTION_KEY_BUTT) == NULL);
+    uint16_t bad = 0;
+    CHECK(parse_function_key_str("not_a_function", &bad) == ESP_FAIL);
+    CHECK(parse_function_key_str(NULL, &bad) == ESP_FAIL);
+    CHECK(parse_full_key_name("FT not_a_function", &bad) == ESP_FAIL);
+}
+
 int main(void)
 {
     test_mouse_key_names();
     test_existing_and_layer_names();
+    test_function_key_names();
     if (failures) {
         fprintf(stderr, "key definition tests failed: %d\n", failures);
         return 1;

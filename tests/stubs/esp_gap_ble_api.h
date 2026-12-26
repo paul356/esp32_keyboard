@@ -1,0 +1,4 @@
+#ifndef TEST_STUB_ESP_GAP_BLE_API_H
+#define TEST_STUB_ESP_GAP_BLE_API_H
+
+#endif
