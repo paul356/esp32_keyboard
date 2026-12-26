@@ -49,10 +49,6 @@ typedef struct {
     uint32_t generation;
 } ble_mouse_event_t;
 
-// Hard-coded report map indices from get_hid_report_desc():
-// 0 = boot/keyboard report map, 1 = NKRO report map, 2 = mouse report map.
-#define BLE_MOUSE_MAP_INDEX 2
-
 // BLE Event IDs
 enum {
     BLE_BATTERY_UPDATE_EVENT,     // Battery level update event
@@ -217,12 +213,14 @@ static void keyboard_event_handler(void* handler_args, esp_event_base_t base, in
         return;
     }
 
-    // Hard code the positions of reports in the report maps
+    // Keyboard (Report ID 1) and NKRO (Report ID 5) live in the same
+    // composite BLE report map (map index 0).
     if (kbd_data->nkro) {
-        esp_hidd_dev_input_set(hid_dev, 1, REPORT_ID_NKRO, kbd_data->report_data, kbd_data->report_len);
+        esp_hidd_dev_input_set(hid_dev, BLE_HID_REPORT_MAP_INDEX, REPORT_ID_NKRO,
+                               kbd_data->report_data, kbd_data->report_len);
     } else {
-        // If it is 6nkro, use the failback report id in the report maps
-        esp_hidd_dev_input_set(hid_dev, 0, REPORT_ID_KEYBOARD, kbd_data->report_data, kbd_data->report_len);
+        esp_hidd_dev_input_set(hid_dev, BLE_HID_REPORT_MAP_INDEX, REPORT_ID_KEYBOARD,
+                               kbd_data->report_data, kbd_data->report_len);
     }
     ble_hid_unlock();
 }
@@ -249,7 +247,7 @@ static void mouse_event_handler(void* handler_args, esp_event_base_t base, int32
         return;
     }
 
-    esp_hidd_dev_input_set(hid_dev, BLE_MOUSE_MAP_INDEX, REPORT_ID_MOUSE,
+    esp_hidd_dev_input_set(hid_dev, BLE_HID_REPORT_MAP_INDEX, REPORT_ID_MOUSE,
                            mouse_data->report_data, mouse_data->report_len);
     ble_hid_unlock();
 }

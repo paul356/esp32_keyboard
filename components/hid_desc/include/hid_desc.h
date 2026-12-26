@@ -40,7 +40,10 @@ enum {
     ITF_NUM_TOTAL
 };
 
-#define HID_REPORT_DESC_MAX_NUM 3
+/* The BLE HID transport exposes one composite HID service with a single
+ * report map containing keyboard (ID 1), NKRO (ID 5), and mouse (ID 2). */
+#define HID_REPORT_DESC_MAX_NUM 1
+#define BLE_HID_REPORT_MAP_INDEX 0
 
 void enable_usb_hid(void);
 

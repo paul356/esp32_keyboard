@@ -1,4 +1,5 @@
 CC ?= gcc
+AR ?= ar
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
 INCLUDES = -I../components/ble/include -I../components/control/include
 TMK_COMMON_INC = -I../components/tmk_core/common
@@ -9,6 +10,9 @@ MOUSE_REPORT_SRC = ../components/tmk_core/common/mouse_report.c
 MOUSEKEY_SRC = ../components/tmk_core/common/mousekey.c
 MOUSE_SESSION_SRC = ../components/tmk_core/common/mouse_session.c
 MOUSE_ROUTING_SRC = ../components/tmk_core/common/esp32s3/keyboard_report.c
+HID_DESC_SRC = ../components/hid_desc/hid_desc.c
+BLE_EVENTS_SRC = ../components/ble/ble_events.c
+BLE_SECURITY_SRC = ../components/ble/ble_hid_security.c
 FUNCTION_CONTROL_SRC = ../components/control/function_control.c
 ACTION_SRC = ../components/tmk_core/common/action.c
 ACTION_LAYER_SRC = ../components/tmk_core/common/action_layer.c
@@ -61,6 +65,7 @@ ACTION_CFLAGS = $(CFLAGS) -Wno-unused-parameter -Wno-type-limits \
 MENU_STATE_TEST_INCLUDES = -Istubs -I../components/display/include \
                            -I../components/display/private_include
 TEST_BINS = test_ble_recovery_policy test_boot_gate_policy test_report_target_policy \
+            test_ble_report_map test_ble_events_routing test_ble_hid_security test_ble_hid_security_link \
             test_password_layout \
             test_mouse_report test_mousekey test_mouse_routing test_key_definitions test_mouse_actions \
             test_password_manager test_password_setup_policy \
@@ -149,6 +154,54 @@ MOUSE_ROUTING_INCLUDES = -Istubs -I../components/keymap/include \
                          -I../components/led_ctrl/include -I../components/miscs/include \
                          -I../components/wifi/include
 
+test_ble_report_map: test_ble_report_map.c $(HID_DESC_SRC) stubs/tinyusb.h \
+                     ../components/hid_desc/include/hid_desc.h
+	$(CC) $(CFLAGS) -Wno-unused-parameter -DNKRO_ENABLE -DMOUSEKEY_ENABLE -D__ESP32S3__ \
+		-Istubs -I../components/hid_desc/include -I../components/tmk_core/common \
+		-I../components/quantum $(HID_DESC_SRC) test_ble_report_map.c -o $@
+
+test_ble_events_routing: test_ble_events_routing.c $(BLE_EVENTS_SRC) \
+                         stubs/hal_ble.h stubs/esp_hidd.h stubs/esp_event.h \
+                         stubs_ble/ble_gap.h stubs_ble/esp32s3/keyboard_report.h
+	$(CC) $(CFLAGS) -Wno-unused-parameter -DNKRO_ENABLE -DMOUSEKEY_ENABLE -D__ESP32S3__ \
+		-Istubs -Istubs_ble -I../components/ble/include \
+		-I../components/ble/private_include -I../components/hid_desc/include \
+		-I../components/tmk_core/common -I../components/drv_loop/include \
+		$(BLE_EVENTS_SRC) test_ble_events_routing.c -o $@
+
+test_ble_hid_security: test_ble_hid_security.c $(BLE_SECURITY_SRC) \
+                       stubs/esp_gatt_defs.h stubs/esp_gatts_api.h stubs/esp_log.h
+	$(CC) $(CFLAGS) -Istubs -I../components/ble/private_include \
+		$(BLE_SECURITY_SRC) test_ble_hid_security.c -o $@
+
+BLE_SECURITY_LINK_CFLAGS = $(CFLAGS) -Istubs -I../components/ble/private_include
+BLE_SECURITY_WRAP_OBJ = test_ble_hid_security_wrap.o
+BLE_SECURITY_WRAP_AR = libtest_ble_hid_security.a
+
+$(BLE_SECURITY_WRAP_OBJ): $(BLE_SECURITY_SRC) ../components/ble/private_include/ble_hid_security.h \
+                          stubs/esp_gatt_defs.h stubs/esp_gatts_api.h stubs/esp_log.h
+	$(CC) $(BLE_SECURITY_LINK_CFLAGS) -c $(BLE_SECURITY_SRC) -o $@
+
+$(BLE_SECURITY_WRAP_AR): $(BLE_SECURITY_WRAP_OBJ)
+	$(AR) rcs $@ $<
+
+test_ble_hid_security_link_caller.o: test_ble_hid_security_link_caller.c stubs/esp_gatt_defs.h \
+                                     stubs/esp_gatts_api.h
+	$(CC) $(BLE_SECURITY_LINK_CFLAGS) -c test_ble_hid_security_link_caller.c -o $@
+
+test_ble_hid_security_link.o: test_ble_hid_security_link.c stubs/esp_gatt_defs.h stubs/esp_gatts_api.h
+	$(CC) $(BLE_SECURITY_LINK_CFLAGS) -c test_ble_hid_security_link.c -o $@
+
+# Mirror the firmware archive order: put the wrapper archive before the caller
+# object so -Wl,-u,__wrap_esp_ble_gatts_create_attr_tab is required to pull it.
+test_ble_hid_security_link: $(BLE_SECURITY_WRAP_AR) test_ble_hid_security_link_caller.o \
+                            test_ble_hid_security_link.o
+	$(CC) $(BLE_SECURITY_LINK_CFLAGS) \
+		-Wl,--wrap=esp_ble_gatts_create_attr_tab \
+		-Wl,-u,__wrap_esp_ble_gatts_create_attr_tab \
+		$(BLE_SECURITY_WRAP_AR) test_ble_hid_security_link_caller.o \
+		test_ble_hid_security_link.o -o $@
+
 test_mouse_routing: test_mouse_routing.c $(MOUSE_ROUTING_SRC) $(FUNCTION_CONTROL_SRC) \
                     $(MOUSEKEY_SRC) $(MOUSE_REPORT_SRC) $(MOUSE_SESSION_SRC) \
                     $(REPORT_TARGET_POLICY_SRC) stubs/tinyusb.h \
@@ -182,6 +235,10 @@ test: $(TEST_BINS) check
 	./test_ble_recovery_policy
 	./test_boot_gate_policy
 	./test_report_target_policy
+	./test_ble_report_map
+	./test_ble_events_routing
+	./test_ble_hid_security
+	./test_ble_hid_security_link
 	./test_password_layout
 	./test_mouse_report
 	./test_mousekey
@@ -204,4 +261,5 @@ test_password_crypto_unavailable:
 	@exit 1
 
 clean:
-	rm -f $(TEST_BINS) test_password_crypto
+	rm -f $(TEST_BINS) test_password_crypto $(BLE_SECURITY_WRAP_OBJ) $(BLE_SECURITY_WRAP_AR) \
+		test_ble_hid_security_link.o test_ble_hid_security_link_caller.o

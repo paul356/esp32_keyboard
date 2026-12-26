@@ -21,7 +21,7 @@ Merge requests are welcome. If you have advice or a feature request, please open
 #### Software
 - Android App for viewing and dynamically modifying keymap layouts per layer
 - Android App macro editor: define up to 32 macros with special key syntax
-- BLE multi-device support with quick input-target switching (iOS not supported)
+- BLE multi-device support with quick input-target switching; HOGP single-service/encrypted-HID compatibility for iOS/iPadOS (hardware validation pending, see below)
 - OTA firmware update via WiFi and Web interface
 - Web server for keyboard status and keymap management
 - Function keys: `info`, `intro`, `hotspot`, `toggle_nkro`, `clear_bonds`, `toggle_broadcast`, `input_password`
@@ -152,6 +152,29 @@ The firmware keeps the default three layers (**Layer 0**, **Layer 1**, **Layer 2
 - **Buttons:** `KC_MS_BTN1`–`KC_MS_BTN5` press and release mouse buttons. Holding a button key keeps it pressed (drag); releasing sends the button-up report. `KC_MS_WH_UP`/`KC_MS_WH_DOWN`/`KC_MS_WH_LEFT`/`KC_MS_WH_RIGHT` send wheel and horizontal pan reports, and `KC_MS_ACCEL0`–`KC_MS_ACCEL2` select acceleration while held.
 - **Transports:** mouse reports use HID Report ID 2 in both the USB composite HID descriptor and the BLE HID report map, and follow the existing report-target routing (USB, BLE, or Broadcast). Changing the report target, BLE active connection, or BLE broadcast mode releases held mouse state on the previously used route before switching; changing layers clears held mouse state and sends a zero report; BLE deinit clears local mouse state without posting to the tearing-down stack. Existing boot keyboard, 6KRO and NKRO reports and interfaces are unchanged.
 - **Remapping:** mouse keys are normal remappable keycodes (`KC_MS_UP`, `KC_MS_DOWN`, `KC_MS_LEFT`, `KC_MS_RIGHT`, `KC_MS_BTN1`, `KC_MS_BTN2`, `KC_MS_BTN3`–`KC_MS_BTN5`, `KC_MS_WH_*`, `KC_MS_ACCEL0`–`KC_MS_ACCEL2`), shown as `BS MS_UP`, `BS MS_BTN1`, etc. in layout JSON and the keymap editor. No mouse keys are mapped by default; assign them to any position on Layers 0–2 as needed.
+
+### BLE / iOS HID Compatibility
+
+Issue #55 reports that iOS/iPadOS pairs/bonds with the keyboard over BLE but key reports are not delivered. The BLE HID transport had two HOGP compatibility gaps that may contribute to this behavior:
+
+- It published three separate BLE report maps/HID services (keyboard, NKRO, mouse) instead of one composite HID service/report map consistent with the USB composite interface (keyboard Report ID 1, NKRO Report ID 5, mouse Report ID 2).
+- In the ESP-IDF fork's `ble_hidd.c`, the HID service declaration is already registered `READ_ENCRYPTED` and input Report CCC writes are already registered `WRITE_ENCRYPTED`, but the remaining HID characteristic values (such as Report Map, Report, HID Information, Protocol Mode and boot reports), boot CCC and report reference/descriptor attributes use plaintext permissions.
+
+The fix publishes one composite BLE report map, routes all BLE input reports through that single report-map index, and uses a linker wrapper (`ble_hid_security.c`) to upgrade the remaining HID characteristic-value, boot CCC and report reference/descriptor permissions to encrypted read/write before service registration. It does not modify ESP-IDF or the USB descriptors. Whether these HOGP gaps are the root cause of issue #55 remains a hypothesis pending validation on physical iOS/iPadOS hardware; pairing/bonding itself was already reported to work.
+
+Host regression tests cover the single report map, BLE report routing, encrypted HID attribute permissions and the linker wrap wiring. **No physical iPhone/iPad validation has been performed in the environment where this fix was prepared.** Use this manual matrix before treating iOS/iPadOS support as verified:
+
+| Area | Manual step | Expected | Result |
+|------|-------------|----------|--------|
+| Pair / bond | Fresh iPhone/iPad Bluetooth settings: select the keyboard and complete pairing | Device bonds and appears as connected | Not run (no iOS hardware available) |
+| Basic keys | Type letters in Notes or a text field | Each key appears once, in order | Not run (no iOS hardware available) |
+| Modifiers | Type Shift+letter; toggle Caps Lock; use Ctrl/Alt/GUI combinations supported by iOS | Modifier state matches the physical keys and releases cleanly | Not run (no iOS hardware available) |
+| Editing keys | Press Enter, Space, Backspace and Tab | Expected editing action occurs | Not run (no iOS hardware available) |
+| Release / no stuck keys | Hold and release several keys; disconnect while no key is held | No repeated or stuck keys remain after release | Not run (no iOS hardware available) |
+| Mouse | Bind mouse movement/buttons, move the cursor, click and scroll | Pointer moves, buttons click, wheel/pan scrolls | Not run (no iOS hardware available) |
+| NKRO | Toggle NKRO and press a multi-key chord | All chord keys are recognized | Not run (no iOS hardware available) |
+| Reconnect | Power-cycle the keyboard, then reconnect from iOS Bluetooth settings | Bonded keyboard reconnects and types without re-pairing | Not run (no iOS hardware available) |
+| Host regression | Repeat basic typing over BLE on Android/desktop; type over USB boot and composite interfaces | Existing Android/desktop BLE and USB behavior is unchanged | Not run (no hardware available) |
 
 ### Build Process
 It builds with esp-idf 5.4. In order to support multiple device connection I have modified the esp-idf. The PR is sent but didn't move forward. The changed esp-idf can be downloaded from this [branch]](https://github.com/paul356/esp-idf/tree/v5.4-with-multi-hidd-conn). If you have esp-idf set up run following commands to build the firmware. Note `get_idf` is the bash alias for entering esp-idf environment.

@@ -118,15 +118,6 @@ enum {
       HID_INPUT        ( HID_DATA | HID_VARIABLE | HID_RELATIVE ) ,\
   HID_COLLECTION_END \
 
-// Helper macros to calculate descriptor sizes
-#define BOOT_KEYBOARD_DESC_SIZE sizeof((uint8_t[]){TUD_HID_REPORT_DESC_KEYBOARD(HID_REPORT_ID(REPORT_ID_KEYBOARD))})
-#ifdef NKRO_ENABLE
-#define NKRO_KEYBOARD_DESC_SIZE sizeof((uint8_t[]){TUD_HID_REPORT_DESC_NKRO_KEYBOARD(HID_REPORT_ID(REPORT_ID_NKRO))})
-#endif
-#ifdef MOUSEKEY_ENABLE
-#define MOUSE_DESC_SIZE sizeof((uint8_t[]){HID_REPORT_DESC_MOUSE_5BTN(HID_REPORT_ID(REPORT_ID_MOUSE))})
-#endif
-
 uint8_t const desc_hid_report[] = {
     TUD_HID_REPORT_DESC_KEYBOARD(HID_REPORT_ID(REPORT_ID_KEYBOARD)),
 #ifdef NKRO_ENABLE
@@ -189,38 +180,13 @@ int get_hid_report_desc(const uint8_t** report_start, size_t* report_len, int ar
         return 0;
     }
 
-    int report_count = 0;
-    size_t offset = 0;
-
-    // Boot Keyboard Report Descriptor
-    if (report_count < arr_len) {
-        report_start[report_count] = &desc_hid_report[offset];
-        report_len[report_count] = BOOT_KEYBOARD_DESC_SIZE;
-        offset += BOOT_KEYBOARD_DESC_SIZE;
-        report_count++;
-    }
-
-#ifdef NKRO_ENABLE
-    // NKRO Keyboard Report Descriptor
-    if (report_count < arr_len) {
-        report_start[report_count] = &desc_hid_report[offset];
-        report_len[report_count] = NKRO_KEYBOARD_DESC_SIZE;
-        offset += NKRO_KEYBOARD_DESC_SIZE;
-        report_count++;
-    }
-#endif
-
-#ifdef MOUSEKEY_ENABLE
-    // Relative Mouse Report Descriptor
-    if (report_count < arr_len) {
-        report_start[report_count] = &desc_hid_report[offset];
-        report_len[report_count] = MOUSE_DESC_SIZE;
-        offset += MOUSE_DESC_SIZE;
-        report_count++;
-    }
-#endif
-
-    return report_count;
+    // iOS/iPadOS HOGP expects a single HID service with one composite report
+    // map. Keep the composite descriptor identical to the USB composite HID
+    // interface (keyboard ID 1, NKRO ID 5, mouse ID 2) instead of splitting it
+    // into separate BLE report maps/services.
+    report_start[0] = desc_hid_report;
+    report_len[0] = sizeof(desc_hid_report);
+    return 1;
 }
 
 void enable_usb_hid(void)

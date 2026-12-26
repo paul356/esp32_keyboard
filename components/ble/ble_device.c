@@ -41,9 +41,6 @@
 
 #define NVS_NAMESPACE "ble_device"
 
-#define REPORT_ID_KEYBOARD 0x1
-#define REPORT_ID_MOUSE 0x2
-#define BLE_MOUSE_MAP_INDEX 2
 #define REPORT_LEN 8
 
 uint8_t battery_report[1] = { 0 };
@@ -141,7 +138,7 @@ esp_err_t ble_hid_send_mouse_report(const uint8_t* report_data, size_t report_le
     if (ble_ready && hid_dev != NULL && esp_hidd_dev_connected(hid_dev)) {
         uint8_t report[MOUSE_REPORT_LEN];
         memcpy(report, report_data, sizeof(report));
-        ret = esp_hidd_dev_input_set(hid_dev, BLE_MOUSE_MAP_INDEX, REPORT_ID_MOUSE, report, sizeof(report));
+        ret = esp_hidd_dev_input_set(hid_dev, BLE_HID_REPORT_MAP_INDEX, REPORT_ID_MOUSE, report, sizeof(report));
     }
 
     ble_hid_unlock();
@@ -488,6 +485,11 @@ esp_err_t init_ble_device(const char *adv_name)
     const uint8_t* starts[HID_REPORT_DESC_MAX_NUM];
     size_t len[HID_REPORT_DESC_MAX_NUM];
     int report_num = get_hid_report_desc(starts, len, HID_REPORT_DESC_MAX_NUM);
+    if (report_num != 1) {
+        ESP_LOGE(TAG, "Expected one composite BLE HID report map, got %d", report_num);
+        ble_hid_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
     for (int i = 0; i < report_num; i++)
     {
         report_maps[i].data = starts[i];
