@@ -33,6 +33,13 @@ static TaskHandle_t s_output_task = NULL;
 static SemaphoreHandle_t s_output_lock = NULL;
 static pm_output_job_t s_output_job;
 
+/* Serializes vault state/lockout/operations between LCD and BLE admin. */
+static SemaphoreHandle_t s_vault_mutex = NULL;
+/* Non-blocking claim for admin commands so a second concurrent command is
+ * rejected with BUSY instead of interleaving. */
+static SemaphoreHandle_t s_admin_mutex = NULL;
+static uint8_t s_admin_result[PM_ADMIN_RESULT_LEN];
+
 
 static void esp_random_bytes(void *ctx, uint8_t *buf, size_t len)
 {
@@ -158,8 +165,92 @@ static int esp_kv_exists(void *ctx, const char *key)
     return -1;
 }
 
+static int esp_kv_iterate(void *ctx,
+                          int (*cb)(void *cb_ctx, const char *key),
+                          void *cb_ctx)
+{
+    (void)ctx;
+    if (!cb) {
+        return -1;
+    }
+    nvs_iterator_t it = NULL;
+    esp_err_t err = nvs_entry_find("nvs", PM_NVS_NAMESPACE, NVS_TYPE_BLOB, &it);
+    if (err == ESP_ERR_NVS_NOT_FOUND ||
+        err == ESP_ERR_NVS_PART_NOT_FOUND ||
+        err == ESP_ERR_NVS_NOT_INITIALIZED) {
+        return 0;
+    }
+    if (err != ESP_OK) {
+        return -1;
+    }
+
+    int ret = 0;
+    while (it != NULL) {
+        nvs_entry_info_t info;
+        err = nvs_entry_info(it, &info);
+        if (err != ESP_OK) {
+            ret = -1;
+            break;
+        }
+        if (info.type == NVS_TYPE_BLOB &&
+            strcmp(info.namespace_name, PM_NVS_NAMESPACE) == 0) {
+            char key[PM_NVS_KEY_SIZE];
+            size_t klen = 0;
+            while (klen < sizeof(key) - 1u && info.key[klen] != '\0') {
+                klen++;
+            }
+            if (klen > 0u && klen <= PM_NVS_KEY_MAX_LEN && info.key[klen] == '\0') {
+                memcpy(key, info.key, klen);
+                key[klen] = '\0';
+                int cbret = cb(cb_ctx, key);
+                pm_secure_zero(key, sizeof(key));
+                if (cbret != 0) {
+                    ret = (cbret < 0) ? -1 : 0;
+                    break;
+                }
+            }
+        }
+        err = nvs_entry_next(&it);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            break;
+        }
+        if (err != ESP_OK) {
+            ret = -1;
+            break;
+        }
+    }
+    nvs_release_iterator(it);
+    return ret;
+}
+
+static void vault_state_lock(void)
+{
+    if (s_vault_mutex) {
+        (void)xSemaphoreTakeRecursive(s_vault_mutex, portMAX_DELAY);
+    }
+}
+
+static void vault_state_unlock(void)
+{
+    if (s_vault_mutex) {
+        (void)xSemaphoreGiveRecursive(s_vault_mutex);
+    }
+}
+
+static bool ensure_locks(void)
+{
+    if (!s_vault_mutex) {
+        s_vault_mutex = xSemaphoreCreateRecursiveMutex();
+    }
+    if (!s_admin_mutex) {
+        s_admin_mutex = xSemaphoreCreateMutex();
+    }
+    return s_vault_mutex != NULL && s_admin_mutex != NULL;
+}
+
 static void ensure_initialized(void)
 {
+    (void)ensure_locks();
     if (s_initialized) {
         return;
     }
@@ -174,6 +265,7 @@ static void ensure_initialized(void)
         .kv_write = esp_kv_write,
         .kv_erase = esp_kv_erase,
         .kv_exists = esp_kv_exists,
+        .kv_iterate = esp_kv_iterate,
     };
     if (pm_vault_init(&s_vault, &ops) == PM_OK) {
         s_initialized = true;
@@ -280,43 +372,63 @@ bool password_manager_has_output_callback(void)
 pm_status_t password_manager_vault_probe(bool *initialized)
 {
     ensure_initialized();
-    return pm_vault_probe(&s_vault, initialized);
+    vault_state_lock();
+    pm_status_t st = pm_vault_probe(&s_vault, initialized);
+    vault_state_unlock();
+    return st;
 }
 
 pm_status_t password_manager_setup_local(const char *local_password, size_t local_len)
 {
     ensure_initialized();
-    return pm_vault_setup(&s_vault, local_password, local_len);
+    vault_state_lock();
+    pm_status_t st = pm_vault_setup(&s_vault, local_password, local_len);
+    vault_state_unlock();
+    return st;
 }
 
 pm_status_t password_manager_unlock(const char *local_password, size_t local_len)
 {
     ensure_initialized();
-    return pm_vault_unlock(&s_vault, local_password, local_len);
+    vault_state_lock();
+    pm_status_t st = pm_vault_unlock(&s_vault, local_password, local_len);
+    vault_state_unlock();
+    return st;
 }
 
 void password_manager_lock(void)
 {
+    ensure_initialized();
+    vault_state_lock();
     pm_vault_lock(&s_vault);
+    vault_state_unlock();
 }
 
 bool password_manager_is_unlocked(void)
 {
-    return pm_vault_is_unlocked(&s_vault);
+    ensure_initialized();
+    vault_state_lock();
+    bool unlocked = pm_vault_is_unlocked(&s_vault);
+    vault_state_unlock();
+    return unlocked;
 }
 
 uint32_t password_manager_lockout_remaining_s(void)
 {
-    if (!s_initialized) {
-        return 0;
-    }
-    return pm_vault_lockout_remaining_s(&s_vault);
+    ensure_initialized();
+    vault_state_lock();
+    uint32_t remaining = s_initialized ? pm_vault_lockout_remaining_s(&s_vault) : 0;
+    vault_state_unlock();
+    return remaining;
 }
 
 pm_status_t password_manager_exists(uint8_t id, bool *exists)
 {
     ensure_initialized();
-    return pm_vault_exists(&s_vault, id, exists);
+    vault_state_lock();
+    pm_status_t st = pm_vault_exists(&s_vault, id, exists);
+    vault_state_unlock();
+    return st;
 }
 
 pm_status_t password_manager_add(const char *name, size_t name_len,
@@ -324,13 +436,19 @@ pm_status_t password_manager_add(const char *name, size_t name_len,
                                  uint8_t *out_id)
 {
     ensure_initialized();
-    return pm_vault_add(&s_vault, name, name_len, password, password_len, out_id);
+    vault_state_lock();
+    pm_status_t st = pm_vault_add(&s_vault, name, name_len, password, password_len, out_id);
+    vault_state_unlock();
+    return st;
 }
 
 pm_status_t password_manager_list(pm_entry_t *entries, size_t max_entries, size_t *count_out)
 {
     ensure_initialized();
-    return pm_vault_list(&s_vault, entries, max_entries, count_out);
+    vault_state_lock();
+    pm_status_t st = pm_vault_list(&s_vault, entries, max_entries, count_out);
+    vault_state_unlock();
+    return st;
 }
 
 pm_status_t password_manager_get_password(uint8_t id, char *out, size_t out_cap, size_t *out_len)
@@ -339,7 +457,10 @@ pm_status_t password_manager_get_password(uint8_t id, char *out, size_t out_cap,
     if (!out || out_cap == 0) {
         return PM_ERR_INVALID_ARG;
     }
-    return pm_vault_decrypt(&s_vault, id, out, out_cap, out_len);
+    vault_state_lock();
+    pm_status_t st = pm_vault_decrypt(&s_vault, id, out, out_cap, out_len);
+    vault_state_unlock();
+    return st;
 }
 
 pm_status_t password_manager_get_name(uint8_t id, char *out, size_t out_cap, size_t *out_len)
@@ -348,26 +469,74 @@ pm_status_t password_manager_get_name(uint8_t id, char *out, size_t out_cap, siz
     if (!out || out_cap == 0) {
         return PM_ERR_INVALID_ARG;
     }
-    return pm_vault_get_name(&s_vault, id, out, out_cap, out_len);
+    vault_state_lock();
+    pm_status_t st = pm_vault_get_name(&s_vault, id, out, out_cap, out_len);
+    vault_state_unlock();
+    return st;
 }
 
 pm_status_t password_manager_delete(uint8_t id)
 {
     ensure_initialized();
-    return pm_vault_delete(&s_vault, id);
+    vault_state_lock();
+    pm_status_t st = pm_vault_delete(&s_vault, id);
+    vault_state_unlock();
+    return st;
 }
 
 pm_status_t password_manager_backup_index(uint8_t out[PM_BACKUP_INDEX_LEN])
 {
     ensure_initialized();
-    return pm_vault_backup_index(&s_vault, out);
+    vault_state_lock();
+    pm_status_t st = pm_vault_backup_index(&s_vault, out);
+    vault_state_unlock();
+    return st;
 }
 
 pm_status_t password_manager_backup_select(pm_backup_session_t *session,
                                            uint8_t selector, uint16_t offset)
 {
     ensure_initialized();
-    return pm_backup_select(&s_vault, session, selector, offset);
+    vault_state_lock();
+    pm_status_t st = pm_backup_select(&s_vault, session, selector, offset);
+    vault_state_unlock();
+    return st;
+}
+
+void password_manager_admin_command(const uint8_t *frame, size_t frame_len,
+                                    uint8_t result[PM_ADMIN_RESULT_LEN])
+{
+    uint8_t scratch[PM_ADMIN_RESULT_LEN];
+    if (!result) {
+        result = scratch;
+    }
+    memset(result, 0, PM_ADMIN_RESULT_LEN);
+    ensure_initialized();
+    bool busy = false;
+    if (!s_admin_mutex || xSemaphoreTake(s_admin_mutex, 0) != pdTRUE) {
+        busy = true;
+    }
+    vault_state_lock();
+    pm_admin_execute(&s_vault, frame, frame_len, busy, result);
+    memcpy(s_admin_result, result, PM_ADMIN_RESULT_LEN);
+    vault_state_unlock();
+    if (!busy) {
+        (void)xSemaphoreGive(s_admin_mutex);
+    }
+    if (result == scratch) {
+        pm_secure_zero(scratch, sizeof(scratch));
+    }
+}
+
+void password_manager_admin_result(uint8_t result[PM_ADMIN_RESULT_LEN])
+{
+    if (!result) {
+        return;
+    }
+    ensure_initialized();
+    vault_state_lock();
+    memcpy(result, s_admin_result, PM_ADMIN_RESULT_LEN);
+    vault_state_unlock();
 }
 
 pm_status_t password_manager_backup_read_chunk(const pm_backup_session_t *session,

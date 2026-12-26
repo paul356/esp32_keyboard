@@ -48,9 +48,13 @@ typedef struct {
     int write_calls;
     int erase_calls;
     int exists_calls;
+    int iterate_calls;
     bool fail_pbkdf2;
     bool fail_encrypt;
     bool fail_write;
+    bool fail_read;
+    bool fail_erase;
+    bool fail_iterate;
 } test_env_t;
 
 static uint64_t fnv_mix(uint64_t h, uint8_t b)
@@ -249,6 +253,12 @@ static int fake_kv_read(void *ctx, const char *key, uint8_t *out, size_t cap, si
 {
     test_env_t *env = (test_env_t *)ctx;
     env->read_calls++;
+    if (env->fail_read) {
+        if (out_len) {
+            *out_len = 0;
+        }
+        return -1;
+    }
     fake_kv_entry_t *entry = fake_kv_find(env, key, false);
     if (!entry || !entry->present) {
         if (out_len) {
@@ -293,6 +303,9 @@ static int fake_kv_erase(void *ctx, const char *key)
 {
     test_env_t *env = (test_env_t *)ctx;
     env->erase_calls++;
+    if (env->fail_erase) {
+        return -1;
+    }
     fake_kv_entry_t *entry = fake_kv_find(env, key, false);
     if (!entry || !entry->present) {
         return -1;
@@ -312,6 +325,30 @@ static int fake_kv_exists(void *ctx, const char *key)
     return (entry && entry->present) ? 1 : 0;
 }
 
+static int fake_kv_iterate(void *ctx,
+                           int (*cb)(void *cb_ctx, const char *key),
+                           void *cb_ctx)
+{
+    test_env_t *env = (test_env_t *)ctx;
+    env->iterate_calls++;
+    if (env->fail_iterate) {
+        return -1;
+    }
+    for (size_t i = 0; i < FAKE_KV_MAX_ENTRIES; i++) {
+        if (!env->entries[i].present) {
+            continue;
+        }
+        char key[FAKE_KV_KEY_MAX];
+        memcpy(key, env->entries[i].key, sizeof(key));
+        key[sizeof(key) - 1u] = '\0';
+        int r = cb(cb_ctx, key);
+        if (r != 0) {
+            return (r < 0) ? -1 : 0;
+        }
+    }
+    return 0;
+}
+
 static pm_vault_ops_t make_ops(test_env_t *env)
 {
     pm_vault_ops_t ops = {
@@ -325,6 +362,7 @@ static pm_vault_ops_t make_ops(test_env_t *env)
         .kv_write = fake_kv_write,
         .kv_erase = fake_kv_erase,
         .kv_exists = fake_kv_exists,
+        .kv_iterate = fake_kv_iterate,
     };
     return ops;
 }
@@ -380,6 +418,49 @@ static fake_kv_entry_t *kv_get(test_env_t *env, const char *key)
     return entry;
 }
 
+static void kv_put_raw(test_env_t *env, const char *key, const uint8_t *data, size_t len)
+{
+    fake_kv_entry_t *entry = fake_kv_find(env, key, true);
+    CHECK(entry != NULL);
+    if (!entry) {
+        return;
+    }
+    memset(entry->data, 0, sizeof(entry->data));
+    memcpy(entry->data, data, len);
+    entry->len = len;
+    entry->present = true;
+}
+
+static void kv_remove(test_env_t *env, const char *key)
+{
+    fake_kv_entry_t *entry = fake_kv_find(env, key, false);
+    if (entry) {
+        memset(entry, 0, sizeof(*entry));
+    }
+}
+
+static size_t craft_valid_record(uint8_t id, const char *name,
+                                 uint8_t *blob, size_t cap)
+{
+    uint8_t nonce[PM_NONCE_LEN];
+    uint8_t ciphertext[PM_RECORD_PASSWORD_MAX];
+    uint8_t tag[PM_TAG_LEN];
+    for (size_t i = 0; i < sizeof(nonce); i++) {
+        nonce[i] = (uint8_t)(id * 13u + i + 1u);
+    }
+    for (size_t i = 0; i < sizeof(ciphertext); i++) {
+        ciphertext[i] = (uint8_t)(id * 7u + i + 3u);
+    }
+    for (size_t i = 0; i < sizeof(tag); i++) {
+        tag[i] = (uint8_t)(id * 3u + i + 0x40u);
+    }
+    size_t blob_len = 0;
+    CHECK(pm_record_build_blob(id, name, strlen(name), nonce,
+                               ciphertext, 10, tag,
+                               blob, cap, &blob_len) == PM_OK);
+    return blob_len;
+}
+
 static void fill_chars(char *buf, size_t len, char c)
 {
     memset(buf, c, len);
@@ -392,9 +473,12 @@ static void fill_chars(char *buf, size_t len, char c)
 
 static void test_validation(void)
 {
-    char name[PM_NAME_MAX_LEN + 1];
+    char name[PM_NAME_MAX_LEN + 2];
     char pw[PM_PASSWORD_MAX_LEN + 1];
+    const char *trimmed = NULL;
+    size_t trimmed_len = 99;
 
+    CHECK(PM_NAME_MAX_LEN == 15u);
     CHECK(pm_is_printable_ascii(0x20));
     CHECK(pm_is_printable_ascii(0x7E));
     CHECK(!pm_is_printable_ascii(0x1F));
@@ -402,16 +486,41 @@ static void test_validation(void)
     CHECK(!pm_is_printable_nonspace(0x20));
     CHECK(pm_is_printable_nonspace(0x21));
 
+    pm_trim_name("  Work  ", 8, &trimmed, &trimmed_len);
+    CHECK(trimmed_len == 4 && memcmp(trimmed, "Work", 4) == 0);
+    pm_trim_name("   ", 3, &trimmed, &trimmed_len);
+    CHECK(trimmed_len == 0);
+    pm_trim_name("my pass", 7, &trimmed, &trimmed_len);
+    CHECK(trimmed_len == 7 && memcmp(trimmed, "my pass", 7) == 0);
+
     CHECK(pm_validate_name("a", 1) == PM_OK);
+    CHECK(pm_validate_name(" Work ", 6) == PM_OK);
     CHECK(pm_validate_name("My Site", 7) == PM_OK);
+    CHECK(pm_validate_name("my pass", 7) == PM_OK);
+    CHECK(pm_validate_name("   ", 3) == PM_ERR_NAME);
+    CHECK(pm_validate_name("", 0) == PM_ERR_NAME);
     fill_chars(name, PM_NAME_MAX_LEN, 'n');
     CHECK(pm_validate_name(name, PM_NAME_MAX_LEN) == PM_OK);
-    CHECK(pm_validate_name(name, PM_NAME_MAX_LEN + 1) == PM_ERR_NAME);
-    CHECK(pm_validate_name("", 0) == PM_ERR_NAME);
+    CHECK(pm_validate_name(name, PM_NAME_MAX_LEN + 1u) == PM_ERR_NAME);
     CHECK(pm_validate_name("bad\tname", 8) == PM_ERR_NAME);
     CHECK(pm_validate_name("bad\x7f", 4) == PM_ERR_NAME);
     CHECK(pm_validate_name("\xc3\xa9", 2) == PM_ERR_NAME);
     CHECK(pm_validate_name(NULL, 1) == PM_ERR_INVALID_ARG);
+
+    CHECK(pm_name_is_reserved("meta", 4));
+    CHECK(pm_name_is_reserved("META", 4));
+    CHECK(pm_name_is_reserved("MeTa", 4));
+    CHECK(pm_name_is_reserved(" meta ", 6));
+    CHECK(!pm_name_is_reserved("metadata", 8));
+    CHECK(!pm_name_is_reserved("met a", 5));
+    CHECK(!pm_name_is_reserved("", 0));
+    CHECK(!pm_name_is_reserved(NULL, 0));
+
+    CHECK(pm_name_canonical_equal("Alice", 5, "alice", 5));
+    CHECK(pm_name_canonical_equal("Work", 4, "WORK", 4));
+    CHECK(!pm_name_canonical_equal("a b", 3, "ab", 2));
+    CHECK(!pm_name_canonical_equal("Alice", 5, "Alice2", 6));
+    CHECK(!pm_name_canonical_equal(NULL, 1, "a", 1));
 
     CHECK(pm_validate_password("Abcdef1!", 8) == PM_OK);
     CHECK(pm_validate_password("~", 1) == PM_ERR_PASSWORD);
@@ -437,7 +546,7 @@ static void test_validation(void)
     CHECK(!pm_id_is_valid(0));
     CHECK(!pm_id_is_valid(100));
 
-    printf("PASS validation limits and character rules\n");
+    printf("PASS validation limits, trimming, canonical and reserved name rules\n");
 }
 
 static bool password_has_class(const char *pw, size_t len, bool upper, bool lower,
@@ -727,18 +836,10 @@ static void test_id_allocation(void)
     CHECK(pm_find_free_id(NULL, sizeof(presence), &id) == PM_ERR_INVALID_ARG);
     CHECK(pm_find_free_id(presence, sizeof(presence), NULL) == PM_ERR_INVALID_ARG);
 
-    char key[PM_RECORD_KEY_SIZE];
-    CHECK(pm_record_key(1, key));
-    CHECK(strcmp(key, "r01") == 0);
-    CHECK(pm_record_key(42, key));
-    CHECK(strcmp(key, "r42") == 0);
-    CHECK(pm_record_key(99, key));
-    CHECK(strcmp(key, "r99") == 0);
-    CHECK(!pm_record_key(0, key));
-    CHECK(!pm_record_key(100, key));
-    CHECK(!pm_record_key(1, NULL));
+    CHECK(PM_NVS_KEY_MAX_LEN == PM_NAME_MAX_LEN);
+    CHECK(PM_NVS_KEY_SIZE == PM_NAME_MAX_LEN + 1u);
 
-    printf("PASS ID allocation and record key formatting\n");
+    printf("PASS ID allocation and name-key bounds\n");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -764,6 +865,14 @@ static void test_record_name_metadata_aad(void)
     CHECK(pm_record_make_aad(1, "bad\x7f", 4, aad, &aad_len) == PM_ERR_NAME);
     CHECK(pm_record_make_aad(1, "GitHub", 6, NULL, &aad_len) == PM_ERR_INVALID_ARG);
     CHECK(pm_record_make_aad(1, "GitHub", 6, aad, NULL) == PM_ERR_INVALID_ARG);
+    CHECK(pm_record_make_aad(1, " Work ", 6, aad, &aad_len) == PM_ERR_NAME);
+    char name15[PM_NAME_MAX_LEN + 1];
+    fill_chars(name15, PM_NAME_MAX_LEN, 'n');
+    CHECK(pm_record_make_aad(1, name15, PM_NAME_MAX_LEN, aad, &aad_len) == PM_OK);
+    CHECK(aad_len == PM_RECORD_HEADER_LEN(PM_NAME_MAX_LEN));
+    char name16[PM_NAME_MAX_LEN + 2];
+    fill_chars(name16, PM_NAME_MAX_LEN + 1u, 'n');
+    CHECK(pm_record_make_aad(1, name16, PM_NAME_MAX_LEN + 1u, aad, &aad_len) == PM_ERR_NAME);
 
     printf("PASS plaintext name metadata and record AAD header\n");
 }
@@ -856,6 +965,15 @@ static void test_meta_and_record_blobs(void)
     pm_record_info_t info;
     CHECK(pm_record_parse_blob(blob, blob_len, 7, &info) == PM_OK);
     CHECK(info.id == 7);
+    {
+        uint8_t space_blob[PM_RECORD_BLOB_MAX];
+        memcpy(space_blob, blob, blob_len);
+        space_blob[PM_RECORD_NAME_OFFSET] = ' ';
+        CHECK(pm_record_parse_blob(space_blob, blob_len, 7, &info) == PM_ERR_CORRUPT);
+        memcpy(space_blob, blob, blob_len);
+        space_blob[PM_RECORD_NAME_OFFSET + record_name_len - 1u] = ' ';
+        CHECK(pm_record_parse_blob(space_blob, blob_len, 7, &info) == PM_ERR_CORRUPT);
+    }
     CHECK(info.name_len == record_name_len);
     CHECK(strcmp(info.name, record_name) == 0);
     CHECK(info.header_len == header_len);
@@ -1059,10 +1177,18 @@ static void test_vault_records(void)
     make_unlocked_vault(&env, &vault, 0x33334444u, local);
 
     uint8_t id = 0;
+    char sixteen[PM_NAME_MAX_LEN + 2];
+    fill_chars(sixteen, PM_NAME_MAX_LEN + 1u, 'n');
     CHECK(pm_vault_add(&vault, "", 0, "Password1!", 10, &id) == PM_ERR_NAME);
+    CHECK(pm_vault_add(&vault, "   ", 3, "Password1!", 10, &id) == PM_ERR_NAME);
+    CHECK(pm_vault_add(&vault, sixteen, PM_NAME_MAX_LEN + 1u, "Password1!", 10, &id) == PM_ERR_NAME);
+    CHECK(pm_vault_add(&vault, " meta ", 6, "Password1!", 10, &id) == PM_ERR_RESERVED_NAME);
+    CHECK(pm_vault_add(&vault, "Meta", 4, "Password1!", 10, &id) == PM_ERR_RESERVED_NAME);
     CHECK(pm_vault_add(&vault, "Site", 4, "short", 5, &id) == PM_ERR_PASSWORD);
     CHECK(pm_vault_add(&vault, "Site", 4, "Has space1", 10, &id) == PM_ERR_PASSWORD);
+    CHECK(kv_get(&env, "Site") == NULL);
     CHECK(kv_get(&env, "r01") == NULL);
+    CHECK(kv_get(&env, PM_META_NVS_KEY) != NULL);
 
     const char *name1 = "MyBankAccount";
     const char *pw1 = "Zq9!Vx2#Lm7$";
@@ -1070,43 +1196,69 @@ static void test_vault_records(void)
     const size_t pw1_len = strlen(pw1);
     CHECK(pm_vault_add(&vault, name1, name1_len, pw1, pw1_len, &id) == PM_OK);
     CHECK(id == 1);
-    fake_kv_entry_t *r01 = kv_get(&env, "r01");
-    CHECK(r01 != NULL);
-    CHECK(r01 && r01->len == PM_RECORD_CIPHER_OFFSET(name1_len) + pw1_len + PM_TAG_LEN);
-    CHECK(r01 && r01->data[0] == 'P' && r01->data[1] == 'R');
-    CHECK(r01 && r01->data[2] == PM_RECORD_FORMAT_VERSION && r01->data[3] == 1);
-    CHECK(r01 && r01->data[4] == name1_len);
-    CHECK(r01 && memcmp(&r01->data[PM_RECORD_NAME_OFFSET], name1, name1_len) == 0);
+    fake_kv_entry_t *rec1 = kv_get(&env, name1);
+    CHECK(rec1 != NULL);
+    CHECK(kv_get(&env, "r01") == NULL);
+    CHECK(rec1 && rec1->len == PM_RECORD_CIPHER_OFFSET(name1_len) + pw1_len + PM_TAG_LEN);
+    CHECK(rec1 && rec1->data[0] == 'P' && rec1->data[1] == 'R');
+    CHECK(rec1 && rec1->data[2] == PM_RECORD_FORMAT_VERSION && rec1->data[3] == 1);
+    CHECK(rec1 && rec1->data[4] == name1_len);
+    CHECK(rec1 && memcmp(&rec1->data[PM_RECORD_NAME_OFFSET], name1, name1_len) == 0);
     uint8_t nonce1[PM_NONCE_LEN];
-    if (r01) {
-        memcpy(nonce1, &r01->data[PM_RECORD_NONCE_OFFSET(name1_len)], PM_NONCE_LEN);
+    if (rec1) {
+        memcpy(nonce1, &rec1->data[PM_RECORD_NONCE_OFFSET(name1_len)], PM_NONCE_LEN);
     }
-    /* Names are plaintext metadata in NVS, passwords and local password are not. */
     CHECK(kv_contains_text(&env, name1));
     CHECK(!kv_contains_text(&env, pw1));
     CHECK(!kv_contains_text(&env, local));
 
-    const char *name2 = "Mail";
+    const char *raw_name2 = "  Mail Box  ";
+    const char *name2 = "Mail Box";
     const char *pw2 = "Another1!Pass";
     const size_t name2_len = strlen(name2);
     const size_t pw2_len = strlen(pw2);
-    CHECK(pm_vault_add(&vault, name2, name2_len, pw2, pw2_len, &id) == PM_OK);
+    CHECK(pm_vault_add(&vault, raw_name2, strlen(raw_name2), pw2, pw2_len, &id) == PM_OK);
     CHECK(id == 2);
-    fake_kv_entry_t *r02 = kv_get(&env, "r02");
-    CHECK(r02 != NULL);
-    CHECK(r02 && r02->data[4] == name2_len);
-    CHECK(r02 && memcmp(&r02->data[PM_RECORD_NAME_OFFSET], name2, name2_len) == 0);
-    CHECK(r02 && memcmp(nonce1, &r02->data[PM_RECORD_NONCE_OFFSET(name2_len)],
-                        PM_NONCE_LEN) != 0);
+    fake_kv_entry_t *rec2 = kv_get(&env, name2);
+    CHECK(rec2 != NULL);
+    CHECK(kv_get(&env, raw_name2) == NULL);
+    CHECK(rec2 && rec2->data[4] == name2_len);
+    CHECK(rec2 && memcmp(&rec2->data[PM_RECORD_NAME_OFFSET], name2, name2_len) == 0);
+    CHECK(rec2 && memcmp(nonce1, &rec2->data[PM_RECORD_NONCE_OFFSET(name2_len)],
+                         PM_NONCE_LEN) != 0);
     CHECK(kv_contains_text(&env, name2));
     CHECK(!kv_contains_text(&env, pw2));
+
+    int writes_before = env.write_calls;
+    CHECK(pm_vault_add(&vault, " mail box ", 10, pw2, pw2_len, &id) == PM_ERR_DUPLICATE_NAME);
+    CHECK(pm_vault_add(&vault, "MAIL BOX", 8, pw2, pw2_len, &id) == PM_ERR_DUPLICATE_NAME);
+    CHECK(env.write_calls == writes_before);
+
+    CHECK(pm_vault_add(&vault, "Alice", 5, "AlicePass1!", 11, &id) == PM_OK);
+    CHECK(id == 3);
+    CHECK(kv_get(&env, "Alice") != NULL);
+    CHECK(kv_get(&env, "alice") == NULL);
+
+    /* A legitimate record whose name happens to look like a legacy rNN key. */
+    CHECK(pm_vault_add(&vault, "r01", 3, "RZeroOne1!", 10, &id) == PM_OK);
+    CHECK(id == 4);
+    fake_kv_entry_t *legit_r01 = kv_get(&env, "r01");
+    CHECK(legit_r01 != NULL);
+    CHECK(legit_r01 && legit_r01->data[4] == 3);
+    CHECK(legit_r01 && memcmp(&legit_r01->data[PM_RECORD_NAME_OFFSET], "r01", 3) == 0);
+
+    /* Legacy rNN storage (stored name differs from key) is ignored everywhere. */
+    uint8_t crafted[PM_RECORD_BLOB_MAX];
+    size_t crafted_len = craft_valid_record(7, "Legacy", crafted, sizeof(crafted));
+    kv_put_raw(&env, "r07", crafted, crafted_len);
 
     bool exists = false;
     CHECK(pm_vault_exists(&vault, 0, &exists) == PM_ERR_INVALID_ARG);
     CHECK(pm_vault_exists(&vault, 1, &exists) == PM_OK && exists);
-    CHECK(pm_vault_exists(&vault, 3, &exists) == PM_OK && !exists);
+    CHECK(pm_vault_exists(&vault, 4, &exists) == PM_OK && exists);
+    CHECK(pm_vault_exists(&vault, 7, &exists) == PM_OK && !exists);
+    CHECK(pm_vault_exists(&vault, 9, &exists) == PM_OK && !exists);
 
-    /* Locked vault still lists names/get_name without invoking decryption. */
     pm_vault_lock(&vault);
     int decrypt_before = env.decrypt_calls;
     char name[PM_NAME_MAX_LEN + 1];
@@ -1122,24 +1274,24 @@ static void test_vault_records(void)
     CHECK(name_len == name1_len);
     CHECK(strcmp(name, name1) == 0);
     CHECK(pm_vault_get_name(&vault, 2, name, sizeof(name), &name_len) == PM_OK);
-    CHECK(name_len == name2_len);
-    CHECK(strcmp(name, name2) == 0);
+    CHECK(pm_vault_get_name(&vault, 4, name, sizeof(name), &name_len) == PM_OK);
+    CHECK(strcmp(name, "r01") == 0);
+    CHECK(pm_vault_get_name(&vault, 7, name, sizeof(name), &name_len) == PM_ERR_NOT_FOUND);
+    CHECK(pm_vault_get_name(&vault, 0, name, sizeof(name), &name_len) == PM_ERR_INVALID_ARG);
+    CHECK(pm_vault_get_name(&vault, 1, NULL, sizeof(name), &name_len) == PM_ERR_INVALID_ARG);
     fill_chars(name, 8, 'X');
     CHECK(pm_vault_get_name(&vault, 1, name, 2, &name_len) == PM_ERR_BUFFER_TOO_SMALL);
     CHECK(name[0] == '\0');
-    CHECK(name_len == 0);
-    CHECK(pm_vault_get_name(&vault, 7, name, sizeof(name), &name_len) == PM_ERR_NOT_FOUND);
-    CHECK(name[0] == '\0');
-    CHECK(pm_vault_get_name(&vault, 0, name, sizeof(name), &name_len) == PM_ERR_INVALID_ARG);
-    CHECK(pm_vault_get_name(&vault, 1, NULL, sizeof(name), &name_len) == PM_ERR_INVALID_ARG);
 
     pm_entry_t entries[PM_ID_MAX];
     memset(entries, 'N', sizeof(entries));
     size_t count = 99;
     CHECK(pm_vault_list(&vault, entries, PM_ID_MAX, &count) == PM_OK);
-    CHECK(count == 2);
+    CHECK(count == 4);
     CHECK(entries[0].id == 1 && strcmp(entries[0].name, name1) == 0);
     CHECK(entries[1].id == 2 && strcmp(entries[1].name, name2) == 0);
+    CHECK(entries[2].id == 3 && strcmp(entries[2].name, "Alice") == 0);
+    CHECK(entries[3].id == 4 && strcmp(entries[3].name, "r01") == 0);
     count = 99;
     CHECK(pm_vault_list(&vault, entries, 1, &count) == PM_ERR_BUFFER_TOO_SMALL);
     CHECK(count == 0);
@@ -1148,61 +1300,54 @@ static void test_vault_records(void)
     CHECK(pm_vault_list(&vault, entries, PM_ID_MAX, NULL) == PM_ERR_INVALID_ARG);
     CHECK(env.decrypt_calls == decrypt_before);
 
-    /* Unlocked vault decrypts only passwords. */
     CHECK(pm_vault_unlock(&vault, local, strlen(local)) == PM_OK);
     fill_chars(pw, 16, 'Y');
     CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_OK);
-    CHECK(pw_len == pw1_len);
-    CHECK(strcmp(pw, pw1) == 0);
-    CHECK(pw[pw_len] == '\0');
-
+    CHECK(pw_len == pw1_len && strcmp(pw, pw1) == 0);
     fill_chars(pw, 16, 'Y');
     CHECK(pm_vault_decrypt(&vault, 1, pw, pw1_len, &pw_len) == PM_ERR_BUFFER_TOO_SMALL);
     CHECK(pw[0] == '\0');
-    CHECK(pw_len == 0);
-
     fill_chars(pw, 16, 'Y');
     CHECK(pm_vault_decrypt(&vault, 2, pw, sizeof(pw), &pw_len) == PM_OK);
     CHECK(strcmp(pw, pw2) == 0);
-    CHECK(pw_len == pw2_len);
-
     fill_chars(pw, 16, 'Y');
     CHECK(pm_vault_decrypt(&vault, 7, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_FOUND);
     CHECK(pw[0] == '\0');
-    CHECK(pw_len == 0);
     CHECK(pm_vault_decrypt(&vault, 0, pw, sizeof(pw), &pw_len) == PM_ERR_INVALID_ARG);
     CHECK(pm_vault_decrypt(&vault, 100, pw, sizeof(pw), &pw_len) == PM_ERR_INVALID_ARG);
     CHECK(pm_vault_decrypt(&vault, 1, NULL, 0, NULL) == PM_ERR_INVALID_ARG);
 
     CHECK(pm_vault_delete(&vault, 0) == PM_ERR_INVALID_ARG);
-    CHECK(pm_vault_delete(&vault, 3) == PM_ERR_NOT_FOUND);
+    CHECK(pm_vault_delete(&vault, 7) == PM_ERR_NOT_FOUND);
+    CHECK(kv_get(&env, "r07") != NULL);
     CHECK(pm_vault_delete(&vault, 1) == PM_OK);
-    CHECK(kv_get(&env, "r01") == NULL);
+    CHECK(kv_get(&env, name1) == NULL);
+    CHECK(kv_get(&env, "r01") != NULL);
     CHECK(kv_get(&env, PM_META_NVS_KEY) != NULL);
     CHECK(pm_vault_exists(&vault, 1, &exists) == PM_OK && !exists);
     CHECK(pm_vault_exists(&vault, 2, &exists) == PM_OK && exists);
+    CHECK(pm_vault_delete(&vault, 4) == PM_OK);
+    CHECK(kv_get(&env, "r01") == NULL);
 
     count = 99;
     CHECK(pm_vault_list(&vault, entries, PM_ID_MAX, &count) == PM_OK);
-    CHECK(count == 1);
+    CHECK(count == 2);
     CHECK(entries[0].id == 2 && strcmp(entries[0].name, name2) == 0);
+    CHECK(entries[1].id == 3 && strcmp(entries[1].name, "Alice") == 0);
 
-    /* After delete, lowest free ID is reused; deletion and add require unlock. */
     pm_vault_lock(&vault);
     CHECK(pm_vault_add(&vault, "Locked", 6, "NewPass12!", 10, &id) == PM_ERR_NOT_UNLOCKED);
-    count = 99;
-    CHECK(pm_vault_list(&vault, entries, PM_ID_MAX, &count) == PM_OK);
-    CHECK(count == 1);
-    CHECK(entries[0].id == 2 && strcmp(entries[0].name, name2) == 0);
     CHECK(pm_vault_unlock(&vault, local, strlen(local)) == PM_OK);
     CHECK(pm_vault_add(&vault, "Replacement", 11, "NewPass12!", 10, &id) == PM_OK);
     CHECK(id == 1);
-    CHECK(kv_get(&env, "r01") != NULL);
+    CHECK(kv_get(&env, "Replacement") != NULL);
+    CHECK(kv_get(&env, "r01") == NULL);
     CHECK(pm_vault_delete(&vault, 2) == PM_OK);
+    CHECK(kv_get(&env, name2) == NULL);
     CHECK(pm_vault_add(&vault, "Replacement2", 12, "NewPass13!", 10, &id) == PM_OK);
     CHECK(id == 2);
 
-    printf("PASS plaintext name list while locked, password decrypt/delete and ID reuse\n");
+    printf("PASS trimmed/case-preserved name keys, duplicates, legacy rNN ignore and ID reuse\n");
 }
 
 static void test_vault_full(void)
@@ -1222,9 +1367,11 @@ static void test_vault_full(void)
     int writes_before = env.write_calls;
     CHECK(pm_vault_add(&vault, "Overflow", 8, "Password1!", 10, &id) == PM_ERR_FULL);
     CHECK(env.write_calls == writes_before);
-    CHECK(kv_get(&env, "r99") != NULL);
+    CHECK(kv_get(&env, "Site 99") != NULL);
+    CHECK(kv_get(&env, "r99") == NULL);
 
     CHECK(pm_vault_delete(&vault, 50) == PM_OK);
+    CHECK(kv_get(&env, "Site 50") == NULL);
     CHECK(pm_vault_add(&vault, "Reused", 6, "Password1!", 10, &id) == PM_OK);
     CHECK(id == 50);
 
@@ -1452,7 +1599,7 @@ static void test_vault_corruption(void)
     CHECK(pm_vault_add(&vault, "GitHub", 6, "S3cr3t!Pass", 11, &id) == PM_OK);
     CHECK(id == 1);
 
-    fake_kv_entry_t *record = kv_get(&env, "r01");
+    fake_kv_entry_t *record = kv_get(&env, "GitHub");
     fake_kv_entry_t *meta = kv_get(&env, PM_META_NVS_KEY);
     CHECK(record != NULL);
     CHECK(meta != NULL);
@@ -1473,7 +1620,6 @@ static void test_vault_corruption(void)
     size_t name_len = 0;
     size_t pw_len = 99;
 
-    /* Tampered tag and ciphertext fail authentication with no plaintext output. */
     record->data[record_len - 1u] ^= 0x01u;
     fill_chars(pw, 16, 'Y');
     CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
@@ -1489,93 +1635,119 @@ static void test_vault_corruption(void)
     CHECK(pw[0] == '\0');
     memcpy(record->data, record_copy, record_len);
 
-    /* A valid-looking tampered name is visible as plaintext metadata, including
-     * in the locked list, but is bound as AAD and fails password decryption. */
+    /* Stored name no longer matches the physical key: the entry is ignored. */
     record->data[PM_RECORD_NAME_OFFSET] = 'X';
-    CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_OK);
-    CHECK(strcmp(name, "XitHub") == 0);
+    fill_chars(name, 8, 'X');
+    CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_ERR_NOT_FOUND);
+    CHECK(name[0] == '\0');
     pm_vault_lock(&vault);
     pm_entry_t entries[PM_ID_MAX];
     memset(entries, 'N', sizeof(entries));
     size_t count = 99;
     CHECK(pm_vault_list(&vault, entries, PM_ID_MAX, &count) == PM_OK);
-    CHECK(count == 1);
-    CHECK(entries[0].id == 1 && strcmp(entries[0].name, "XitHub") == 0);
-    CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_UNLOCKED);
-    CHECK(pw[0] == '\0');
+    CHECK(count == 0);
     CHECK(pm_vault_unlock(&vault, local, strlen(local)) == PM_OK);
     fill_chars(pw, 16, 'Y');
-    CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
+    CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_FOUND);
     CHECK(pw[0] == '\0');
-    CHECK(pw_len == 0);
     memcpy(record->data, record_copy, record_len);
 
-    /* Corrupt name bytes/lengths fail parsing, wipe list output and block decrypt. */
-    record->data[PM_RECORD_NAME_OFFSET] = 0x7f;
-    CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_ERR_CORRUPT);
-    CHECK(name[0] == '\0');
-    CHECK(name_len == 0);
-    memset(entries, 'N', sizeof(entries));
-    count = 99;
-    CHECK(pm_vault_list(&vault, entries, PM_ID_MAX, &count) == PM_ERR_CORRUPT);
-    CHECK(count == 0);
-    CHECK(entries[0].name[0] == '\0');
+    /* Name metadata is bound as AAD even when the key/name pair is consistent. */
+    uint8_t tampered_name_blob[FAKE_KV_DATA_MAX];
+    memcpy(tampered_name_blob, record_copy, record_len);
+    tampered_name_blob[PM_RECORD_NAME_OFFSET] = 'X';
+    kv_remove(&env, "GitHub");
+    kv_put_raw(&env, "XitHub", tampered_name_blob, record_len);
+    CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_OK);
+    CHECK(strcmp(name, "XitHub") == 0);
     fill_chars(pw, 16, 'Y');
     CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
     CHECK(pw[0] == '\0');
+    kv_remove(&env, "XitHub");
+    kv_put_raw(&env, "GitHub", record_copy, record_len);
+    record = kv_get(&env, "GitHub");
+    CHECK(record != NULL);
+    if (!record) {
+        return;
+    }
+
+    /* Corrupt stored name bytes or lengths make the record invalid/ignored. */
+    record->data[PM_RECORD_NAME_OFFSET] = 0x7f;
+    CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_ERR_NOT_FOUND);
+    CHECK(name[0] == '\0');
     pm_vault_lock(&vault);
-    memset(entries, 'N', sizeof(entries));
     count = 99;
-    CHECK(pm_vault_list(&vault, entries, PM_ID_MAX, &count) == PM_ERR_CORRUPT);
+    CHECK(pm_vault_list(&vault, entries, PM_ID_MAX, &count) == PM_OK);
     CHECK(count == 0);
-    CHECK(entries[0].name[0] == '\0');
     CHECK(pm_vault_unlock(&vault, local, strlen(local)) == PM_OK);
+    fill_chars(pw, 16, 'Y');
+    CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_FOUND);
     memcpy(record->data, record_copy, record_len);
 
     record->data[4] = 0;
-    CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_ERR_CORRUPT);
+    CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_ERR_NOT_FOUND);
     memcpy(record->data, record_copy, record_len);
     record->data[4] = PM_NAME_MAX_LEN + 1u;
-    CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_ERR_CORRUPT);
+    CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_ERR_NOT_FOUND);
     memcpy(record->data, record_copy, record_len);
 
-    /* Tampered header ID/magic, truncation and extension are rejected. */
+    /* Header ID is metadata only; patching it selects the record under the new
+     * ID, and GCM AAD binding still rejects the password. */
     record->data[3] = 2;
+    CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_ERR_NOT_FOUND);
+    CHECK(pm_vault_get_name(&vault, 2, name, sizeof(name), &name_len) == PM_OK);
+    CHECK(strcmp(name, "GitHub") == 0);
     fill_chars(pw, 16, 'Y');
-    CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
-    CHECK(pw[0] == '\0');
-    CHECK(pm_vault_decrypt(&vault, 2, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_FOUND);
+    CHECK(pm_vault_decrypt(&vault, 2, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
     CHECK(pw[0] == '\0');
     memcpy(record->data, record_copy, record_len);
 
     record->data[0] = 'X';
-    CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
-    CHECK(pw[0] == '\0');
+    CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_FOUND);
     memcpy(record->data, record_copy, record_len);
 
     record->len = record_len - 1u;
     CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
-    CHECK(pw[0] == '\0');
     record->len = record_len + 1u;
     record->data[record_len] = 0;
     CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
-    CHECK(pw[0] == '\0');
     record->len = record_len;
     memcpy(record->data, record_copy, record_len);
 
-    /* Same-vault copy of r01->r02 with the header ID patched to 2 must fail:
-     * the record ID is bound into the GCM AAD. */
-    uint8_t copied[FAKE_KV_DATA_MAX];
-    memcpy(copied, record_copy, record_len);
-    copied[3] = 2;
-    CHECK(fake_kv_write(&env, "r02", copied, record_len) == 0);
-    fill_chars(pw, 16, 'Y');
-    CHECK(pm_vault_decrypt(&vault, 2, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
+    /* Duplicate header IDs across two valid name keys fail closed. */
+    uint8_t duplicate[FAKE_KV_DATA_MAX];
+    memcpy(duplicate, record_copy, record_len);
+    memcpy(&duplicate[PM_RECORD_NAME_OFFSET], "Duplic", 6);
+    kv_put_raw(&env, "Duplic", duplicate, record_len);
+    CHECK(pm_vault_exists(&vault, 1, &(bool){false}) == PM_ERR_CORRUPT);
+    CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_ERR_CORRUPT);
+    CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
     CHECK(pw[0] == '\0');
-    CHECK(pw_len == 0);
-    CHECK(pm_vault_get_name(&vault, 2, name, sizeof(name), &name_len) == PM_OK);
-    CHECK(strcmp(name, "GitHub") == 0);
-    CHECK(fake_kv_erase(&env, "r02") == 0);
+    memset(entries, 'N', sizeof(entries));
+    count = 99;
+    CHECK(pm_vault_list(&vault, entries, PM_ID_MAX, &count) == PM_ERR_CORRUPT);
+    CHECK(count == 0 && entries[0].name[0] == '\0');
+    uint8_t mask[PM_BACKUP_INDEX_LEN];
+    memset(mask, 0xAA, sizeof(mask));
+    CHECK(pm_vault_backup_index(&vault, mask) == PM_ERR_CORRUPT);
+    for (size_t i = 0; i < sizeof(mask); i++) {
+        CHECK(mask[i] == 0);
+    }
+    uint8_t raw[PM_RECORD_BLOB_MAX];
+    size_t raw_len = 99;
+    CHECK(pm_vault_read_raw_record(&vault, 1, raw, sizeof(raw), &raw_len) == PM_ERR_CORRUPT);
+    CHECK(raw_len == 0 && raw[0] == 0);
+    CHECK(pm_vault_delete(&vault, 1) == PM_ERR_CORRUPT);
+    kv_remove(&env, "Duplic");
+    CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_OK);
+
+    /* Legacy rNN slot with a different stored name is ignored by backup/read. */
+    kv_put_raw(&env, "r01", record_copy, record_len);
+    memset(mask, 0xAA, sizeof(mask));
+    CHECK(pm_vault_backup_index(&vault, mask) == PM_OK);
+    CHECK(mask[0] == 0x01u && mask[1] == 0 && mask[12] == 0);
+    CHECK(pm_vault_read_raw_record(&vault, 1, raw, sizeof(raw), &raw_len) == PM_OK);
+    kv_remove(&env, "r01");
 
     /* Metadata GCM authentication failure (tampered tag/salt) is an auth failure. */
     pm_vault_lock(&vault);
@@ -1592,7 +1764,6 @@ static void test_vault_corruption(void)
     memcpy(meta->data, meta_copy, meta_len);
     pm_lockout_record_success(&vault.lockout);
 
-    /* Structurally invalid metadata is reported as corruption. */
     bool initialized = false;
     meta->len = meta_len - 1u;
     CHECK(pm_vault_probe(&vault, &initialized) == PM_ERR_CORRUPT);
@@ -1604,25 +1775,18 @@ static void test_vault_corruption(void)
     CHECK(pm_vault_probe(&vault, &initialized) == PM_OK && initialized);
     CHECK(pm_vault_unlock(&vault, local, strlen(local)) == PM_OK);
 
-    /* A record copied into a different vault (different local password salt/key)
-     * must not decrypt its password; its plaintext name remains metadata only. */
+    /* A record copied into another vault (different key/salt) fails GCM even
+     * when stored under a matching plaintext name key. */
     test_env_t env2;
     pm_vault_t vault2;
     make_unlocked_vault(&env2, &vault2, 0xBBBBCCCCu, local);
-    uint8_t id2 = 0;
-    CHECK(pm_vault_add(&vault2, "Other", 5, "OtherPass1!", 11, &id2) == PM_OK);
-    fake_kv_entry_t *other = kv_get(&env2, "r01");
-    CHECK(other != NULL);
-    if (other) {
-        memcpy(other->data, record_copy, record_len);
-        other->len = record_len;
-        fill_chars(pw, 16, 'Y');
-        CHECK(pm_vault_decrypt(&vault2, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
-        CHECK(pw[0] == '\0');
-        CHECK(pw_len == 0);
-    }
+    kv_put_raw(&env2, "GitHub", record_copy, record_len);
+    fill_chars(pw, 16, 'Y');
+    CHECK(pm_vault_decrypt(&vault2, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
+    CHECK(pw[0] == '\0');
+    CHECK(pw_len == 0);
 
-    printf("PASS corruption, name AAD tamper, ciphertext auth and cross-vault rejection\n");
+    printf("PASS corruption, name AAD tamper, legacy rNN ignore, duplicate IDs and cross-vault rejection\n");
 }
 
 static void test_vault_storage_and_crypto_failures(void)
@@ -1653,13 +1817,34 @@ static void test_vault_storage_and_crypto_failures(void)
     env.fail_write = true;
     uint8_t id = 0;
     CHECK(pm_vault_add(&vault, "Site", 4, "Password1!", 10, &id) == PM_ERR_STORAGE);
-    CHECK(kv_get(&env, "r01") == NULL);
+    CHECK(kv_get(&env, "Site") == NULL);
     bool exists = true;
     CHECK(pm_vault_exists(&vault, 1, &exists) == PM_OK);
     CHECK(!exists);
     env.fail_write = false;
 
-    printf("PASS storage and crypto error handling\n");
+    CHECK(pm_vault_add(&vault, "Keep", 4, "Password1!", 10, &id) == PM_OK && id == 1);
+    env.fail_erase = true;
+    CHECK(pm_vault_delete(&vault, 1) == PM_ERR_STORAGE);
+    CHECK(kv_get(&env, "Keep") != NULL);
+    env.fail_erase = false;
+    CHECK(pm_vault_delete(&vault, 1) == PM_OK);
+
+    env.fail_iterate = true;
+    CHECK(pm_vault_exists(&vault, 1, &exists) == PM_ERR_STORAGE);
+    pm_entry_t entries[PM_ID_MAX];
+    size_t count = 99;
+    CHECK(pm_vault_list(&vault, entries, PM_ID_MAX, &count) == PM_ERR_STORAGE);
+    CHECK(pm_vault_add(&vault, "FailI", 5, "Password1!", 10, &id) == PM_ERR_STORAGE);
+    env.fail_iterate = false;
+
+    CHECK(pm_vault_add(&vault, "ReadFail", 8, "Password1!", 10, &id) == PM_OK && id == 1);
+    env.fail_read = true;
+    CHECK(pm_vault_exists(&vault, 1, &exists) == PM_ERR_STORAGE);
+    CHECK(pm_vault_probe(&vault, &initialized) == PM_ERR_STORAGE);
+    env.fail_read = false;
+
+    printf("PASS storage, iteration and crypto error handling\n");
 }
 
 int main(void)

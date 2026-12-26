@@ -39,16 +39,82 @@ bool pm_id_is_valid(uint8_t id)
     return id >= PM_ID_MIN && id <= PM_ID_MAX;
 }
 
+void pm_trim_name(const char *name, size_t len,
+                  const char **trimmed, size_t *trimmed_len)
+{
+    if (trimmed) {
+        *trimmed = name;
+    }
+    if (trimmed_len) {
+        *trimmed_len = 0;
+    }
+    if (!name) {
+        return;
+    }
+    size_t start = 0;
+    size_t end = len;
+    while (start < end && (uint8_t)name[start] == 0x20u) {
+        start++;
+    }
+    while (end > start && (uint8_t)name[end - 1u] == 0x20u) {
+        end--;
+    }
+    if (trimmed) {
+        *trimmed = name + start;
+    }
+    if (trimmed_len) {
+        *trimmed_len = end - start;
+    }
+}
+
+static char pm_ascii_lower(char c)
+{
+    if (c >= 'A' && c <= 'Z') {
+        return (char)(c + ('a' - 'A'));
+    }
+    return c;
+}
+
+bool pm_name_canonical_equal(const char *a, size_t a_len,
+                             const char *b, size_t b_len)
+{
+    if (!a || !b || a_len != b_len) {
+        return false;
+    }
+    for (size_t i = 0; i < a_len; i++) {
+        if (pm_ascii_lower(a[i]) != pm_ascii_lower(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool pm_name_is_reserved(const char *name, size_t len)
+{
+    if (!name) {
+        return false;
+    }
+    const char *trimmed = NULL;
+    size_t trimmed_len = 0;
+    pm_trim_name(name, len, &trimmed, &trimmed_len);
+    static const char reserved[] = "meta";
+    return pm_name_canonical_equal(trimmed, trimmed_len,
+                                   reserved, sizeof(reserved) - 1u);
+}
+
 pm_status_t pm_validate_name(const char *name, size_t len)
 {
     if (!name) {
         return PM_ERR_INVALID_ARG;
     }
-    if (len < PM_NAME_MIN_LEN || len > PM_NAME_MAX_LEN) {
+    const char *trimmed = NULL;
+    size_t trimmed_len = 0;
+    pm_trim_name(name, len, &trimmed, &trimmed_len);
+    if (trimmed_len < PM_NAME_MIN_LEN || trimmed_len > PM_NAME_MAX_LEN) {
         return PM_ERR_NAME;
     }
-    for (size_t i = 0; i < len; i++) {
-        if (!pm_is_printable_ascii((uint8_t)name[i])) {
+    for (size_t i = 0; i < trimmed_len; i++) {
+        if (!pm_is_printable_ascii((uint8_t)trimmed[i])) {
             return PM_ERR_NAME;
         }
     }
@@ -286,6 +352,9 @@ pm_status_t pm_record_make_aad(uint8_t id, const char *name, size_t name_len,
     if (st != PM_OK) {
         return st;
     }
+    if (name_len == 0 || name[0] == ' ' || name[name_len - 1u] == ' ') {
+        return PM_ERR_NAME;
+    }
     size_t header_len = PM_RECORD_HEADER_LEN(name_len);
     out[0] = (uint8_t)PM_RECORD_MAGIC_0;
     out[1] = (uint8_t)PM_RECORD_MAGIC_1;
@@ -363,7 +432,8 @@ pm_status_t pm_record_parse_blob(const uint8_t *blob, size_t len, uint8_t expect
         return PM_ERR_CORRUPT;
     }
     const char *name = (const char *)&blob[PM_RECORD_NAME_OFFSET];
-    if (pm_validate_name(name, name_len) != PM_OK) {
+    if (pm_validate_name(name, name_len) != PM_OK ||
+        name[0] == ' ' || name[name_len - 1u] == ' ') {
         return PM_ERR_CORRUPT;
     }
     size_t ciphertext_len = len - header_len - PM_NONCE_LEN - PM_TAG_LEN;

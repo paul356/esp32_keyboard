@@ -873,6 +873,8 @@ def check_password_backup_invariants(root, errors):
         "PASSWORD_BACKUP_DATA_CHAR_UUID": "0xE101",
         "PASSWORD_BACKUP_SELECT_CHAR_UUID": "0xE102",
         "PASSWORD_BACKUP_INDEX_CHAR_UUID": "0xE103",
+        "PASSWORD_ADMIN_COMMAND_CHAR_UUID": "0xE104",
+        "PASSWORD_ADMIN_RESULT_CHAR_UUID": "0xE105",
     }
     for name, value in expected_uuids.items():
         if not re.search(r"#\s*define\s+" + name + r"\s+" + re.escape(value) + r"\b", header):
@@ -890,12 +892,134 @@ def check_password_backup_invariants(root, errors):
                                  "ESP_GATT_PERM_READ_ENCRYPTED",
                                  "ESP_GATT_CHAR_PROP_BIT_READ"):
         errors.append("layout_service.c: backup index char must use encrypted read-only registration")
+    if not _char_registration_ok(service, "PASSWORD_ADMIN_COMMAND_CHAR_UUID",
+                                 "ESP_GATT_PERM_WRITE_ENCRYPTED",
+                                 "ESP_GATT_CHAR_PROP_BIT_WRITE"):
+        errors.append("layout_service.c: admin command char must use encrypted write-only registration")
+    if not _char_registration_ok(service, "PASSWORD_ADMIN_RESULT_CHAR_UUID",
+                                 "ESP_GATT_PERM_READ_ENCRYPTED",
+                                 "ESP_GATT_CHAR_PROP_BIT_READ"):
+        errors.append("layout_service.c: admin result char must use encrypted read-only registration")
 
     count_match = re.search(r"#\s*define\s+LAYOUT_SERVICE_HANDLE_COUNT\s+(\d+)\b", service)
-    if not count_match or int(count_match.group(1)) < 25:
-        errors.append("layout_service.c: LAYOUT_SERVICE_HANDLE_COUNT must cover all 12 characteristics")
+    if not count_match or int(count_match.group(1)) < 29:
+        errors.append("layout_service.c: LAYOUT_SERVICE_HANDLE_COUNT must cover all 14 characteristics")
     if not re.search(r"esp_ble_gatts_create_service\s*\([^;]*LAYOUT_SERVICE_HANDLE_COUNT", service):
         errors.append("layout_service.c: create_service must use LAYOUT_SERVICE_HANDLE_COUNT")
+
+    read_pos = service.find("case ESP_GATTS_READ_EVT:")
+    write_pos = service.find("case ESP_GATTS_WRITE_EVT:")
+    exec_pos = service.find("case ESP_GATTS_EXEC_WRITE_EVT:")
+    if read_pos < 0 or write_pos < 0 or exec_pos < 0 or not (read_pos < write_pos < exec_pos):
+        errors.append("layout_service.c: could not locate GATT read/write handler sections")
+    else:
+        read_section = service[read_pos:write_pos]
+        write_section = service[write_pos:exec_pos]
+        # E104 must never be read/executed from the READ branch and must be
+        # rejected there with READ_NOT_PERMIT.
+        if re.search(r"\bpassword_manager_admin_command\b", read_section):
+            errors.append("layout_service.c: admin command must not execute in the READ branch")
+        e104_read = re.search(
+            r"param->read\.handle\s*==\s*password_admin_command_char_handle\s*\)\s*\{[^}]*ESP_GATT_READ_NOT_PERMIT",
+            read_section,
+        )
+        if not e104_read:
+            errors.append("layout_service.c: read of admin command char must return READ_NOT_PERMIT")
+        # E105 read returns the latest 8-byte result.
+        e105_read = re.search(
+            r"param->read\.handle\s*==\s*password_admin_result_char_handle",
+            read_section,
+        )
+        if not e105_read or "password_manager_admin_result" not in read_section[
+            e105_read.end():e105_read.end() + 900
+        ]:
+            errors.append("layout_service.c: E105 read must return password_manager_admin_result")
+        # E104 write executes one complete frame synchronously.
+        e104_write = re.search(
+            r"param->write\.handle\s*==\s*password_admin_command_char_handle",
+            write_section,
+        )
+        if not e104_write or "password_manager_admin_command" not in write_section[
+            e104_write.end():e104_write.end() + 500
+        ]:
+            errors.append("layout_service.c: E104 write must execute password_manager_admin_command")
+        if not re.search(r"\bpassword_manager_admin_command\s*\(\s*param->write\.value\s*,\s*param->write\.len\b", write_section):
+            errors.append("layout_service.c: E104 write must pass the complete write frame")
+        # E105 write must be rejected with WRITE_NOT_PERMIT.
+        e105_write_ok = False
+        for match in re.finditer(
+            r"param->write\.handle\s*==\s*password_admin_result_char_handle", write_section
+        ):
+            window = write_section[match.end():match.end() + 500]
+            if "ESP_GATT_WRITE_NOT_PERMIT" in window:
+                e105_write_ok = True
+                break
+        if not e105_write_ok:
+            errors.append("layout_service.c: write to admin result char must return WRITE_NOT_PERMIT")
+        # Prepared writes for E104 are rejected instead of entering macro paths.
+        e104_prepare_ok = False
+        for match in re.finditer(
+            r"param->write\.handle\s*==\s*password_admin_command_char_handle", write_section
+        ):
+            window = write_section[match.end():match.end() + 400]
+            if "ESP_GATT_WRITE_NOT_PERMIT" in window:
+                e104_prepare_ok = True
+                break
+        if not e104_prepare_ok:
+            errors.append("layout_service.c: E104 must reject prepared writes with WRITE_NOT_PERMIT")
+
+    # Admin core must never add typing/input/report-target behavior or log secrets.
+    admin_path = root / "components" / "password_manager" / "password_admin.c"
+    admin_hdr_path = root / "components" / "password_manager" / "include" / "password_admin.h"
+    if not admin_path.is_file() or not admin_hdr_path.is_file():
+        errors.append("missing password_admin.c/.h")
+    else:
+        admin_code = strip_c(admin_path.read_text(encoding="utf-8"))
+        admin_hdr = strip_c(admin_hdr_path.read_text(encoding="utf-8"))
+        for forbidden in (
+            "update_report_target",
+            "password_manager_type_password",
+            "pm_output_job",
+            "PM_OUTPUT_TYPING",
+            "pm_vault_unlock",
+            "printf",
+            "puts",
+            "PM_ADMIN_OPCODE_INPUT",
+            "OPCODE_TYPING",
+        ):
+            if re.search(r"\b" + re.escape(forbidden) + r"\b", admin_code) or re.search(
+                r"\b" + re.escape(forbidden) + r"\b", admin_hdr
+            ):
+                errors.append(f"password_admin: forbidden symbol {forbidden}")
+        if re.search(r"\bESP_LOG\w*\b", admin_code) or re.search(r"\bESP_LOG\w*\b", admin_hdr):
+            errors.append("password_admin: must not log frames, names or secrets")
+        if re.search(r"\bpm_vault_manage_(?:add|update|delete)\b", admin_code) is None:
+            errors.append("password_admin.c: missing vault management execution calls")
+        for name, value in (
+            ("PM_ADMIN_VERSION", "1u"),
+            ("PM_ADMIN_FRAME_HEADER_LEN", "10u"),
+            ("PM_ADMIN_FRAME_MAX_LEN", "168u"),
+            ("PM_ADMIN_RESULT_LEN", "8u"),
+            ("PM_ADMIN_OPCODE_SETUP", "1u"),
+            ("PM_ADMIN_OPCODE_ADD", "2u"),
+            ("PM_ADMIN_OPCODE_UPDATE", "3u"),
+            ("PM_ADMIN_OPCODE_DELETE", "4u"),
+        ):
+            if not re.search(r"#\s*define\s+" + name + r"\s+" + re.escape(value) + r"\b", admin_hdr):
+                errors.append(f"password_admin.h: missing {name} {value}")
+        if not re.search(r"\bpm_admin_execute\s*\(", admin_hdr):
+            errors.append("password_admin.h: missing pm_admin_execute")
+
+    policy_hdr_path = root / "components" / "password_manager" / "include" / "password_policy.h"
+    if not policy_hdr_path.is_file():
+        errors.append("missing password_policy.h")
+    else:
+        policy_hdr = strip_c(policy_hdr_path.read_text(encoding="utf-8"))
+        if not re.search(r"#\s*define\s+PM_NAME_MAX_LEN\s+15u\b", policy_hdr):
+            errors.append("password_policy.h: PM_NAME_MAX_LEN must be 15")
+        for needed in ("PM_ERR_DUPLICATE_NAME", "PM_ERR_RESERVED_NAME"):
+            if needed not in policy_hdr:
+                errors.append(f"password_policy.h: missing {needed}")
 
     for symbol in ("password_manager_backup_index", "password_manager_backup_select",
                    "password_manager_backup_read_chunk", "pm_backup_parse_select"):
@@ -905,7 +1029,29 @@ def check_password_backup_invariants(root, errors):
         errors.append("layout_service.c: backup selection must be cleared on select/cleanup")
 
     vault = strip_c(vault_path.read_text(encoding="utf-8"))
+    if re.search(r"\bpm_record_key\b", vault):
+        errors.append("password_vault.c: pm_record_key must not exist in the name-key storage path")
+    if not re.search(r"\bkv_iterate\b", vault):
+        errors.append("password_vault.c: must enumerate name keys via kv_iterate")
     functions = _extract_functions(vault)
+    for needed in ("pm_vault_setup", "pm_vault_manage_lookup",
+                   "pm_vault_manage_update", "pm_vault_manage_delete"):
+        body = functions.get(needed)
+        if body is None:
+            errors.append(f"password_vault.c: missing {needed}")
+        elif "pm_vault_require_unique_ids" not in body:
+            errors.append(
+                f"password_vault.c: {needed} must fail closed on duplicate header IDs"
+            )
+    add_keyed = functions.get("pm_vault_add_keyed")
+    if add_keyed is None or "pm_vault_presence" not in add_keyed:
+        errors.append(
+            "password_vault.c: pm_vault_add_keyed must validate unique header IDs"
+        )
+    if not re.search(r"if\s*\(\s*old_present\s*>\s*0\s*\)", vault):
+        errors.append(
+            "password_vault.c: rename rollback must erase new key only when kv_exists(old) > 0"
+        )
     forbidden_vault = re.compile(
         r"\b(?:pm_vault_unlock|vault_key|unlocked|aes_gcm_encrypt|aes_gcm_decrypt|"
         r"pbkdf2_sha256|kv_write|kv_erase|random_bytes)\b"
@@ -916,6 +1062,26 @@ def check_password_backup_invariants(root, errors):
             errors.append(f"password_vault.c: missing {func}")
         elif forbidden_vault.search(body):
             errors.append(f"password_vault.c: {func} must not unlock, decrypt or write storage")
+
+    manager_path = root / "components" / "password_manager" / "password_manager.c"
+    manager_hdr_path = root / "components" / "password_manager" / "include" / "password_manager.h"
+    if not manager_path.is_file() or not manager_hdr_path.is_file():
+        errors.append("missing password_manager.c/.h")
+    else:
+        manager = strip_c(manager_path.read_text(encoding="utf-8"))
+        manager_hdr = strip_c(manager_hdr_path.read_text(encoding="utf-8"))
+        if ".kv_iterate = esp_kv_iterate" not in manager:
+            errors.append("password_manager.c: must wire the NVS key iterator")
+        if not re.search(r"\bpm_admin_execute\s*\(\s*&s_vault", manager):
+            errors.append("password_manager.c: must execute admin frames against s_vault")
+        if not re.search(r"\bpassword_manager_admin_command\b", manager_hdr) or not re.search(
+            r"\bpassword_manager_admin_result\b", manager_hdr
+        ):
+            errors.append("password_manager.h: missing admin command/result API")
+        if not re.search(r"\bs_admin_result\b", manager):
+            errors.append("password_manager.c: missing latest admin result storage")
+        if "s_vault_mutex" not in manager or "s_admin_mutex" not in manager:
+            errors.append("password_manager.c: missing vault/admin synchronization")
 
     if backup_path.is_file():
         backup_code = strip_c(backup_path.read_text(encoding="utf-8"))
@@ -980,7 +1146,7 @@ def main():
         "GAP/GATTS callback registration and advertising start call sites are unique; "
         "USB boot gating and deferred-init wiring invariants hold; "
         "mouse report ID/descriptor and mouse-path routing invariants hold; "
-        "encrypted vault backup GATT/read-only invariants hold"
+        "encrypted vault backup/admin GATT, name-key and read-only invariants hold"
     )
     return 0
 
