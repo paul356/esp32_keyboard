@@ -2,9 +2,17 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
  * Pure, host-testable encrypted password vault core.
- * Storage, crypto, RNG and time are injected through callbacks so the
- * state machine and authentication gating can be tested on a host while
- * the firmware adapter wires mbedTLS, NVS and esp_fill_random.
+ *
+ * Physical NVS storage is name-keyed: metadata lives under the reserved key
+ * "meta"; every password record is stored directly under the NVS key equal to
+ * its trimmed plaintext name (ASCII case preserved, max 15 bytes). No rNN
+ * record keys are created or read, and legacy rNN records are intentionally
+ * ignored (no migration). The record's numeric header ID remains metadata for
+ * the on-device keyboard menus and the baseline backup selector mapping only.
+ *
+ * Storage, crypto, RNG and time are injected through callbacks so the state
+ * machine and authentication gating can be tested on a host while the
+ * firmware adapter wires mbedTLS, NVS and esp_fill_random.
  */
 
 #pragma once
@@ -21,7 +29,8 @@ extern "C" {
 
 #define PM_NVS_NAMESPACE        "pwvault"
 #define PM_META_NVS_KEY         "meta"
-#define PM_RECORD_KEY_SIZE      4u /* "rNN" + NUL */
+#define PM_NVS_KEY_MAX_LEN      PM_NAME_MAX_LEN
+#define PM_NVS_KEY_SIZE         (PM_NVS_KEY_MAX_LEN + 1u)
 #define PM_BACKUP_INDEX_LEN     13u /* 104 bits: IDs 1..99, bit id-1 */
 
 typedef struct {
@@ -62,6 +71,15 @@ typedef struct {
     int (*kv_write)(void *ctx, const char *key, const uint8_t *data, size_t len);
     int (*kv_erase)(void *ctx, const char *key);
     int (*kv_exists)(void *ctx, const char *key); /* 1 exists, 0 absent, <0 error */
+
+    /* Enumerate blob keys in the vault namespace (any order). cb returns 0 to
+     * continue, >0 to stop cleanly, <0 to abort with an error. The callback
+     * must not mutate storage: the core only reads/copies keys and blobs
+     * during iteration. Return 0 on normal completion (including an empty or
+     * missing namespace), <0 on storage error. */
+    int (*kv_iterate)(void *ctx,
+                      int (*cb)(void *cb_ctx, const char *key),
+                      void *cb_ctx);
 } pm_vault_ops_t;
 
 typedef struct {
@@ -76,7 +94,13 @@ typedef struct {
     char name[PM_NAME_MAX_LEN + 1];
 } pm_entry_t;
 
-bool pm_record_key(uint8_t id, char out[PM_RECORD_KEY_SIZE]);
+/* Resolved physical name-key record reference. key_len is the trimmed name
+ * length (NVS key bytes); key is NUL-terminated. */
+typedef struct {
+    char key[PM_NVS_KEY_SIZE];
+    uint8_t key_len;
+    uint8_t id;
+} pm_vault_ref_t;
 
 pm_status_t pm_vault_init(pm_vault_t *vault, const pm_vault_ops_t *ops);
 void pm_vault_lock(pm_vault_t *vault);
@@ -95,6 +119,15 @@ pm_status_t pm_vault_setup(pm_vault_t *vault,
  * until pm_vault_lock(). */
 pm_status_t pm_vault_unlock(pm_vault_t *vault,
                             const char *local_password, size_t local_len);
+
+/* Administrative authentication for one command. Uses the same PBKDF2,
+ * metadata and lockout state as unlock but never changes vault->unlocked or
+ * vault->vault_key. On success writes the derived vault key to key_out.
+ * Returns PM_ERR_LOCKED without PBKDF2 while locked, PM_ERR_AUTH after a
+ * failed attempt (recording the shared lockout failure). */
+pm_status_t pm_vault_admin_authenticate(pm_vault_t *vault,
+                                        const char *local_password, size_t local_len,
+                                        uint8_t key_out[PM_KEY_LEN]);
 
 uint32_t pm_vault_lockout_remaining_s(pm_vault_t *vault);
 
@@ -123,10 +156,35 @@ pm_status_t pm_vault_decrypt(pm_vault_t *vault, uint8_t id,
 
 pm_status_t pm_vault_delete(pm_vault_t *vault, uint8_t id);
 
+/* Name-keyed management primitives used by the BLE admin core. The caller
+ * supplies the derived vault key (from pm_vault_admin_authenticate) and has
+ * already enforced frame/auth status precedence. All names are trimmed and
+ * validated again here; passwords are plaintext inputs that are never
+ * returned or logged. Mutations fail closed with PM_ERR_CORRUPT before any
+ * lookup/write/erase when valid name-keyed records have duplicate header IDs. */
+pm_status_t pm_vault_manage_lookup(pm_vault_t *vault,
+                                   const char *name, size_t name_len,
+                                   pm_vault_ref_t *out_ref);
+pm_status_t pm_vault_manage_add(pm_vault_t *vault,
+                                const uint8_t vault_key[PM_KEY_LEN],
+                                const char *name, size_t name_len,
+                                const char *password, size_t password_len);
+/* new_name NULL/0 keeps the name; new_password NULL/0 keeps the password.
+ * Rename writes and verifies the new key before erasing the old one. */
+pm_status_t pm_vault_manage_update(pm_vault_t *vault,
+                                   const uint8_t vault_key[PM_KEY_LEN],
+                                   const pm_vault_ref_t *target,
+                                   const char *new_name, size_t new_name_len,
+                                   const char *new_password, size_t new_password_len);
+pm_status_t pm_vault_manage_delete(pm_vault_t *vault,
+                                   const pm_vault_ref_t *target);
+
 /* Read-only raw vault backup helpers. These only read and structurally
  * validate existing NVS blobs; they never decrypt, derive keys, unlock or
  * change lockout state. Provided output buffers (non-NULL) are wiped on
- * failure. */
+ * failure. Records are enumerated from name-keyed NVS blobs and mapped by
+ * their numeric header ID metadata; legacy rNN blobs and malformed entries
+ * are ignored. Duplicate header IDs fail closed. */
 pm_status_t pm_vault_backup_index(pm_vault_t *vault,
                                   uint8_t out[PM_BACKUP_INDEX_LEN]);
 pm_status_t pm_vault_read_raw_meta(pm_vault_t *vault,

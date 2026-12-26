@@ -47,6 +47,8 @@ typedef struct {
     bool fail_pbkdf2;
     bool fail_encrypt;
     bool fail_decrypt;
+    int iterate_calls;
+    bool fail_iterate;
     uint8_t last_kek[PM_KEY_LEN];
     bool have_kek;
 } backup_env_t;
@@ -271,6 +273,30 @@ static int fake_kv_exists(void *ctx, const char *key)
     return (entry && entry->present) ? 1 : 0;
 }
 
+static int fake_kv_iterate(void *ctx,
+                           int (*cb)(void *cb_ctx, const char *key),
+                           void *cb_ctx)
+{
+    backup_env_t *env = (backup_env_t *)ctx;
+    env->iterate_calls++;
+    if (env->fail_iterate) {
+        return -1;
+    }
+    for (size_t i = 0; i < FAKE_KV_MAX_ENTRIES; i++) {
+        if (!env->entries[i].present) {
+            continue;
+        }
+        char key[FAKE_KV_KEY_MAX];
+        memcpy(key, env->entries[i].key, sizeof(key));
+        key[sizeof(key) - 1u] = '\0';
+        int r = cb(cb_ctx, key);
+        if (r != 0) {
+            return (r < 0) ? -1 : 0;
+        }
+    }
+    return 0;
+}
+
 static pm_vault_ops_t make_ops(backup_env_t *env)
 {
     pm_vault_ops_t ops = {
@@ -284,6 +310,7 @@ static pm_vault_ops_t make_ops(backup_env_t *env)
         .kv_write = fake_kv_write,
         .kv_erase = fake_kv_erase,
         .kv_exists = fake_kv_exists,
+        .kv_iterate = fake_kv_iterate,
     };
     return ops;
 }
@@ -380,18 +407,23 @@ static pm_status_t craft_record_blob(uint8_t id, const char *name, size_t pw_len
                                 blob, blob_cap, blob_len);
 }
 
-static void put_crafted_record(backup_env_t *env, uint8_t id, const char *name,
-                               size_t pw_len, size_t *out_len)
+static void put_crafted_record_at(backup_env_t *env, const char *key,
+                                  uint8_t id, const char *name,
+                                  size_t pw_len, size_t *out_len)
 {
     uint8_t blob[PM_RECORD_BLOB_MAX];
     size_t blob_len = 0;
     CHECK(craft_record_blob(id, name, pw_len, blob, sizeof(blob), &blob_len) == PM_OK);
-    char key[PM_RECORD_KEY_SIZE];
-    CHECK(pm_record_key(id, key));
     kv_put(env, key, blob, blob_len);
     if (out_len) {
         *out_len = blob_len;
     }
+}
+
+static void put_crafted_record(backup_env_t *env, uint8_t id, const char *name,
+                               size_t pw_len, size_t *out_len)
+{
+    put_crafted_record_at(env, name, id, name, pw_len, out_len);
 }
 
 static bool mask_is_zero(const uint8_t mask[PM_BACKUP_INDEX_LEN])
@@ -459,47 +491,45 @@ static void test_index_validation_bitmask(void)
     setup_vault(&env, &vault, 0x3333u);
     CHECK(pm_vault_add(&vault, "AlphaSite", 9, "Password1!", 10, &id) == PM_OK && id == 1);
     CHECK(pm_vault_add(&vault, "BravoSite", 9, "Password2!", 10, &id) == PM_OK && id == 2);
+    put_crafted_record(&env, 5, "LegitFive", 10, NULL);
     put_crafted_record(&env, 10, "TenSite", 10, NULL);
     put_crafted_record(&env, 99, "NinetyNineSite", 10, NULL);
 
-    /* Corrupt, truncated, wrong-version and wrong-id records must be ignored. */
+    /* Legacy rNN storage (stored name differs from key) is ignored. */
+    put_crafted_record_at(&env, "r07", 7, "LegacySite", 10, NULL);
+
+    /* Corrupt, truncated, wrong-version, wrong-name and bad-length records
+     * stored under matching or non-matching keys are ignored. */
     uint8_t blob[PM_RECORD_BLOB_MAX];
     size_t blob_len = 0;
-    CHECK(craft_record_blob(5, "Truncated", 10, blob, sizeof(blob), &blob_len) == PM_OK);
-    /* Cut into the ciphertext so the remaining ciphertext length is below min. */
-    kv_put(&env, "r05", blob, blob_len - 4u);
+    CHECK(craft_record_blob(15, "Truncated", 10, blob, sizeof(blob), &blob_len) == PM_OK);
+    kv_put(&env, "Truncated", blob, blob_len - 4u);
 
-    CHECK(craft_record_blob(6, "BadMagic", 10, blob, sizeof(blob), &blob_len) == PM_OK);
+    CHECK(craft_record_blob(16, "BadMagic", 10, blob, sizeof(blob), &blob_len) == PM_OK);
     blob[0] = 'X';
-    kv_put(&env, "r06", blob, blob_len);
+    kv_put(&env, "BadMagic", blob, blob_len);
 
-    CHECK(craft_record_blob(7, "BadVersion", 10, blob, sizeof(blob), &blob_len) == PM_OK);
+    CHECK(craft_record_blob(17, "BadVersion", 10, blob, sizeof(blob), &blob_len) == PM_OK);
     blob[2] = 9;
-    kv_put(&env, "r07", blob, blob_len);
+    kv_put(&env, "BadVersion", blob, blob_len);
 
-    CHECK(craft_record_blob(8, "WrongId", 10, blob, sizeof(blob), &blob_len) == PM_OK);
-    blob[3] = 9; /* stored under r08 but header says 9 */
-    kv_put(&env, "r08", blob, blob_len);
+    CHECK(craft_record_blob(18, "WrongName", 10, blob, sizeof(blob), &blob_len) == PM_OK);
+    kv_put(&env, "OtherKey", blob, blob_len);
 
-    CHECK(craft_record_blob(10, "CopiedId10", 10, blob, sizeof(blob), &blob_len) == PM_OK);
-    kv_put(&env, "r09", blob, blob_len); /* header id 10 at key r09 */
-
-    /* Wild max-length blob with an invalid name length. */
     memset(blob, 0, sizeof(blob));
     blob[0] = 'P';
     blob[1] = 'R';
     blob[2] = PM_RECORD_FORMAT_VERSION;
     blob[3] = 11;
     blob[4] = 0x7F;
-    kv_put(&env, "r11", blob, PM_RECORD_BLOB_MAX);
+    kv_put(&env, "BadLen", blob, PM_RECORD_BLOB_MAX);
 
-    /* Gap r03 intentionally absent. */
     memset(mask, 0xAA, sizeof(mask));
     CHECK(pm_vault_backup_index(&vault, mask) == PM_OK);
     for (size_t i = 0; i < PM_BACKUP_INDEX_LEN; i++) {
         uint8_t expected = 0;
         if (i == 0) {
-            expected = 0x03u; /* ids 1 and 2 */
+            expected = 0x13u; /* ids 1, 2 and 5 */
         } else if (i == 1) {
             expected = 0x02u; /* id 10 -> bit 9 */
         } else if (i == 12) {
@@ -508,6 +538,34 @@ static void test_index_validation_bitmask(void)
         CHECK(mask[i] == expected);
     }
     CHECK(!bytes_contain_str(mask, sizeof(mask), "AlphaSite"));
+
+    /* Legacy rNN key is also ignored by selector resolution; a valid name-key
+     * record resolves by its header ID and returns its exact raw bytes. */
+    pm_backup_session_t session;
+    pm_backup_session_init(&session);
+    CHECK(pm_backup_select(&vault, &session, 7, 0) == PM_ERR_NOT_FOUND);
+    CHECK(pm_backup_select(&vault, &session, 1, 0) == PM_OK);
+    uint8_t raw_one[PM_RECORD_BLOB_MAX];
+    size_t raw_one_len = 0;
+    CHECK(pm_backup_read_chunk(&session, sizeof(raw_one), raw_one,
+                               sizeof(raw_one), &raw_one_len) == PM_OK);
+    const fake_kv_entry_t *alpha = kv_get(&env, "AlphaSite");
+    CHECK(alpha && raw_one_len == alpha->len &&
+          memcmp(raw_one, alpha->data, raw_one_len) == 0);
+
+    /* Duplicate header IDs across two name keys fail closed. */
+    put_crafted_record(&env, 1, "DupOne", 10, NULL);
+    memset(mask, 0xAA, sizeof(mask));
+    CHECK(pm_vault_backup_index(&vault, mask) == PM_ERR_CORRUPT);
+    CHECK(mask_is_zero(mask));
+    uint8_t raw[PM_RECORD_BLOB_MAX];
+    size_t raw_len = 99;
+    CHECK(pm_vault_read_raw_record(&vault, 1, raw, sizeof(raw), &raw_len) == PM_ERR_CORRUPT);
+    CHECK(raw_len == 0);
+    kv_remove(&env, "DupOne");
+    memset(mask, 0xAA, sizeof(mask));
+    CHECK(pm_vault_backup_index(&vault, mask) == PM_OK);
+    CHECK(mask[0] == 0x13u && mask[1] == 0x02u && mask[12] == 0x04u);
 
     /* Missing metadata -> zero mask (no orphan leakage). */
     kv_remove(&env, PM_META_NVS_KEY);
@@ -528,7 +586,7 @@ static void test_index_validation_bitmask(void)
     CHECK(pm_vault_backup_index(&vault, mask) == PM_ERR_CORRUPT);
     CHECK(mask_is_zero(mask));
 
-    printf("PASS backup index structural validation and bitmask layout\n");
+    printf("PASS backup index structural validation, name keys and bitmask layout\n");
 }
 
 static void test_raw_blob_equality_and_secret_isolation(void)
@@ -557,8 +615,8 @@ static void test_raw_blob_equality_and_secret_isolation(void)
                        long_pw, PM_PASSWORD_MAX_LEN, &id2) == PM_OK && id2 == 2);
 
     const fake_kv_entry_t *meta_nvs = kv_get(&env, PM_META_NVS_KEY);
-    const fake_kv_entry_t *rec1_nvs = kv_get(&env, "r01");
-    const fake_kv_entry_t *rec2_nvs = kv_get(&env, "r02");
+    const fake_kv_entry_t *rec1_nvs = kv_get(&env, "A");
+    const fake_kv_entry_t *rec2_nvs = kv_get(&env, long_name);
     CHECK(meta_nvs && meta_nvs->len == PM_META_BLOB_LEN);
     CHECK(rec1_nvs && rec1_nvs->len > 0 && rec1_nvs->len <= PM_RECORD_BLOB_MAX);
     CHECK(rec2_nvs && rec2_nvs->len == PM_RECORD_BLOB_MAX);
@@ -722,7 +780,7 @@ static void test_raw_helper_arguments_and_caps(void)
     CHECK(pm_vault_read_raw_record(&vault, 1, NULL, sizeof(buf), &len) == PM_ERR_INVALID_ARG);
     CHECK(pm_vault_read_raw_record(&vault, 1, buf, sizeof(buf), NULL) == PM_ERR_INVALID_ARG);
 
-    const fake_kv_entry_t *rec1 = kv_get(&env, "r01");
+    const fake_kv_entry_t *rec1 = kv_get(&env, "Site");
     CHECK(rec1 != NULL);
     memset(buf, 0xAA, sizeof(buf));
     len = 99;
@@ -759,12 +817,18 @@ static void test_raw_helper_arguments_and_caps(void)
     CHECK(pm_vault_read_raw_meta(&vault, buf, sizeof(buf), &len) == PM_ERR_CORRUPT);
     CHECK(len == 0 && buf[0] == 0);
 
-    /* Corrupt record blob. */
+    /* Malformed record blob is ignored -> NOT_FOUND; duplicate header ID
+     * across two valid name keys fails closed with CORRUPT. */
     setup_vault(&env, &vault, 0x777Au);
     put_crafted_record(&env, 2, "BadRec", 10, NULL);
-    fake_kv_entry_t *rec2 = fake_kv_find(&env, "r02", false);
+    fake_kv_entry_t *rec2 = fake_kv_find(&env, "BadRec", false);
     CHECK(rec2 != NULL);
     rec2->data[0] = 'X';
+    memset(buf, 0xAA, sizeof(buf));
+    CHECK(pm_vault_read_raw_record(&vault, 2, buf, sizeof(buf), &len) == PM_ERR_NOT_FOUND);
+    CHECK(len == 0 && buf[0] == 0);
+    put_crafted_record(&env, 2, "DupRecA", 10, NULL);
+    put_crafted_record(&env, 2, "DupRecB", 10, NULL);
     memset(buf, 0xAA, sizeof(buf));
     CHECK(pm_vault_read_raw_record(&vault, 2, buf, sizeof(buf), &len) == PM_ERR_CORRUPT);
     CHECK(len == 0 && buf[0] == 0);
@@ -818,7 +882,7 @@ static void test_session_chunks_and_offsets(void)
     CHECK(pm_vault_add(&vault, "Site", 4, "Password1!", 10, &id) == PM_OK && id == 1);
 
     const fake_kv_entry_t *meta = kv_get(&env, PM_META_NVS_KEY);
-    const fake_kv_entry_t *rec = kv_get(&env, "r01");
+    const fake_kv_entry_t *rec = kv_get(&env, "Site");
     CHECK(meta && meta->len == PM_META_BLOB_LEN);
     CHECK(rec && rec->len > 22 && rec->len <= PM_RECORD_BLOB_MAX);
 
@@ -963,14 +1027,24 @@ static void test_session_fail_closed_and_independence(void)
     CHECK(pm_backup_select(&vault, &session, 55, 0) == PM_ERR_NOT_FOUND);
     CHECK(session_is_clear(&session));
 
-    /* Corrupt record clears. */
+    /* Malformed record is ignored -> NOT_FOUND and clears. */
     put_crafted_record(&env, 2, "BadRec", 10, NULL);
-    fake_kv_entry_t *rec2 = fake_kv_find(&env, "r02", false);
+    fake_kv_entry_t *rec2 = fake_kv_find(&env, "BadRec", false);
     CHECK(rec2 != NULL);
     rec2->data[0] = 'X';
     CHECK(pm_backup_select(&vault, &session, 0, 0) == PM_OK);
+    CHECK(pm_backup_select(&vault, &session, 2, 0) == PM_ERR_NOT_FOUND);
+    CHECK(session_is_clear(&session));
+    kv_remove(&env, "BadRec");
+
+    /* Duplicate header ID fails closed with CORRUPT and clears. */
+    put_crafted_record(&env, 2, "DupRecA", 10, NULL);
+    put_crafted_record(&env, 2, "DupRecB", 10, NULL);
+    CHECK(pm_backup_select(&vault, &session, 0, 0) == PM_OK);
     CHECK(pm_backup_select(&vault, &session, 2, 0) == PM_ERR_CORRUPT);
     CHECK(session_is_clear(&session));
+    kv_remove(&env, "DupRecA");
+    kv_remove(&env, "DupRecB");
 
     /* Orphan record when meta is missing/corrupt clears. */
     kv_remove(&env, PM_META_NVS_KEY);
@@ -1004,7 +1078,7 @@ static void test_session_fail_closed_and_independence(void)
     CHECK(pm_backup_read_chunk(&s1, 22, c1, sizeof(c1), &l1) == PM_OK && l1 == 22);
     CHECK(pm_backup_read_chunk(&s2, 22, c2, sizeof(c2), &l2) == PM_OK && l2 > 0);
     const fake_kv_entry_t *meta_ok = kv_get(&env, PM_META_NVS_KEY);
-    const fake_kv_entry_t *rec_ok = kv_get(&env, "r01");
+    const fake_kv_entry_t *rec_ok = kv_get(&env, "ConnSite");
     CHECK(memcmp(c1, meta_ok->data, l1) == 0);
     CHECK(memcmp(c2, rec_ok->data + 22, l2) == 0);
     CHECK(s1.selector == 0 && s1.offset == 0);

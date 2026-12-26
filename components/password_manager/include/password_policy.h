@@ -17,7 +17,7 @@ extern "C" {
 
 /* Field limits (inclusive) */
 #define PM_NAME_MIN_LEN       1u
-#define PM_NAME_MAX_LEN       24u
+#define PM_NAME_MAX_LEN       15u
 #define PM_PASSWORD_MIN_LEN   8u
 #define PM_PASSWORD_MAX_LEN   64u
 #define PM_LOCAL_MIN_LEN      8u
@@ -106,7 +106,9 @@ typedef enum {
     PM_ERR_NOT_UNLOCKED = -14,
     PM_ERR_BUFFER_TOO_SMALL = -15,
     PM_ERR_BUSY = -16,
-    PM_ERR_OUTPUT = -17
+    PM_ERR_OUTPUT = -17,
+    PM_ERR_DUPLICATE_NAME = -18,
+    PM_ERR_RESERVED_NAME = -19
 } pm_status_t;
 
 typedef enum {
@@ -158,7 +160,17 @@ bool pm_is_printable_ascii(uint8_t c);
 bool pm_is_printable_nonspace(uint8_t c);
 bool pm_id_is_valid(uint8_t id);
 
+/* Names: leading/trailing ASCII spaces (0x20) are trimmed; internal spaces are
+ * allowed; the trimmed name must be 1..15 printable ASCII bytes. */
+void pm_trim_name(const char *name, size_t len,
+                  const char **trimmed, size_t *trimmed_len);
 pm_status_t pm_validate_name(const char *name, size_t len);
+/* Reserved NVS key (case-insensitive, trimmed): "meta". */
+bool pm_name_is_reserved(const char *name, size_t len);
+/* Canonical comparison: trimmed names, ASCII A-Z folded to a-z, spaces
+ * significant. Both arguments are already trimmed by callers. */
+bool pm_name_canonical_equal(const char *a, size_t a_len,
+                             const char *b, size_t b_len);
 pm_status_t pm_validate_password(const char *password, size_t len);
 pm_status_t pm_validate_local_password(const char *password, size_t len);
 

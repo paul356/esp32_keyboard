@@ -176,7 +176,13 @@ static void password_gui_set_error(password_gui_t *gui, pm_status_t status)
     const char *msg = "Error";
     switch (status) {
     case PM_ERR_NAME:
-        msg = "Name 1-24 printable";
+        msg = "Name 1-15 printable";
+        break;
+    case PM_ERR_DUPLICATE_NAME:
+        msg = "Name already exists";
+        break;
+    case PM_ERR_RESERVED_NAME:
+        msg = "Name meta is reserved";
         break;
     case PM_ERR_PASSWORD:
     case PM_ERR_LOCAL_PASSWORD:
@@ -340,7 +346,7 @@ static void password_gui_render(password_gui_t *gui)
             break;
         case ADD_STATE_NAME:
             password_gui_appendf(body, sizeof(body), &len,
-                                 "Name (1-24 printable)\n> %s", gui->input);
+                                 "Name (1-15 printable)\n> %s", gui->input);
             break;
         case ADD_STATE_CHOOSE:
             status_in_body = true;
@@ -939,7 +945,7 @@ static void password_gui_action_add(password_gui_t *gui)
 
     case ADD_STATE_NAME:
         if (pm_validate_name(gui->input, gui->input_len) != PM_OK) {
-            snprintf(gui->status, sizeof(gui->status), "Name 1-24 printable");
+            snprintf(gui->status, sizeof(gui->status), "Name 1-15 printable");
             return;
         }
         memcpy(gui->name, gui->input, gui->input_len);

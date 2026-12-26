@@ -32,6 +32,17 @@
  *   blob from the selected offset. Reads do not auto-advance; write a new
  *   SELECT with the next offset before each DATA read. Reads with a non-zero
  *   ATT offset return empty. Invalid selectors/offsets clear the selection.
+ *
+ * Authenticated vault management characteristics are also encrypted-link only:
+ * - 0xE104 PASSWORD_ADMIN_COMMAND_CHAR_UUID (write-only): one complete binary
+ *   command frame (max 168 bytes, 10-byte header) per write. Opcodes are
+ *   SETUP/ADD/UPDATE/DELETE only; there is no input/typing opcode and Report
+ *   Target is never touched. The command executes synchronously and its final
+ *   result is stored before the write response.
+ * - 0xE105 PASSWORD_ADMIN_RESULT_CHAR_UUID (read-only): latest 8-byte result
+ *   [version=1, opcode, status 0..11, 0, lockout_remaining_s LE, 0, 0].
+ *   Initial value is all zero. Manual/generated passwords never appear in the
+ *   result; existing plaintext passwords are never returned.
  */
 #ifndef _LAYOUT_SERVICE_H_
 #define _LAYOUT_SERVICE_H_
@@ -73,6 +84,8 @@ extern "C" {
 #define PASSWORD_BACKUP_DATA_CHAR_UUID   0xE101  // Raw vault blob chunk (read-only)
 #define PASSWORD_BACKUP_SELECT_CHAR_UUID 0xE102  // Raw vault blob selector/offset (write-only)
 #define PASSWORD_BACKUP_INDEX_CHAR_UUID  0xE103  // Vault record index bitmask (read-only)
+#define PASSWORD_ADMIN_COMMAND_CHAR_UUID 0xE104  // Vault admin command frame (write-only, encrypted)
+#define PASSWORD_ADMIN_RESULT_CHAR_UUID  0xE105  // Latest vault admin result (read-only, encrypted)
 
 /**
  * @brief Initialize the layout service

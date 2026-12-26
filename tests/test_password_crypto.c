@@ -42,6 +42,8 @@ typedef struct {
     kv_entry_t entries[KV_MAX_ENTRIES];
     uint32_t rng_state;
     uint64_t now_ms;
+    int iterate_calls;
+    bool fail_iterate;
 } crypto_env_t;
 
 static uint32_t rng_next(crypto_env_t *env)
@@ -146,6 +148,30 @@ static int test_kv_exists(void *ctx, const char *key)
     return (entry && entry->present) ? 1 : 0;
 }
 
+static int test_kv_iterate(void *ctx,
+                           int (*cb)(void *cb_ctx, const char *key),
+                           void *cb_ctx)
+{
+    crypto_env_t *env = (crypto_env_t *)ctx;
+    env->iterate_calls++;
+    if (env->fail_iterate) {
+        return -1;
+    }
+    for (size_t i = 0; i < KV_MAX_ENTRIES; i++) {
+        if (!env->entries[i].present) {
+            continue;
+        }
+        char key[KV_KEY_MAX];
+        memcpy(key, env->entries[i].key, sizeof(key));
+        key[sizeof(key) - 1u] = '\0';
+        int r = cb(cb_ctx, key);
+        if (r != 0) {
+            return (r < 0) ? -1 : 0;
+        }
+    }
+    return 0;
+}
+
 static pm_vault_ops_t crypto_ops(crypto_env_t *env)
 {
     pm_vault_ops_t ops = {
@@ -159,6 +185,7 @@ static pm_vault_ops_t crypto_ops(crypto_env_t *env)
         .kv_write = test_kv_write,
         .kv_erase = test_kv_erase,
         .kv_exists = test_kv_exists,
+        .kv_iterate = test_kv_iterate,
     };
     return ops;
 }
@@ -353,10 +380,12 @@ static void test_real_vault_roundtrip(void)
     CHECK(!kv_contains_text(&env, pw1));
     CHECK(!kv_contains_text(&env, pw2));
 
-    kv_entry_t *r01 = kv_get(&env, "r01");
-    kv_entry_t *r02 = kv_get(&env, "r02");
+    kv_entry_t *r01 = kv_get(&env, name1);
+    kv_entry_t *r02 = kv_get(&env, name2);
     CHECK(r01 != NULL);
     CHECK(r02 != NULL);
+    CHECK(kv_get(&env, "r01") == NULL);
+    CHECK(kv_get(&env, "r02") == NULL);
     if (r01 && r02) {
         CHECK(memcmp(&r01->data[PM_RECORD_NONCE_OFFSET(name1_len)],
                      &r02->data[PM_RECORD_NONCE_OFFSET(name2_len)], PM_NONCE_LEN) != 0);
@@ -410,35 +439,53 @@ static void test_real_vault_roundtrip(void)
         CHECK(pw[0] == '\0');
         memcpy(r01->data, saved, saved_len);
 
-        /* A valid-looking tampered name is authenticated as GCM AAD. */
+        /* Stored name must equal the physical NVS key: tampering only the
+         * blob name makes the record ignored (legacy rNN exclusion rule). */
         r01->data[PM_RECORD_NAME_OFFSET] = 'X';
+        CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_ERR_NOT_FOUND);
+        CHECK(name[0] == '\0');
+        fill_chars(pw, 16, 'Y');
+        CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_FOUND);
+        CHECK(pw[0] == '\0');
+        memcpy(r01->data, saved, saved_len);
+
+        /* Corrupt non-printable name metadata fails parsing/ignored. */
+        r01->data[PM_RECORD_NAME_OFFSET] = 0x7f;
+        CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_ERR_NOT_FOUND);
+        CHECK(name[0] == '\0');
+        fill_chars(pw, 16, 'Y');
+        CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_FOUND);
+        CHECK(pw[0] == '\0');
+        memcpy(r01->data, saved, saved_len);
+
+        /* Patching the header ID moves selector metadata to ID 3, but the
+         * record ID is bound into the real AES-GCM AAD. */
+        uint8_t copied[KV_DATA_MAX];
+        memcpy(copied, saved, saved_len);
+        copied[3] = 3;
+        memcpy(r01->data, copied, saved_len);
+        fill_chars(pw, 16, 'Y');
+        CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_FOUND);
+        CHECK(pm_vault_decrypt(&vault, 3, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
+        CHECK(pw[0] == '\0');
+        CHECK(pw_len == 0);
+        memcpy(r01->data, saved, saved_len);
+
+        /* Consistent key/name pair still fails GCM because the name is AAD.
+         * Remove the original key so the header ID stays unique. */
+        uint8_t copied_name[KV_DATA_MAX];
+        memcpy(copied_name, saved, saved_len);
+        copied_name[PM_RECORD_NAME_OFFSET] = 'X';
+        CHECK(test_kv_erase(&env, name1) == 0);
+        CHECK(test_kv_write(&env, "XitHub", copied_name, saved_len) == 0);
         CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_OK);
         CHECK(strcmp(name, "XitHub") == 0);
         fill_chars(pw, 16, 'Y');
         CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
         CHECK(pw[0] == '\0');
-        memcpy(r01->data, saved, saved_len);
-
-        /* Corrupt non-printable name metadata fails parsing. */
-        r01->data[PM_RECORD_NAME_OFFSET] = 0x7f;
-        CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_ERR_CORRUPT);
-        CHECK(name[0] == '\0');
-        fill_chars(pw, 16, 'Y');
-        CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
-        CHECK(pw[0] == '\0');
-        memcpy(r01->data, saved, saved_len);
-
-        /* Same-vault copy of r01 to r03 with header ID patched to 3 must fail:
-         * record ID is bound into the real AES-GCM AAD. */
-        uint8_t copied[KV_DATA_MAX];
-        memcpy(copied, r01->data, saved_len);
-        copied[3] = 3;
-        CHECK(test_kv_write(&env, "r03", copied, saved_len) == 0);
-        fill_chars(pw, 16, 'Y');
-        CHECK(pm_vault_decrypt(&vault, 3, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
-        CHECK(pw[0] == '\0');
-        CHECK(pw_len == 0);
-        CHECK(test_kv_erase(&env, "r03") == 0);
+        CHECK(test_kv_erase(&env, "XitHub") == 0);
+        CHECK(test_kv_write(&env, name1, saved, saved_len) == 0);
+        r01 = NULL;
     }
 
     /* Tampered metadata tag fails authentication. */
@@ -475,13 +522,10 @@ static void test_real_vault_roundtrip(void)
     pm_vault_t vault2;
     CHECK(pm_vault_init(&vault2, &ops2) == PM_OK);
     CHECK(pm_vault_setup(&vault2, local, strlen(local)) == PM_OK);
-    CHECK(pm_vault_add(&vault2, "Other", 5, "OtherPass1!", 11, &id) == PM_OK);
-    kv_entry_t *r01_2 = kv_get(&env2, "r01");
-    kv_entry_t *r01_1 = kv_get(&env, "r01");
-    CHECK(r01_2 != NULL && r01_1 != NULL);
-    if (r01_2 && r01_1) {
-        memcpy(r01_2->data, r01_1->data, r01_1->len);
-        r01_2->len = r01_1->len;
+    kv_entry_t *r01_1 = kv_get(&env, name1);
+    CHECK(r01_1 != NULL);
+    if (r01_1) {
+        CHECK(test_kv_write(&env2, name1, r01_1->data, r01_1->len) == 0);
         fill_chars(pw, 16, 'Y');
         CHECK(pm_vault_decrypt(&vault2, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
         CHECK(pw[0] == '\0');

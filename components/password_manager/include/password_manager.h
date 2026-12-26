@@ -13,6 +13,7 @@
 
 #include "password_vault.h"
 #include "password_backup.h"
+#include "password_admin.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -57,6 +58,17 @@ pm_status_t password_manager_backup_read_chunk(const pm_backup_session_t *sessio
                                                size_t max_chunk,
                                                uint8_t *out, size_t out_cap,
                                                size_t *out_len);
+
+/* Authenticated vault management for BLE 0xE104/0xE105. Executes one complete
+ * command frame synchronously, stores the newest 8-byte result for E105 and
+ * copies it to result. Concurrent admin commands are rejected with BUSY; all
+ * facade vault operations are serialized so LCD menus and BLE admin commands
+ * cannot interleave. Admin auth shares the LCD PBKDF2/lockout state and never
+ * leaves a previously locked vault unlocked. */
+void password_manager_admin_command(const uint8_t *frame, size_t frame_len,
+                                    uint8_t result[PM_ADMIN_RESULT_LEN]);
+/* Copy the latest 8-byte admin result (all zero before the first command). */
+void password_manager_admin_result(uint8_t result[PM_ADMIN_RESULT_LEN]);
 
 /* Generate a strong random password using only the character sets enabled in
  * enabled_mask (PM_CHARSET_*); every enabled set appears at least once. */

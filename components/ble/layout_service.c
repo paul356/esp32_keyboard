@@ -37,7 +37,7 @@
 // Define BLE default MTU size (23 bytes according to BLE specification)
 #define BLE_DEFAULT_MTU_SIZE 23
 #define BLE_MAX_ATTR_LEN 512 // Maximum attribute length for responses
-// Service handle + 12 characteristics x 2 handles (declaration + value) = 25;
+// Service handle + 14 characteristics x 2 handles (declaration + value) = 29;
 // reserve 32 so all chained add_char calls succeed.
 #define LAYOUT_SERVICE_HANDLE_COUNT 32
 
@@ -99,6 +99,9 @@ static uint16_t macro_update_char_handle = 0;
 static uint16_t password_backup_data_char_handle = 0;
 static uint16_t password_backup_select_char_handle = 0;
 static uint16_t password_backup_index_char_handle = 0;
+// Authenticated encrypted vault management characteristic handles
+static uint16_t password_admin_command_char_handle = 0;
+static uint16_t password_admin_result_char_handle = 0;
 
 // GATTS profile interface
 static esp_gatt_if_t layout_service_gatts_if = 0;
@@ -636,6 +639,42 @@ void layout_service_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatt
             {
                 password_backup_index_char_handle = param->add_char.attr_handle;
                 ESP_LOGI(TAG, "Password backup index characteristic added, handle: %d", password_backup_index_char_handle);
+
+                // Add encrypted vault admin command characteristic (write-only)
+                esp_bt_uuid_t admin_command_uuid;
+                admin_command_uuid.len = ESP_UUID_LEN_16;
+                admin_command_uuid.uuid.uuid16 = PASSWORD_ADMIN_COMMAND_CHAR_UUID;
+                esp_err_t ret = esp_ble_gatts_add_char(layout_service_handle, &admin_command_uuid,
+                                                       ESP_GATT_PERM_WRITE_ENCRYPTED,
+                                                       ESP_GATT_CHAR_PROP_BIT_WRITE,
+                                                       NULL, NULL);
+                if (ret != ESP_OK)
+                {
+                    ESP_LOGE(TAG, "Add password admin command characteristic failed: %d", ret);
+                }
+            }
+            else if (param->add_char.char_uuid.uuid.uuid16 == PASSWORD_ADMIN_COMMAND_CHAR_UUID)
+            {
+                password_admin_command_char_handle = param->add_char.attr_handle;
+                ESP_LOGI(TAG, "Password admin command characteristic added, handle: %d", password_admin_command_char_handle);
+
+                // Add encrypted vault admin result characteristic (read-only)
+                esp_bt_uuid_t admin_result_uuid;
+                admin_result_uuid.len = ESP_UUID_LEN_16;
+                admin_result_uuid.uuid.uuid16 = PASSWORD_ADMIN_RESULT_CHAR_UUID;
+                esp_err_t ret = esp_ble_gatts_add_char(layout_service_handle, &admin_result_uuid,
+                                                       ESP_GATT_PERM_READ_ENCRYPTED,
+                                                       ESP_GATT_CHAR_PROP_BIT_READ,
+                                                       NULL, NULL);
+                if (ret != ESP_OK)
+                {
+                    ESP_LOGE(TAG, "Add password admin result characteristic failed: %d", ret);
+                }
+            }
+            else if (param->add_char.char_uuid.uuid.uuid16 == PASSWORD_ADMIN_RESULT_CHAR_UUID)
+            {
+                password_admin_result_char_handle = param->add_char.attr_handle;
+                ESP_LOGI(TAG, "Password admin result characteristic added, handle: %d", password_admin_result_char_handle);
             }
         }
         else
@@ -1035,6 +1074,40 @@ void layout_service_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatt
             }
             pm_secure_zero(rsp.attr_value.value, sizeof(rsp.attr_value.value));
         }
+        else if (param->read.handle == password_admin_result_char_handle)
+        {
+            esp_gatt_rsp_t rsp = {0};
+            if (param->read.offset != 0) {
+                rsp.attr_value.len = 0;
+                rsp.attr_value.handle = param->read.handle;
+                rsp.attr_value.offset = param->read.offset;
+                esp_ble_gatts_send_response(gatts_if, param->read.conn_id, param->read.trans_id, ESP_GATT_OK, &rsp);
+                break;
+            }
+
+            uint8_t admin_result[PM_ADMIN_RESULT_LEN];
+            memset(admin_result, 0, sizeof(admin_result));
+            password_manager_admin_result(admin_result);
+
+            rsp.attr_value.len = PM_ADMIN_RESULT_LEN;
+            rsp.attr_value.handle = param->read.handle;
+            rsp.attr_value.offset = 0;
+            memcpy(rsp.attr_value.value, admin_result, PM_ADMIN_RESULT_LEN);
+
+            esp_err_t ret = esp_ble_gatts_send_response(gatts_if, param->read.conn_id,
+                                                        param->read.trans_id, ESP_GATT_OK, &rsp);
+            if (ret != ESP_OK)
+            {
+                ESP_LOGE(TAG, "Send password admin result response failed: %d", ret);
+            }
+            pm_secure_zero(admin_result, sizeof(admin_result));
+            pm_secure_zero(rsp.attr_value.value, sizeof(rsp.attr_value.value));
+        }
+        else if (param->read.handle == password_admin_command_char_handle)
+        {
+            esp_ble_gatts_send_response(gatts_if, param->read.conn_id, param->read.trans_id,
+                                        ESP_GATT_READ_NOT_PERMIT, NULL);
+        }
         else if (param->read.handle == password_backup_select_char_handle)
         {
             esp_ble_gatts_send_response(gatts_if, param->read.conn_id, param->read.trans_id,
@@ -1309,11 +1382,24 @@ void layout_service_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatt
                 // Standard response below sends ESP_GATT_OK when needed; selector
                 // writes always complete so the client never hangs.
             }
+            else if (param->write.handle == password_admin_command_char_handle)
+            {
+                // One complete frame per write; execute synchronously so the
+                // 8-byte result is stored before this write's standard response.
+                uint8_t admin_result[PM_ADMIN_RESULT_LEN];
+                password_manager_admin_command(param->write.value, param->write.len,
+                                               admin_result);
+                pm_secure_zero(admin_result, sizeof(admin_result));
+                if (param->write.value && param->write.len > 0) {
+                    pm_secure_zero(param->write.value, param->write.len);
+                }
+            }
             // If an attempt is made to write to read-only characteristics,
             // just ignore it or respond with an error if response is needed
             else if (param->write.handle == layout_char_handle || param->write.handle == keycode_char_handle || param->write.handle == macro_char_handle
                      || param->write.handle == password_backup_data_char_handle
-                     || param->write.handle == password_backup_index_char_handle)
+                     || param->write.handle == password_backup_index_char_handle
+                     || param->write.handle == password_admin_result_char_handle)
             {
                 ESP_LOGW(TAG, "Attempt to write to read-only characteristic: %d", param->write.handle);
                 // Respond with permission error if response is needed
@@ -1392,6 +1478,14 @@ void layout_service_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatt
                 if (ctx) {
                     pm_backup_session_init(&ctx->backup_session);
                 }
+                esp_ble_gatts_send_response(gatts_if, param->write.conn_id, param->write.trans_id,
+                                            ESP_GATT_WRITE_NOT_PERMIT, NULL);
+            }
+            else if (param->write.handle == password_admin_command_char_handle ||
+                     param->write.handle == password_admin_result_char_handle)
+            {
+                // Admin commands are complete single-write frames only; reject
+                // prepared writes instead of entering macro accumulation.
                 esp_ble_gatts_send_response(gatts_if, param->write.conn_id, param->write.trans_id,
                                             ESP_GATT_WRITE_NOT_PERMIT, NULL);
             }
