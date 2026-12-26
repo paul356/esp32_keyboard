@@ -8,7 +8,8 @@ REPORT_TARGET_POLICY_SRC = ../components/control/report_target_policy.c
 MOUSE_REPORT_SRC = ../components/tmk_core/common/mouse_report.c
 MOUSEKEY_SRC = ../components/tmk_core/common/mousekey.c
 MOUSE_SESSION_SRC = ../components/tmk_core/common/mouse_session.c
-MOUSE_MODE_SRC = ../components/tmk_core/common/mouse_mode.c
+MOUSE_ROUTING_SRC = ../components/tmk_core/common/esp32s3/keyboard_report.c
+FUNCTION_CONTROL_SRC = ../components/control/function_control.c
 ACTION_SRC = ../components/tmk_core/common/action.c
 ACTION_LAYER_SRC = ../components/tmk_core/common/action_layer.c
 KEY_DEF_SRC = ../components/keymap/key_definitions.c
@@ -61,7 +62,7 @@ MENU_STATE_TEST_INCLUDES = -Istubs -I../components/display/include \
                            -I../components/display/private_include
 TEST_BINS = test_ble_recovery_policy test_boot_gate_policy test_report_target_policy \
             test_password_layout \
-            test_mouse_report test_mousekey test_key_definitions test_mouse_actions \
+            test_mouse_report test_mousekey test_mouse_routing test_key_definitions test_mouse_actions \
             test_password_manager test_password_setup_policy \
             test_password_picker_policy test_function_key test_menu_state_timeout
 MBEDTLS_HOST_OK := $(and $(MBEDTLS_HOST_DIR),$(wildcard $(MBEDTLS_HOST_DIR)/include/mbedtls/gcm.h),$(wildcard $(MBEDTLS_HOST_DIR)/library/gcm.c))
@@ -129,10 +130,34 @@ test_menu_state_timeout: test_menu_state_timeout.c \
 		test_menu_state_timeout.c -o $@
 
 test_mouse_actions: test_mouse_actions.c $(ACTION_SRC) $(ACTION_LAYER_SRC) $(MOUSEKEY_SRC) \
-                    $(MOUSE_REPORT_SRC) $(MOUSE_MODE_SRC) $(MOUSE_SESSION_SRC)
+                    $(MOUSE_REPORT_SRC) $(MOUSE_SESSION_SRC)
 	$(CC) $(ACTION_CFLAGS) $(ACTION_INCLUDES) $(ACTION_SRC) $(ACTION_LAYER_SRC) \
-		$(MOUSEKEY_SRC) $(MOUSE_REPORT_SRC) $(MOUSE_MODE_SRC) $(MOUSE_SESSION_SRC) \
+		$(MOUSEKEY_SRC) $(MOUSE_REPORT_SRC) $(MOUSE_SESSION_SRC) \
 		test_mouse_actions.c -Wl,--gc-sections -o $@
+
+MOUSE_ROUTING_CFLAGS = $(CFLAGS) -Wno-unused-parameter -Wno-sign-compare \
+                       -DMOUSEKEY_ENABLE -DNO_PRINT -DNO_DEBUG \
+                       -ffunction-sections -fdata-sections -include stdio.h
+MOUSE_ROUTING_INCLUDES = -Istubs -I../components/keymap/include \
+                         -I../components/quantum -I../components/tmk_core/common \
+                         -I../components/tmk_core/common/esp32s3 \
+                         -I../components/display/include \
+                         -I../components/control/include \
+                         -I../components/nvsfuncs/include -I../components/debug/include \
+                         -I../components/drv_loop/include -I../components/web/include \
+                         -I../components/hid_desc/include -I../components/ble/include \
+                         -I../components/led_ctrl/include -I../components/miscs/include \
+                         -I../components/wifi/include
+
+test_mouse_routing: test_mouse_routing.c $(MOUSE_ROUTING_SRC) $(FUNCTION_CONTROL_SRC) \
+                    $(MOUSEKEY_SRC) $(MOUSE_REPORT_SRC) $(MOUSE_SESSION_SRC) \
+                    $(REPORT_TARGET_POLICY_SRC) stubs/tinyusb.h \
+                    stubs/freertos/FreeRTOS.h stubs/freertos/task.h stubs/hal_ble.h \
+                    stubs/nvs.h stubs/esp_random.h stubs/esp_gap_ble_api.h
+	$(CC) $(MOUSE_ROUTING_CFLAGS) $(MOUSE_ROUTING_INCLUDES) \
+		$(MOUSE_ROUTING_SRC) $(FUNCTION_CONTROL_SRC) $(MOUSEKEY_SRC) $(MOUSE_REPORT_SRC) \
+		$(MOUSE_SESSION_SRC) $(REPORT_TARGET_POLICY_SRC) test_mouse_routing.c \
+		-Wl,--gc-sections -o $@
 
 test_password_manager: test_password_manager.c $(PASSWORD_POLICY_SRC) $(PASSWORD_VAULT_SRC) \
                       ../components/password_manager/include/password_policy.h \
@@ -160,6 +185,7 @@ test: $(TEST_BINS) check
 	./test_password_layout
 	./test_mouse_report
 	./test_mousekey
+	./test_mouse_routing
 	./test_key_definitions
 	./test_mouse_actions
 	./test_password_manager

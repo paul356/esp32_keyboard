@@ -8,7 +8,6 @@
 #include "host.h"
 #include "keyboard.h"
 #include "keymap_const.h"
-#include "mouse_mode.h"
 #include "mousekey.h"
 
 static int failures;
@@ -96,6 +95,13 @@ static void run_action(action_t action, bool pressed)
     process_action(&record, action);
 }
 
+static void select_layer(uint8_t layer)
+{
+    default_layer_state = 0;
+    layer_state_set((layer_state_t)(1UL << layer));
+    reset_capture();
+}
+
 static void reset_layers_and_mouse(void)
 {
     default_layer_state = 0;
@@ -104,95 +110,134 @@ static void reset_layers_and_mouse(void)
     reset_capture();
 }
 
-static void test_pure_mode_decision(void)
+static void check_zero_report(void)
 {
-    CHECK(!mouse_mode_active(0, 0));
-    CHECK(!mouse_mode_active(1UL << 1, 0));
-    CHECK(mouse_mode_active(1UL << MOUSE_LAYER, 0));
-    CHECK(mouse_mode_active(0, 1UL << MOUSE_LAYER));
-    CHECK(mouse_mode_active(1UL << MOUSE_LAYER, 1UL << MOUSE_LAYER));
-}
-
-static void test_mouse_actions_ignored_outside_mode(void)
-{
-    reset_layers_and_mouse();
-    CHECK(!mouse_mode_active(layer_state, default_layer_state));
-
-    run_action(mouse_action(KC_MS_BTN1), true);
-    CHECK(send_count == 0);
-    CHECK(captured_report.buttons == 0);
-
-    run_action(mouse_action(KC_MS_BTN1), false);
-    CHECK(send_count == 0);
-    CHECK(captured_report.buttons == 0);
-
-    run_action(mouse_action(KC_MS_RIGHT), true);
-    CHECK(send_count == 0);
-    CHECK(captured_report.x == 0);
-}
-
-static void test_default_layer_mouse_mode_guard(void)
-{
-    reset_layers_and_mouse();
-    default_layer_state = (layer_state_t)1 << MOUSE_LAYER;
-    CHECK(mouse_mode_active(layer_state, default_layer_state));
-
-    run_action(mouse_action(KC_MS_BTN2), true);
-    CHECK(send_count == 1);
-    CHECK(captured_report.buttons == MOUSE_BTN2);
-
-    run_action(mouse_action(KC_MS_BTN2), false);
-    CHECK(send_count == 2);
-    CHECK(captured_report.buttons == 0);
-    default_layer_state = 0;
-}
-
-static void test_tg3_layer_exit_clears_mouse_state(void)
-{
-    reset_layers_and_mouse();
-
-    // Real TG(3) action: layer toggles on release via ACTION_LAYER_TOGGLE.
-    action_t tg3 = {.code = ACTION_LAYER_TOGGLE(MOUSE_LAYER)};
-    run_action(tg3, true);
-    CHECK(layer_state == 0); // ON_RELEASE operation
-    run_action(tg3, false);
-    CHECK(mouse_mode_active(layer_state, default_layer_state));
-
-    // Press and hold left button in Mouse mode.
-    run_action(mouse_action(KC_MS_BTN1), true);
-    CHECK(captured_report.buttons == MOUSE_BTN1);
-    CHECK(send_count > 0);
-
-    // Exit Mouse mode through TG(3): real layer_state_set() must clear and send 0.
-    reset_capture();
-    run_action(tg3, true);
-    run_action(tg3, false);
-    CHECK(!mouse_mode_active(layer_state, default_layer_state));
-    CHECK(send_count >= 1);
     CHECK(captured_report.buttons == 0);
     CHECK(captured_report.x == 0);
     CHECK(captured_report.y == 0);
     CHECK(captured_report.v == 0);
     CHECK(captured_report.h == 0);
+}
 
-    // Releasing the held mouse key after exit is ignored and emits nothing.
+static void test_mouse_actions_execute_on_layers_0_1_2(void)
+{
+    CHECK(LAYERS == 3);
+
+    for (uint8_t layer = 0; layer < LAYERS; layer++) {
+        reset_layers_and_mouse();
+        select_layer(layer);
+
+        /* Button press and release execute directly on every default layer. */
+        run_action(mouse_action(KC_MS_BTN1), true);
+        CHECK(send_count == 1);
+        CHECK(captured_report.buttons == MOUSE_BTN1);
+        CHECK(captured_report.x == 0 && captured_report.y == 0);
+
+        run_action(mouse_action(KC_MS_BTN1), false);
+        CHECK(send_count == 2);
+        CHECK(captured_report.buttons == 0);
+
+        /* Relative cursor movement press and release. */
+        run_action(mouse_action(KC_MS_RIGHT), true);
+        CHECK(captured_report.x == 1 && captured_report.y == 0);
+        run_action(mouse_action(KC_MS_RIGHT), false);
+        CHECK(captured_report.x == 0 && captured_report.y == 0);
+
+        /* Wheel and horizontal pan press and release. */
+        run_action(mouse_action(KC_MS_WH_UP), true);
+        CHECK(captured_report.v == 1 && captured_report.h == 0);
+        run_action(mouse_action(KC_MS_WH_UP), false);
+        CHECK(captured_report.v == 0);
+
+        run_action(mouse_action(KC_MS_WH_RIGHT), true);
+        CHECK(captured_report.h == 1 && captured_report.v == 0);
+        run_action(mouse_action(KC_MS_WH_RIGHT), false);
+        CHECK(captured_report.h == 0);
+
+        /* Plain register/unregister paths are not gated by a mouse mode. */
+        reset_capture();
+        register_code(KC_MS_BTN2);
+        CHECK(send_count == 1);
+        CHECK(captured_report.buttons == MOUSE_BTN2);
+        unregister_code(KC_MS_BTN2);
+        CHECK(send_count == 2);
+        CHECK(captured_report.buttons == 0);
+    }
+}
+
+static void test_hold_diagonal_and_acceleration(void)
+{
+    reset_layers_and_mouse();
+    select_layer(2);
+
+    /* Holding two buttons keeps both pressed; releasing one leaves the other. */
+    run_action(mouse_action(KC_MS_BTN1), true);
+    run_action(mouse_action(KC_MS_BTN2), true);
+    CHECK(captured_report.buttons == (MOUSE_BTN1 | MOUSE_BTN2));
+    run_action(mouse_action(KC_MS_BTN1), false);
+    CHECK(captured_report.buttons == MOUSE_BTN2);
+    run_action(mouse_action(KC_MS_BTN2), false);
+    CHECK(captured_report.buttons == 0);
+
+    /* Adjacent directions held together produce diagonal movement. */
+    run_action(mouse_action(KC_MS_UP), true);
+    run_action(mouse_action(KC_MS_RIGHT), true);
+    CHECK(captured_report.y == -1 && captured_report.x == 1);
+    run_action(mouse_action(KC_MS_UP), false);
+    CHECK(captured_report.y == 0 && captured_report.x == 1);
+    run_action(mouse_action(KC_MS_RIGHT), false);
+    CHECK(captured_report.x == 0 && captured_report.y == 0);
+
+    /* Acceleration keycodes scale movement while held. */
+    reset_capture();
+    run_action(mouse_action(KC_MS_ACCEL1), true);
+    run_action(mouse_action(KC_MS_RIGHT), true);
+    CHECK(captured_report.x == 10);
+    run_action(mouse_action(KC_MS_RIGHT), false);
+    run_action(mouse_action(KC_MS_ACCEL1), false);
+}
+
+static void test_layer_switch_clears_held_mouse_state(void)
+{
+    reset_layers_and_mouse();
+    select_layer(0);
+
+    run_action(mouse_action(KC_MS_BTN1), true);
+    run_action(mouse_action(KC_MS_RIGHT), true);
+    CHECK(captured_report.buttons == MOUSE_BTN1);
+    CHECK(captured_report.x == 1);
+
+    /* Switching layers clears and emits a zero report before the new layer. */
+    reset_capture();
+    layer_state_set((layer_state_t)(1UL << 1));
+    CHECK(send_count >= 1);
+    check_zero_report();
+
+    /* Releasing the old key after the switch cannot resurrect mouse state. */
     reset_capture();
     run_action(mouse_action(KC_MS_BTN1), false);
-    CHECK(send_count == 0);
     CHECK(captured_report.buttons == 0);
+    check_zero_report();
+
+    /* Default layer changes use the same clear-and-zero path. */
+    run_action(mouse_action(KC_MS_BTN2), true);
+    CHECK(captured_report.buttons == MOUSE_BTN2);
+    reset_capture();
+    default_layer_set((layer_state_t)(1UL << 2));
+    CHECK(send_count >= 1);
+    check_zero_report();
 }
 
 int main(void)
 {
-    test_pure_mode_decision();
-    test_mouse_actions_ignored_outside_mode();
-    test_default_layer_mouse_mode_guard();
-    test_tg3_layer_exit_clears_mouse_state();
+    test_mouse_actions_execute_on_layers_0_1_2();
+    test_hold_diagonal_and_acceleration();
+    test_layer_switch_clears_held_mouse_state();
 
     if (failures) {
         fprintf(stderr, "mouse action tests failed: %d\n", failures);
         return 1;
     }
-    printf("PASS mouse mode guard and TG(3) layer-exit clear tests\n");
+    printf("PASS mouse action layer/route-independent execution and clear tests\n");
     return 0;
 }
