@@ -94,8 +94,14 @@ bool menu_state_process_event(input_event_e event, unsigned char ch)
     {
     case INPUT_EVENT_ENCODER_CW:
         if (s_menu_context.menu_active) {
-            // If menu is active, focus next child
-            menu_focus_next_child(s_menu_context.current_menu);
+            struct menu_item *current = s_menu_context.current_menu;
+            if (current->handle_input_key && LIST_EMPTY(&current->children)) {
+                // Leaf items consume the encoder as local navigation
+                current->handle_input_key(current->user_ctx, event, 0);
+            } else {
+                // Non-leaf items move focus between children
+                menu_focus_next_child(current);
+            }
         } else {
             // If not active, return to root
             menu_navigate_to(s_menu_context.root_menu);
@@ -105,8 +111,14 @@ bool menu_state_process_event(input_event_e event, unsigned char ch)
 
     case INPUT_EVENT_ENCODER_CCW:
         if (s_menu_context.menu_active) {
-            // If menu is active, focus previous child
-            menu_focus_prev_child(s_menu_context.current_menu);
+            struct menu_item *current = s_menu_context.current_menu;
+            if (current->handle_input_key && LIST_EMPTY(&current->children)) {
+                // Leaf items consume the encoder as local navigation
+                current->handle_input_key(current->user_ctx, event, 0);
+            } else {
+                // Non-leaf items move focus between children
+                menu_focus_prev_child(current);
+            }
         } else {
             // If not active, return to root
             menu_navigate_to(s_menu_context.root_menu);

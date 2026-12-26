@@ -13,6 +13,7 @@ ACTION_SRC = ../components/tmk_core/common/action.c
 ACTION_LAYER_SRC = ../components/tmk_core/common/action_layer.c
 KEY_DEF_SRC = ../components/keymap/key_definitions.c
 PASSWORD_POLICY_SRC = ../components/password_manager/password_policy.c
+PASSWORD_SETUP_POLICY_SRC = ../components/password_manager/password_setup_policy.c
 PASSWORD_VAULT_SRC = ../components/password_manager/password_vault.c
 PASSWORD_CRYPTO_SRC = ../components/password_manager/password_crypto_mbedtls.c
 PASSWORD_INCLUDES = -I../components/password_manager/include
@@ -44,7 +45,7 @@ ACTION_CFLAGS = $(CFLAGS) -Wno-unused-parameter -Wno-type-limits \
 TEST_BINS = test_ble_recovery_policy test_boot_gate_policy test_report_target_policy \
             test_password_layout \
             test_mouse_report test_mousekey test_key_definitions test_mouse_actions \
-            test_password_manager
+            test_password_manager test_password_setup_policy
 MBEDTLS_HOST_OK := $(and $(MBEDTLS_HOST_DIR),$(wildcard $(MBEDTLS_HOST_DIR)/include/mbedtls/gcm.h),$(wildcard $(MBEDTLS_HOST_DIR)/library/gcm.c))
 ifeq ($(MBEDTLS_HOST_OK),)
 TEST_BINS += test_password_crypto_unavailable
@@ -93,6 +94,12 @@ test_password_manager: test_password_manager.c $(PASSWORD_POLICY_SRC) $(PASSWORD
 	$(CC) $(CFLAGS) $(PASSWORD_INCLUDES) $(PASSWORD_POLICY_SRC) $(PASSWORD_VAULT_SRC) \
 		test_password_manager.c -o $@
 
+test_password_setup_policy: test_password_setup_policy.c $(PASSWORD_SETUP_POLICY_SRC) \
+                            ../components/password_manager/include/password_setup_policy.h \
+                            ../components/password_manager/include/password_policy.h
+	$(CC) $(CFLAGS) $(PASSWORD_INCLUDES) $(PASSWORD_SETUP_POLICY_SRC) \
+		test_password_setup_policy.c -o $@
+
 test_password_crypto: test_password_crypto.c $(PASSWORD_POLICY_SRC) $(PASSWORD_VAULT_SRC) \
                       $(PASSWORD_CRYPTO_SRC) mbedtls_host_config.h
 	$(CC) $(CFLAGS) -Wno-unused-function -DMBEDTLS_CONFIG_FILE='"mbedtls_host_config.h"' \
@@ -110,6 +117,7 @@ test: $(TEST_BINS) check
 	./test_key_definitions
 	./test_mouse_actions
 	./test_password_manager
+	./test_password_setup_policy
 	$(CRYPTO_TEST_CMD)
 
 check:

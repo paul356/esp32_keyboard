@@ -28,6 +28,14 @@ extern "C" {
 #define PM_GEN_MIN_LEN        8u
 #define PM_GEN_MAX_LEN        64u
 
+/* Generated-password character set bit masks. */
+#define PM_CHARSET_UPPER      (1u << 0)
+#define PM_CHARSET_LOWER      (1u << 1)
+#define PM_CHARSET_DIGITS     (1u << 2)
+#define PM_CHARSET_SYMBOLS    (1u << 3)
+#define PM_CHARSET_ALL        (PM_CHARSET_UPPER | PM_CHARSET_LOWER | \
+                               PM_CHARSET_DIGITS | PM_CHARSET_SYMBOLS)
+
 /* Crypto sizes and format constants */
 #define PM_KEY_LEN            32u
 #define PM_SALT_LEN           16u
@@ -155,8 +163,12 @@ pm_status_t pm_validate_password(const char *password, size_t len);
 pm_status_t pm_validate_local_password(const char *password, size_t len);
 
 /* Generate a password of requested length (PM_GEN_MIN_LEN..PM_GEN_MAX_LEN)
- * with at least one upper-case, one lower-case, one digit and one symbol. */
+ * using only characters from the character sets enabled in enabled_mask.
+ * enabled_mask must be non-zero and contain only PM_CHARSET_* bits; every
+ * enabled set is guaranteed to appear at least once. Invalid masks and
+ * arguments return PM_ERR_INVALID_ARG (with out cleared when available). */
 pm_status_t pm_generate_password(char *out, size_t out_size, size_t length,
+                                 uint8_t enabled_mask,
                                  pm_random_fn rng, void *rng_ctx);
 
 /* Lowest free ID in 1..99. presence is indexed by ID and has PM_ID_MAX+1 entries. */

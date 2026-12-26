@@ -16,6 +16,7 @@
 #include "menu_state_machine.h"
 #include "keyboard_gui_widgets.h"
 #include "password_manager.h"
+#include "password_setup_policy.h"
 #include "password_layout.h"
 
 #define TAG "gui_passwords"
@@ -25,6 +26,8 @@
 
 _Static_assert(PW_LIST_REQUIRED_HEIGHT(PW_LIST_VISIBLE_ITEMS) <= LCD_HEIGHT,
                "Password list rows/title/footer must fit the LCD height");
+_Static_assert(PW_CHOOSE_BODY_LINES <= PW_CHOOSE_BODY_MAX_LINES,
+               "Add Password setup lines/title/padding must fit the LCD height");
 
 typedef enum {
     PW_GUI_ADD = 0,
@@ -79,7 +82,7 @@ typedef struct {
     char name[PM_NAME_MAX_LEN + 1];
     size_t name_len;
 
-    bool manual_mode;
+    pm_setup_state_t setup;
     uint8_t id;
 
     pm_entry_t *entries;
@@ -217,7 +220,7 @@ static void password_gui_reset_flow(password_gui_t *gui)
 {
     password_gui_wipe_secrets(gui);
     gui->id = 0;
-    gui->manual_mode = false;
+    pm_setup_reset(&gui->setup);
 
     switch (gui->mode) {
     case PW_GUI_ADD: {
@@ -296,6 +299,7 @@ static void password_gui_render(password_gui_t *gui)
     body[0] = '\0';
     const char *title = "Passwords";
     bool show_lockout = false;
+    bool status_in_body = false;
     char masked[PM_PASSWORD_MAX_LEN + 1];
 
     switch (gui->mode) {
@@ -323,9 +327,35 @@ static void password_gui_render(password_gui_t *gui)
                                  "Name (1-24 printable)\n> %s", gui->input);
             break;
         case ADD_STATE_CHOOSE:
-            password_gui_appendf(body, sizeof(body), &len,
-                                 "Name: %s\nMode: %s (Left/Right)\nEnter: continue",
-                                 gui->name, gui->manual_mode ? "Manual" : "Generate");
+            status_in_body = true;
+            if (gui->setup.manual_mode) {
+                password_gui_appendf(body, sizeof(body), &len,
+                                     "Mode: Manual (L/R)\n"
+                                     "> Continue: Manual\n%s",
+                                     gui->status[0] != '\0'
+                                         ? gui->status
+                                         : "Enter: continue to manual");
+            } else {
+                char focus[PM_SETUP_CHECKBOX_COUNT];
+                char mark[PM_SETUP_CHECKBOX_COUNT];
+                for (size_t i = 0; i < PM_SETUP_CHECKBOX_COUNT; i++) {
+                    uint8_t bit = (uint8_t)(1u << i);
+                    focus[i] = gui->setup.focus == i ? '>' : ' ';
+                    mark[i] = (gui->setup.enabled_mask & bit) != 0u ? 'x' : ' ';
+                }
+                password_gui_appendf(body, sizeof(body), &len,
+                                     "%c [%c] Uppercase (A-Z) %c [%c] Lowercase (a-z)\n"
+                                     "%c [%c] Digits (0-9)    %c [%c] Symbols (!@#$...)\n"
+                                     "%c Continue: Generate  L/R: Manual\n%s",
+                                     focus[0], mark[0], focus[1], mark[1],
+                                     focus[2], mark[2], focus[3], mark[3],
+                                     gui->setup.focus == PM_SETUP_FOCUS_CONTINUE
+                                         ? '>'
+                                         : ' ',
+                                     gui->status[0] != '\0'
+                                         ? gui->status
+                                         : "Up/Dn: focus Enter: toggle/go");
+            }
             break;
         case ADD_STATE_MANUAL_PASSWORD:
             password_gui_masked_input(masked, sizeof(masked), gui);
@@ -448,7 +478,7 @@ static void password_gui_render(password_gui_t *gui)
                                  "\nLocked %us", (unsigned)remaining);
         }
     }
-    if (gui->status[0] != '\0') {
+    if (!status_in_body && gui->status[0] != '\0') {
         password_gui_appendf(body, sizeof(body), &len, "\n%s", gui->status);
     }
 
@@ -588,11 +618,22 @@ bool keyboard_gui_passwords_handle_input(void *user_ctx, input_event_e input_eve
         case ADD_STATE_CHOOSE:
             if (input_event == INPUT_EVENT_LEFT_ARROW ||
                 input_event == INPUT_EVENT_RIGHT_ARROW ||
-                input_event == INPUT_EVENT_UP_ARROW ||
-                input_event == INPUT_EVENT_DOWN_ARROW ||
                 input_event == INPUT_EVENT_TAB) {
-                gui->manual_mode = !gui->manual_mode;
+                pm_setup_set_manual(&gui->setup, !gui->setup.manual_mode);
+                gui->status[0] = '\0';
                 password_gui_render(gui);
+            } else if (input_event == INPUT_EVENT_UP_ARROW ||
+                       input_event == INPUT_EVENT_ENCODER_CCW) {
+                if (pm_setup_move_focus(&gui->setup, -1)) {
+                    gui->status[0] = '\0';
+                    password_gui_render(gui);
+                }
+            } else if (input_event == INPUT_EVENT_DOWN_ARROW ||
+                       input_event == INPUT_EVENT_ENCODER_CW) {
+                if (pm_setup_move_focus(&gui->setup, 1)) {
+                    gui->status[0] = '\0';
+                    password_gui_render(gui);
+                }
             }
             return true;
         case ADD_STATE_DONE:
@@ -800,26 +841,34 @@ static void password_gui_action_add(password_gui_t *gui)
         gui->name_len = gui->input_len;
         pm_secure_zero(gui->input, sizeof(gui->input));
         gui->input_len = 0;
-        gui->manual_mode = false;
+        pm_setup_reset(&gui->setup);
         gui->state = ADD_STATE_CHOOSE;
         gui->status[0] = '\0';
         break;
 
     case ADD_STATE_CHOOSE:
-        if (!gui->manual_mode) {
+        if (gui->setup.manual_mode) {
+            pm_secure_zero(gui->input, sizeof(gui->input));
+            gui->input_len = 0;
+            gui->state = ADD_STATE_MANUAL_PASSWORD;
+            gui->status[0] = '\0';
+        } else if (pm_setup_continue_focused(&gui->setup)) {
             char generated[PM_PASSWORD_MAX_LEN + 1];
             if (!password_manager_generate_password(generated, sizeof(generated),
-                                                    PM_GEN_DEFAULT_LEN)) {
+                                                    PM_GEN_DEFAULT_LEN,
+                                                    gui->setup.enabled_mask)) {
                 snprintf(gui->status, sizeof(gui->status), "Generate failed");
             } else {
                 password_gui_add_save(gui, generated, PM_GEN_DEFAULT_LEN);
             }
             pm_secure_zero(generated, sizeof(generated));
         } else {
-            pm_secure_zero(gui->input, sizeof(gui->input));
-            gui->input_len = 0;
-            gui->state = ADD_STATE_MANUAL_PASSWORD;
-            gui->status[0] = '\0';
+            pm_setup_toggle_result_t result = pm_setup_toggle_focus(&gui->setup);
+            if (result == PM_SETUP_TOGGLE_REJECTED_LAST) {
+                snprintf(gui->status, sizeof(gui->status), "Keep at least one set");
+            } else if (result == PM_SETUP_TOGGLE_CHANGED) {
+                gui->status[0] = '\0';
+            }
         }
         break;
 

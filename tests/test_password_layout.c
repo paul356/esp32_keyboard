@@ -30,6 +30,12 @@ int main(void)
     CHECK(PW_LIST_MAX_ROWS_FOR(240u) > 3u);
     CHECK(PW_LIST_MAX_ROWS_FOR(20u) == 0u);
 
+    CHECK(PW_CHOOSE_BODY_LINES == 4u);
+    CHECK(PW_CHOOSE_BODY_MAX_LINES == 4u);
+    CHECK(PW_CHOOSE_REQUIRED_HEIGHT(PW_CHOOSE_BODY_LINES) <= LCD_HEIGHT);
+    CHECK(PW_CHOOSE_REQUIRED_HEIGHT(PW_CHOOSE_BODY_LINES) == 67u);
+    CHECK(PW_CHOOSE_REQUIRED_HEIGHT(PW_CHOOSE_BODY_LINES + 1u) > LCD_HEIGHT);
+
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

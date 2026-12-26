@@ -120,26 +120,29 @@ static size_t pm_rand_below(pm_random_fn rng, void *ctx, size_t bound)
 
 
 pm_status_t pm_generate_password(char *out, size_t out_size, size_t length,
+                                 uint8_t enabled_mask,
                                  pm_random_fn rng, void *rng_ctx)
 {
-    if (!out || !rng) {
+    if (!out) {
+        return PM_ERR_INVALID_ARG;
+    }
+    if (out_size > 0) {
+        out[0] = '\0';
+    }
+    if (!rng) {
         return PM_ERR_INVALID_ARG;
     }
     if (length < PM_GEN_MIN_LEN || length > PM_GEN_MAX_LEN) {
-        if (out_size > 0) {
-            out[0] = '\0';
-        }
+        return PM_ERR_INVALID_ARG;
+    }
+    if (enabled_mask == 0u ||
+        (((uint32_t)enabled_mask & ~(uint32_t)PM_CHARSET_ALL) != 0u)) {
         return PM_ERR_INVALID_ARG;
     }
     if (out_size <= length) {
-        if (out_size > 0) {
-            out[0] = '\0';
-        }
         return PM_ERR_BUFFER_TOO_SMALL;
     }
 
-    char all_chars[128];
-    size_t all_len = 0;
     const char *groups[4] = {
         pm_upper_chars, pm_lower_chars, pm_digit_chars, pm_symbol_chars
     };
@@ -149,19 +152,27 @@ pm_status_t pm_generate_password(char *out, size_t out_size, size_t length,
         sizeof(pm_digit_chars) - 1u,
         sizeof(pm_symbol_chars) - 1u
     };
+    const uint8_t group_bits[4] = {
+        PM_CHARSET_UPPER, PM_CHARSET_LOWER, PM_CHARSET_DIGITS, PM_CHARSET_SYMBOLS
+    };
 
+    char all_chars[128];
+    size_t all_len = 0;
+    size_t pos = 0;
+
+    /* Guarantee one character from every enabled class. */
     for (size_t g = 0; g < 4; g++) {
+        if ((enabled_mask & group_bits[g]) == 0u) {
+            continue;
+        }
+        size_t idx = pm_rand_below(rng, rng_ctx, group_lens[g]);
+        out[pos++] = groups[g][idx];
         memcpy(&all_chars[all_len], groups[g], group_lens[g]);
         all_len += group_lens[g];
     }
-
-    /* Guarantee one character from each class, then shuffle. */
-    for (size_t i = 0; i < 4; i++) {
-        size_t idx = pm_rand_below(rng, rng_ctx, group_lens[i]);
-        out[i] = groups[i][idx];
-    }
-    for (size_t i = 4; i < length; i++) {
-        out[i] = all_chars[pm_rand_below(rng, rng_ctx, all_len)];
+    /* Fill remaining positions from the union of enabled classes. */
+    for (; pos < length; pos++) {
+        out[pos] = all_chars[pm_rand_below(rng, rng_ctx, all_len)];
     }
     for (size_t i = length - 1; i > 0; i--) {
         size_t j = pm_rand_below(rng, rng_ctx, i + 1);
@@ -170,6 +181,7 @@ pm_status_t pm_generate_password(char *out, size_t out_size, size_t length,
         out[j] = tmp;
     }
     out[length] = '\0';
+    pm_secure_zero(all_chars, sizeof(all_chars));
     return PM_OK;
 }
 
