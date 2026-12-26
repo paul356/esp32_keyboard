@@ -542,16 +542,31 @@ def check_mouse_invariants(root, errors):
             if len(re.findall(r"\bHID_REPORT_DESC_MOUSE_5BTN\b", body)) != 1:
                 errors.append("hid_desc.c: mouse report descriptor must appear exactly once")
         get_desc_body = _c_function_body(hid_code, "get_hid_report_desc")
-        if get_desc_body is None or "MOUSE_DESC_SIZE" not in get_desc_body:
-            errors.append("hid_desc.c: get_hid_report_desc must include the mouse report map")
+        if get_desc_body is None:
+            errors.append("hid_desc.c: missing get_hid_report_desc")
+        else:
+            for needed in (
+                "report_start[0] = desc_hid_report;",
+                "report_len[0] = sizeof(desc_hid_report);",
+                "return 1;",
+            ):
+                if needed not in get_desc_body:
+                    errors.append(
+                        "hid_desc.c: get_hid_report_desc must return the single composite "
+                        f"BLE report map (missing {needed})"
+                    )
+            if "&desc_hid_report[" in get_desc_body:
+                errors.append("hid_desc.c: BLE must not slice desc_hid_report into multiple report maps")
 
     hid_hdr_path = root / "components" / "hid_desc" / "include" / "hid_desc.h"
     if not hid_hdr_path.is_file():
         errors.append(f"missing {hid_hdr_path}")
     else:
         hid_hdr = strip_c(hid_hdr_path.read_text(encoding="utf-8"))
-        if not re.search(r"#\s*define\s+HID_REPORT_DESC_MAX_NUM\s+3\b", hid_hdr):
-            errors.append("hid_desc.h: HID_REPORT_DESC_MAX_NUM must be 3 for keyboard/NKRO/mouse")
+        if not re.search(r"#\s*define\s+HID_REPORT_DESC_MAX_NUM\s+1\b", hid_hdr):
+            errors.append("hid_desc.h: HID_REPORT_DESC_MAX_NUM must be 1 for the composite BLE map")
+        if not re.search(r"#\s*define\s+BLE_HID_REPORT_MAP_INDEX\s+0\b", hid_hdr):
+            errors.append("hid_desc.h: BLE_HID_REPORT_MAP_INDEX must be 0 (single composite map)")
 
     mouse_paths = [
         root / "components" / "tmk_core" / "common" / "mousekey.c",
@@ -673,6 +688,18 @@ def check_mouse_invariants(root, errors):
                 errors.append("ble_events.c: ble_post_mouse_event must check is_ble_ready()")
             if "drv_loop_post_event" not in post_body:
                 errors.append("ble_events.c: ble_post_mouse_event must post the event")
+        keyboard_handler_body = _c_function_body(ble_events_code, "keyboard_event_handler")
+        if keyboard_handler_body is None:
+            errors.append("ble_events.c: missing keyboard_event_handler")
+        else:
+            for needed in (
+                "BLE_HID_REPORT_MAP_INDEX",
+                "REPORT_ID_KEYBOARD",
+                "REPORT_ID_NKRO",
+                "esp_hidd_dev_input_set",
+            ):
+                if needed not in keyboard_handler_body:
+                    errors.append(f"ble_events.c: keyboard_event_handler must use {needed}")
         mouse_handler_body = _c_function_body(ble_events_code, "mouse_event_handler")
         if mouse_handler_body is None:
             errors.append("ble_events.c: missing mouse_event_handler")
@@ -682,7 +709,7 @@ def check_mouse_invariants(root, errors):
                 "ble_hid_lock()",
                 "is_ble_ready()",
                 "ble_hid_unlock()",
-                "BLE_MOUSE_MAP_INDEX",
+                "BLE_HID_REPORT_MAP_INDEX",
                 "REPORT_ID_MOUSE",
                 "esp_hidd_dev_input_set",
             ):
@@ -738,16 +765,17 @@ def check_mouse_invariants(root, errors):
         errors.append(f"missing {ble_device_path}")
     else:
         ble_device_code = strip_c(ble_device_path.read_text(encoding="utf-8"))
-        if not re.search(r"#\s*define\s+REPORT_ID_MOUSE\s+0x2\b", ble_device_code):
-            errors.append("ble_device.c: BLE mouse report ID must remain 2")
-        if not re.search(r"#\s*define\s+BLE_MOUSE_MAP_INDEX\s+2\b", ble_device_code):
-            errors.append("ble_device.c: BLE mouse report map index must remain 2")
+        if re.search(r"#\s*define\s+REPORT_ID_MOUSE\b", ble_device_code):
+            errors.append("ble_device.c: must use report.h REPORT_ID_MOUSE, not a private define")
+        if re.search(r"\bBLE_MOUSE_MAP_INDEX\b", ble_device_code):
+            errors.append("ble_device.c: stale BLE_MOUSE_MAP_INDEX; use BLE_HID_REPORT_MAP_INDEX")
         init_ble_body = _c_function_body(ble_device_code, "init_ble_device")
         if init_ble_body is None:
             errors.append("ble_device.c: missing init_ble_device")
         else:
             for needed in (
                 "get_hid_report_desc(starts, len, HID_REPORT_DESC_MAX_NUM)",
+                "report_num != 1",
                 "ble_hid_config.report_maps = &report_maps[0]",
                 "ble_hid_config.report_maps_len = report_num",
             ):
@@ -757,7 +785,7 @@ def check_mouse_invariants(root, errors):
         if send_mouse_body is None:
             errors.append("ble_device.c: missing ble_hid_send_mouse_report")
         else:
-            for needed in ("BLE_MOUSE_MAP_INDEX", "REPORT_ID_MOUSE", "esp_hidd_dev_input_set"):
+            for needed in ("BLE_HID_REPORT_MAP_INDEX", "REPORT_ID_MOUSE", "esp_hidd_dev_input_set"):
                 if needed not in send_mouse_body:
                     errors.append(f"ble_device.c: mouse send missing {needed}")
         _require_call_order(
@@ -767,6 +795,38 @@ def check_mouse_invariants(root, errors):
         )
         if "keyboard_mouse_reset();" in ble_device_code:
             errors.append("ble_device.c: deinit must not use unsuppressed keyboard_mouse_reset()")
+
+    ble_events_path = root / "components" / "ble" / "ble_events.c"
+    if ble_events_path.is_file():
+        ble_events_code = strip_c(ble_events_path.read_text(encoding="utf-8"))
+        if re.search(r"\bBLE_MOUSE_MAP_INDEX\b", ble_events_code):
+            errors.append("ble_events.c: stale BLE_MOUSE_MAP_INDEX; use BLE_HID_REPORT_MAP_INDEX")
+
+    ble_security_path = root / "components" / "ble" / "ble_hid_security.c"
+    if not ble_security_path.is_file():
+        errors.append(f"missing {ble_security_path}")
+    else:
+        security_code = strip_c(ble_security_path.read_text(encoding="utf-8"))
+        for needed in (
+            "__wrap_esp_ble_gatts_create_attr_tab",
+            "ESP_GATT_PERM_READ_ENCRYPTED",
+            "ESP_GATT_PERM_WRITE_ENCRYPTED",
+            "ESP_GATT_UUID_HID_REPORT_MAP",
+            "ESP_GATT_UUID_HID_REPORT",
+        ):
+            if needed not in security_code:
+                errors.append(f"ble_hid_security.c: missing {needed}")
+    ble_cmake_path = root / "components" / "ble" / "CMakeLists.txt"
+    if not ble_cmake_path.is_file():
+        errors.append(f"missing {ble_cmake_path}")
+    else:
+        ble_cmake = ble_cmake_path.read_text(encoding="utf-8")
+        if "ble_hid_security.c" not in ble_cmake:
+            errors.append("ble/CMakeLists.txt: missing ble_hid_security.c")
+        if "--wrap=esp_ble_gatts_create_attr_tab" not in ble_cmake:
+            errors.append("ble/CMakeLists.txt: missing esp_ble_gatts_create_attr_tab link wrap")
+        if "-u,__wrap_esp_ble_gatts_create_attr_tab" not in ble_cmake:
+            errors.append("ble/CMakeLists.txt: missing -u pull of __wrap_esp_ble_gatts_create_attr_tab")
 
     display_bt_path = root / "components" / "display" / "keyboard_gui_bluetooth.c"
     if display_bt_path.is_file():

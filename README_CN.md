@@ -21,7 +21,7 @@ ESP32 系列芯片是乐鑫科技（[Espressif Inc.](https://www.espressif.com)�
 #### 软件
 - Android App，可按层查看并动态修改键位映射
 - Android App 宏编辑器：支持定义最多 32 个宏，支持特殊按键转义语法
-- BLE 多设备支持，可快速切换输入目标（不支持 iOS）
+- BLE 多设备支持，可快速切换输入目标；包含面向 iOS/iPadOS 的 HOGP 单服务/加密 HID 兼容性修复（尚待真机验证，见下方）
 - 通过 WiFi 与 Web 界面进行 OTA 固件更新
 - 内置 Web 服务器，用于键盘状态查看与键位管理
 - 功能键：`info`、`intro`、`hotspot`、`toggle_nkro`、`clear_bonds`、`toggle_broadcast`、`input_password`
@@ -153,8 +153,30 @@ Android App 通过 BLE 连接键盘（启动 App 前，需在 Android 蓝牙设�
 - **传输方式：** 鼠标报告在 USB 复合 HID 描述符与 BLE HID 报告映射中均使用 HID Report ID 2，并沿用现有报告目标路由（USB、BLE 或广播）。切换报告目标、BLE 活动连接或 BLE 广播模式时，会先在原路由上释放按住的鼠标状态再切换；切换图层会清除按住的鼠标状态并发送零报告；BLE 反初始化时同步清除本地鼠标状态，不会向正在销毁的协议栈投递事件。原有 Boot 键盘、6KRO 与 NKRO 报告及接口保持不变。
 - **可配置性：** 鼠标键均为普通可重映射键码（`KC_MS_UP`、`KC_MS_DOWN`、`KC_MS_LEFT`、`KC_MS_RIGHT`、`KC_MS_BTN1`、`KC_MS_BTN2`、`KC_MS_BTN3`–`KC_MS_BTN5`、`KC_MS_WH_*`、`KC_MS_ACCEL0`–`KC_MS_ACCEL2`），在布局 JSON 和键位编辑器中显示为 `BS MS_UP`、`BS MS_BTN1` 等。默认不映射任何鼠标键；可按需分配到第 0–2 层的任意位置。
 
-### 构建流程
+### BLE / iOS HID 兼容性
 
+Issue #55 报告 iOS/iPadOS 通过 BLE 可配对/绑定键盘，但按键报告未送达。BLE HID 传输存在两个可能导致该行为的 HOGP 兼容性缺口：
+
+- 此前会发布三个独立的 BLE 报告映射/HID 服务（键盘、NKRO、鼠标），而不是发布与 USB 复合接口一致的单复合 HID 服务/报告映射（键盘 Report ID 1、NKRO ID 5、鼠标 ID 2）。
+- 在 ESP-IDF 分支的 `ble_hidd.c` 中，HID 服务声明已使用 `READ_ENCRYPTED` 注册，输入 Report CCC 写入已使用 `WRITE_ENCRYPTED` 注册，但其余 HID 特征值（例如 Report Map、Report、HID Information、Protocol Mode 和 Boot 报告）、Boot CCC 以及报告引用/描述符属性仍使用明文权限。
+
+本修复发布单一复合 BLE 报告映射，将所有 BLE 输入报告通过该单一报告映射索引路由，并使用链接器包装（`ble_hid_security.c`）在服务注册前把剩余的 HID 特征值、Boot CCC 和报告引用/描述符权限升级为加密读写。它不修改 ESP-IDF 或 USB 描述符。这些 HOGP 缺口是否就是 Issue #55 的根因仍属待验证假设，需要在 iOS/iPadOS 真机上确认；Issue 中已报告配对/绑定本身可以成功。
+
+主机回归测试覆盖单报告映射、BLE 报告路由、加密 HID 属性权限和链接器包装接线。**准备此修复的环境中尚未进行 iPhone/iPad 真机验证。** 在确认 iOS/iPadOS 支持可用前，请先完成以下手动验证矩阵：
+
+| 项目 | 手动步骤 | 预期结果 | 结果 |
+|------|----------|----------|------|
+| 配对 / 绑定 | 在 iPhone/iPad 蓝牙设置全新配对并完成绑定 | 设备绑定并显示为已连接 | Not run（无 iOS 真机） |
+| 基本按键 | 在备忘录或文本框中输入字母 | 每个按键按顺序出现一次 | Not run（无 iOS 真机） |
+| 修饰键 | 输入 Shift+字母；切换 Caps Lock；使用 iOS 支持的 Ctrl/Alt/GUI 组合键 | 修饰键状态与物理按键一致并能正常释放 | Not run（无 iOS 真机） |
+| 编辑键 | 按 Enter、Space、Backspace、Tab | 触发对应的编辑操作 | Not run（无 iOS 真机） |
+| 释放 / 无卡键 | 按住再释放多个按键；在未按住按键时断开连接 | 释放后没有重复或卡住的按键 | Not run（无 iOS 真机） |
+| 鼠标 | 绑定鼠标移动/按键键码，移动光标、点击并滚动 | 指针移动、按键点击、滚轮/水平滚动正常 | Not run（无 iOS 真机） |
+| NKRO | 切换 NKRO 并按多键组合 | 组合中的所有按键均被识别 | Not run（无 iOS 真机） |
+| 重连 | 重启键盘，再从 iOS 蓝牙设置重连 | 已绑定键盘免重新配对即可重连并输入 | Not run（无 iOS 真机） |
+| 主机回归 | 在 Android/桌面系统上重复 BLE 基本输入；通过 USB Boot 与复合接口输入 | 原有 Android/桌面 BLE 与 USB 行为保持不变 | Not run（无硬件） |
+
+### 构建流程
 固件基于 esp-idf 5.4 构建。为支持多设备同时连接，本项目对 esp-idf 进行了修改，相关 PR 已提交但尚未合并。修改后的 esp-idf 可从此 [分支](https://github.com/paul356/esp-idf/tree/hid-multiple-conn-support) 下载。若已配置好 esp-idf 环境，请执行以下命令构建固件（注：`get_idf` 为进入 esp-idf 环境的 bash 别名）。
 
 ```
