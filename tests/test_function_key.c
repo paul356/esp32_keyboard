@@ -32,6 +32,7 @@ static int failures;
     } while (0)
 
 extern const uint16_t _LAYERS[LAYERS][MATRIX_ROWS][MATRIX_COLS];
+extern char default_layout_names[LAYERS][MAX_LAYOUT_NAME_LENGTH];
 bool process_record_user(uint16_t keycode, keyrecord_t *record);
 
 /* Capture dispatch side effects without touching hardware/HID. */
@@ -107,12 +108,26 @@ esp_err_t toggle_ble_broadcast_mode(bool *enabled)
 
 static void test_default_layer2_binding(void)
 {
+    CHECK(LAYERS == 3);
+    CHECK(strcmp(default_layout_names[0], "Layer 0") == 0);
+    CHECK(strcmp(default_layout_names[1], "Layer 1") == 0);
+    CHECK(strcmp(default_layout_names[2], "Layer 2") == 0);
+
     CHECK(_LAYERS[2][0][0] == FUNCTION_KEY_INTRO);
     CHECK(_LAYERS[2][0][1] == FUNCTION_KEY_DEVICE_INFO);
     CHECK(_LAYERS[2][0][2] == FUNCTION_KEY_HOTSPOT);
-    CHECK(_LAYERS[2][0][3] == (uint16_t)TG(MOUSE_LAYER));
+    CHECK(_LAYERS[2][0][3] == KC_TRNS);
     CHECK(_LAYERS[2][0][4] == FUNCTION_KEY_INPUT_PASSWORD);
     CHECK(_LAYERS[2][0][5] == KC_TRNS);
+
+    for (uint8_t layer = 0; layer < LAYERS; layer++) {
+        for (uint8_t row = 0; row < MATRIX_ROWS; row++) {
+            for (uint8_t col = 0; col < MATRIX_COLS; col++) {
+                uint16_t keycode = _LAYERS[layer][row][col];
+                CHECK(keycode < KC_MS_UP || keycode > KC_MS_ACCEL2);
+            }
+        }
+    }
 }
 
 static keyrecord_t make_record(bool pressed)

@@ -541,6 +541,9 @@ def check_mouse_invariants(root, errors):
                 errors.append("hid_desc.c: duplicate report IDs in desc_hid_report")
             if len(re.findall(r"\bHID_REPORT_DESC_MOUSE_5BTN\b", body)) != 1:
                 errors.append("hid_desc.c: mouse report descriptor must appear exactly once")
+        get_desc_body = _c_function_body(hid_code, "get_hid_report_desc")
+        if get_desc_body is None or "MOUSE_DESC_SIZE" not in get_desc_body:
+            errors.append("hid_desc.c: get_hid_report_desc must include the mouse report map")
 
     hid_hdr_path = root / "components" / "hid_desc" / "include" / "hid_desc.h"
     if not hid_hdr_path.is_file():
@@ -567,18 +570,84 @@ def check_mouse_invariants(root, errors):
         if re.search(r"\b(?:report_target(?:\.target)?|target)\s*=\s*TARGET_[A-Z0-9_]+", code):
             errors.append(f"{path}: mouse path must not mutate report target directly")
 
+    for path in (root / "components").rglob("*"):
+        if not path.is_file():
+            continue
+        if path.suffix in (".c", ".h"):
+            code = strip_c(path.read_text(encoding="utf-8"))
+        elif path.name == "CMakeLists.txt":
+            code = path.read_text(encoding="utf-8")
+        else:
+            continue
+        if re.search(r"\bmouse_" r"mode\w*\b", code):
+            errors.append(f"{path}: dedicated mouse mode must not exist")
+        if re.search(r"\bMOUSE_" r"LAYER\b", code):
+            errors.append(f"{path}: dedicated mouse layer must not exist")
+
+    keymap_const_path = root / "components" / "keymap" / "include" / "keymap_const.h"
+    if not keymap_const_path.is_file():
+        errors.append(f"missing {keymap_const_path}")
+    else:
+        keymap_const = strip_c(keymap_const_path.read_text(encoding="utf-8"))
+        if not re.search(r"#\s*define\s+LAYERS\s+3\b", keymap_const):
+            errors.append("keymap_const.h: LAYERS must be 3")
+        if re.search(r"#\s*define\s+MOUSE_\w+", keymap_const):
+            errors.append("keymap_const.h: no dedicated mouse layer constant allowed")
+
+    keymap_path = root / "components" / "keymap" / "keymap.c"
+    if not keymap_path.is_file():
+        errors.append(f"missing {keymap_path}")
+    else:
+        keymap_raw = keymap_path.read_text(encoding="utf-8")
+        keymap_code = strip_c(keymap_raw)
+        names_match = re.search(
+            r"\bdefault_layout_names\s*(?:\[[^\]]*\])+\s*=\s*\{([^}]*)\}", keymap_raw
+        )
+        if not names_match:
+            errors.append("keymap.c: missing default_layout_names initializer")
+        else:
+            names = re.findall(r'"([^"]*)"', names_match.group(1))
+            if names != ["Layer 0", "Layer 1", "Layer 2"]:
+                errors.append(
+                    f"keymap.c: default layout names must be exactly Layer 0/1/2 (found {names})"
+                )
+        if re.search(r"\bTG\s*\(", keymap_code):
+            errors.append("keymap.c: default keymap must not toggle a dedicated mouse layer")
+
+    layout_store_path = root / "components" / "keymap" / "layout_store.c"
+    if not layout_store_path.is_file():
+        errors.append(f"missing {layout_store_path}")
+    else:
+        layout_store = strip_c(layout_store_path.read_text(encoding="utf-8"))
+        if re.search(r"\bnvs_append_\w+\b", layout_store) or re.search(
+            r"\bdup_layer_name\b", layout_store
+        ):
+            errors.append("layout_store.c: append-layer migration must be removed")
+        read_cfg_body = _c_function_body(layout_store, "nvs_read_keymap_cfg")
+        if read_cfg_body is None or not re.search(r"\blayers\s*>\s*LAYERS\b", read_cfg_body):
+            errors.append("layout_store.c: stored layouts above LAYERS must fall back to defaults")
+
     action_path = root / "components" / "tmk_core" / "common" / "action.c"
     if not action_path.is_file():
         errors.append(f"missing {action_path}")
     else:
         action_code = strip_c(action_path.read_text(encoding="utf-8"))
-        guard_count = len(
-            re.findall(r"\bmouse_mode_active\s*\(\s*layer_state\s*,\s*default_layer_state\s*\)", action_code)
-        )
-        if guard_count != 3:
-            errors.append(
-                "action.c: all three mouse-key guards must use mouse_mode_active(layer_state, default_layer_state)"
-            )
+        if re.search(r"\bmouse_" r"mode\w*\b", action_code):
+            errors.append("action.c: mouse keys must not be gated by a mouse mode")
+        if not re.search(
+            r"\bcase\s+ACT_MOUSEKEY\s*:\s*if\s*\(\s*event\.pressed\s*\)", action_code
+        ):
+            errors.append("action.c: ACT_MOUSEKEY must execute without a mode guard")
+        register_body = _c_function_body(action_code, "register_code")
+        if register_body is None or not re.search(
+            r"\bIS_MOUSEKEY\s*\(\s*code\s*\)\s*\{\s*mousekey_on\s*\(\s*code\s*\)", register_body
+        ):
+            errors.append("action.c: register_code mouse path must execute without a mode guard")
+        unregister_body = _c_function_body(action_code, "unregister_code")
+        if unregister_body is None or not re.search(
+            r"\bIS_MOUSEKEY\s*\(\s*code\s*\)\s*\{\s*mousekey_off\s*\(\s*code\s*\)", unregister_body
+        ):
+            errors.append("action.c: unregister_code mouse path must execute without a mode guard")
         clear_body = _c_function_body(action_code, "clear_keyboard_but_mods_and_keys")
         if clear_body is None or "mousekey_reset();" not in clear_body:
             errors.append("action.c: layer clear must call atomic mousekey_reset()")
@@ -613,6 +682,9 @@ def check_mouse_invariants(root, errors):
                 "ble_hid_lock()",
                 "is_ble_ready()",
                 "ble_hid_unlock()",
+                "BLE_MOUSE_MAP_INDEX",
+                "REPORT_ID_MOUSE",
+                "esp_hidd_dev_input_set",
             ):
                 if needed not in mouse_handler_body:
                     errors.append(f"ble_events.c: mouse_event_handler must check {needed}")
@@ -666,6 +738,28 @@ def check_mouse_invariants(root, errors):
         errors.append(f"missing {ble_device_path}")
     else:
         ble_device_code = strip_c(ble_device_path.read_text(encoding="utf-8"))
+        if not re.search(r"#\s*define\s+REPORT_ID_MOUSE\s+0x2\b", ble_device_code):
+            errors.append("ble_device.c: BLE mouse report ID must remain 2")
+        if not re.search(r"#\s*define\s+BLE_MOUSE_MAP_INDEX\s+2\b", ble_device_code):
+            errors.append("ble_device.c: BLE mouse report map index must remain 2")
+        init_ble_body = _c_function_body(ble_device_code, "init_ble_device")
+        if init_ble_body is None:
+            errors.append("ble_device.c: missing init_ble_device")
+        else:
+            for needed in (
+                "get_hid_report_desc(starts, len, HID_REPORT_DESC_MAX_NUM)",
+                "ble_hid_config.report_maps = &report_maps[0]",
+                "ble_hid_config.report_maps_len = report_num",
+            ):
+                if needed not in init_ble_body:
+                    errors.append(f"ble_device.c: BLE report map setup missing {needed}")
+        send_mouse_body = _c_function_body(ble_device_code, "ble_hid_send_mouse_report")
+        if send_mouse_body is None:
+            errors.append("ble_device.c: missing ble_hid_send_mouse_report")
+        else:
+            for needed in ("BLE_MOUSE_MAP_INDEX", "REPORT_ID_MOUSE", "esp_hidd_dev_input_set"):
+                if needed not in send_mouse_body:
+                    errors.append(f"ble_device.c: mouse send missing {needed}")
         _require_call_order(
             "ble_device.c", ble_device_code, "deinit_ble_device",
             ["ble_hid_begin_deinit", "keyboard_mouse_release_locked", "esp_hidd_dev_deinit"],

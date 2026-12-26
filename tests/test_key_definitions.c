@@ -87,10 +87,10 @@ static void test_existing_and_layer_names(void)
     CHECK(parsed == KC_A);
 
     char full[32];
-    CHECK(get_full_key_name(TG(MOUSE_LAYER), full, sizeof(full)) == ESP_OK);
-    CHECK(strcmp(full, "TG 3") == 0);
+    CHECK(get_full_key_name(TG(2), full, sizeof(full)) == ESP_OK);
+    CHECK(strcmp(full, "TG 2") == 0);
     CHECK(parse_full_key_name(full, &parsed) == ESP_OK);
-    CHECK(parsed == (uint16_t)TG(3));
+    CHECK(parsed == (uint16_t)TG(2));
     CHECK(get_max_basic_key_code() == 256);
 }
 

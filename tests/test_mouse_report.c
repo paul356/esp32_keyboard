@@ -2,6 +2,7 @@
 #include <stdint.h>
 
 #include "mouse_report.h"
+#include "report.h"
 
 static int failures;
 
@@ -57,8 +58,15 @@ static void test_pack(void)
     }
 }
 
+static void test_report_id(void)
+{
+    CHECK(REPORT_ID_KEYBOARD == 1);
+    CHECK(REPORT_ID_MOUSE == 2);
+}
+
 int main(void)
 {
+    test_report_id();
     test_clamp();
     test_pack();
     if (failures) {

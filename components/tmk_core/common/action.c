@@ -18,8 +18,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "keycode.h"
 #include "keyboard.h"
 #include "mousekey.h"
-#include "mouse_mode.h"
-#include "keymap_const.h"
 #include "command.h"
 #include "led.h"
 #include "action_layer.h"
@@ -403,9 +401,6 @@ void process_action(keyrecord_t *record, action_t action) {
 #ifdef MOUSEKEY_ENABLE
         /* Mouse key */
         case ACT_MOUSEKEY:
-            if (!mouse_mode_active(layer_state, default_layer_state)) {
-                break;
-            }
             if (event.pressed) {
                 mousekey_on(action.key.code);
                 switch (action.key.code) {
@@ -831,9 +826,6 @@ void register_code(uint8_t code) {
 #ifdef MOUSEKEY_ENABLE
     else if
         IS_MOUSEKEY(code) {
-            if (!mouse_mode_active(layer_state, default_layer_state)) {
-                return;
-            }
             mousekey_on(code);
             mousekey_send();
         }
@@ -898,9 +890,6 @@ void unregister_code(uint8_t code) {
 #ifdef MOUSEKEY_ENABLE
     else if
         IS_MOUSEKEY(code) {
-            if (!mouse_mode_active(layer_state, default_layer_state)) {
-                return;
-            }
             mousekey_off(code);
             mousekey_send();
         }
