@@ -18,7 +18,20 @@
  */
 
 /** @file
- * @brief This file provides BLE custom service for keyboard layout and keycode configuration.
+ * @brief This file provides the BLE custom service (0x181C) for keyboard
+ * layout/keycode configuration, macros and read-only encrypted vault backup.
+ *
+ * Vault backup characteristics are encrypted-link only and expose raw NVS
+ * ciphertext blobs without unlocking or decrypting:
+ * - 0xE103 PASSWORD_BACKUP_INDEX_CHAR_UUID (read): 13-byte little-endian
+ *   bitmask for record IDs 1..99 (bit id-1); all zero if uninitialized/empty.
+ * - 0xE102 PASSWORD_BACKUP_SELECT_CHAR_UUID (write): 4 bytes
+ *   [selector, offset_lo, offset_hi, 0]; selector 0 = metadata blob,
+ *   1..99 = record blob; absolute offset into that blob.
+ * - 0xE101 PASSWORD_BACKUP_DATA_CHAR_UUID (read): next chunk of the selected
+ *   blob from the selected offset. Reads do not auto-advance; write a new
+ *   SELECT with the next offset before each DATA read. Reads with a non-zero
+ *   ATT offset return empty. Invalid selectors/offsets clear the selection.
  */
 #ifndef _LAYOUT_SERVICE_H_
 #define _LAYOUT_SERVICE_H_
@@ -57,6 +70,9 @@ extern "C" {
 #define MACRO_CHAR_UUID          0xE002  // Macro characteristic UUID (read-only)
 #define MACRO_OFFSET_CHAR_UUID   0xE003  // Macro offset characteristic UUID (write-only)
 #define MACRO_UPDATE_CHAR_UUID   0xE004  // Macro update characteristic UUID (write-only)
+#define PASSWORD_BACKUP_DATA_CHAR_UUID   0xE101  // Raw vault blob chunk (read-only)
+#define PASSWORD_BACKUP_SELECT_CHAR_UUID 0xE102  // Raw vault blob selector/offset (write-only)
+#define PASSWORD_BACKUP_INDEX_CHAR_UUID  0xE103  // Vault record index bitmask (read-only)
 
 /**
  * @brief Initialize the layout service

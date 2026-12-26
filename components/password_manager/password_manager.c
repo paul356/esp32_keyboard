@@ -357,6 +357,27 @@ pm_status_t password_manager_delete(uint8_t id)
     return pm_vault_delete(&s_vault, id);
 }
 
+pm_status_t password_manager_backup_index(uint8_t out[PM_BACKUP_INDEX_LEN])
+{
+    ensure_initialized();
+    return pm_vault_backup_index(&s_vault, out);
+}
+
+pm_status_t password_manager_backup_select(pm_backup_session_t *session,
+                                           uint8_t selector, uint16_t offset)
+{
+    ensure_initialized();
+    return pm_backup_select(&s_vault, session, selector, offset);
+}
+
+pm_status_t password_manager_backup_read_chunk(const pm_backup_session_t *session,
+                                               size_t max_chunk,
+                                               uint8_t *out, size_t out_cap,
+                                               size_t *out_len)
+{
+    return pm_backup_read_chunk(session, max_chunk, out, out_cap, out_len);
+}
+
 bool password_manager_generate_password(char *out, size_t out_size, size_t length,
                                         uint8_t enabled_mask)
 {
