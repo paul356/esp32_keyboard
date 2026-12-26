@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "password_vault.h"
+#include "password_backup.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,6 +48,15 @@ pm_status_t password_manager_get_name(uint8_t id, char *out, size_t out_cap, siz
 /* Password decryption and deletion require an unlocked vault. */
 pm_status_t password_manager_get_password(uint8_t id, char *out, size_t out_cap, size_t *out_len);
 pm_status_t password_manager_delete(uint8_t id);
+
+/* Read-only encrypted vault backup: raw NVS blobs only, no unlock/decrypt. */
+pm_status_t password_manager_backup_index(uint8_t out[PM_BACKUP_INDEX_LEN]);
+pm_status_t password_manager_backup_select(pm_backup_session_t *session,
+                                           uint8_t selector, uint16_t offset);
+pm_status_t password_manager_backup_read_chunk(const pm_backup_session_t *session,
+                                               size_t max_chunk,
+                                               uint8_t *out, size_t out_cap,
+                                               size_t *out_len);
 
 /* Generate a strong random password using only the character sets enabled in
  * enabled_mask (PM_CHARSET_*); every enabled set appears at least once. */

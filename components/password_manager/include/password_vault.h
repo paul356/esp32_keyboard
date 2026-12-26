@@ -22,6 +22,7 @@ extern "C" {
 #define PM_NVS_NAMESPACE        "pwvault"
 #define PM_META_NVS_KEY         "meta"
 #define PM_RECORD_KEY_SIZE      4u /* "rNN" + NUL */
+#define PM_BACKUP_INDEX_LEN     13u /* 104 bits: IDs 1..99, bit id-1 */
 
 typedef struct {
     void *ctx;
@@ -121,6 +122,17 @@ pm_status_t pm_vault_decrypt(pm_vault_t *vault, uint8_t id,
                              size_t *password_len_out);
 
 pm_status_t pm_vault_delete(pm_vault_t *vault, uint8_t id);
+
+/* Read-only raw vault backup helpers. These only read and structurally
+ * validate existing NVS blobs; they never decrypt, derive keys, unlock or
+ * change lockout state. Provided output buffers (non-NULL) are wiped on
+ * failure. */
+pm_status_t pm_vault_backup_index(pm_vault_t *vault,
+                                  uint8_t out[PM_BACKUP_INDEX_LEN]);
+pm_status_t pm_vault_read_raw_meta(pm_vault_t *vault,
+                                   uint8_t *out, size_t out_cap, size_t *out_len);
+pm_status_t pm_vault_read_raw_record(pm_vault_t *vault, uint8_t id,
+                                     uint8_t *out, size_t out_cap, size_t *out_len);
 
 #ifdef __cplusplus
 }

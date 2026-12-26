@@ -68,7 +68,7 @@ TEST_BINS = test_ble_recovery_policy test_boot_gate_policy test_report_target_po
             test_ble_report_map test_ble_events_routing test_ble_hid_security test_ble_hid_security_link \
             test_password_layout \
             test_mouse_report test_mousekey test_mouse_routing test_key_definitions test_mouse_actions \
-            test_password_manager test_password_setup_policy \
+            test_password_manager test_password_backup test_password_setup_policy \
             test_password_picker_policy test_function_key test_menu_state_timeout
 MBEDTLS_HOST_OK := $(and $(MBEDTLS_HOST_DIR),$(wildcard $(MBEDTLS_HOST_DIR)/include/mbedtls/gcm.h),$(wildcard $(MBEDTLS_HOST_DIR)/library/gcm.c))
 ifeq ($(MBEDTLS_HOST_OK),)
@@ -218,6 +218,14 @@ test_password_manager: test_password_manager.c $(PASSWORD_POLICY_SRC) $(PASSWORD
 	$(CC) $(CFLAGS) $(PASSWORD_INCLUDES) $(PASSWORD_POLICY_SRC) $(PASSWORD_VAULT_SRC) \
 		test_password_manager.c -o $@
 
+test_password_backup: test_password_backup.c $(PASSWORD_POLICY_SRC) $(PASSWORD_VAULT_SRC) \
+                     ../components/password_manager/password_backup.c \
+                     ../components/password_manager/include/password_backup.h \
+                     ../components/password_manager/include/password_policy.h \
+                     ../components/password_manager/include/password_vault.h
+	$(CC) $(CFLAGS) $(PASSWORD_INCLUDES) $(PASSWORD_POLICY_SRC) $(PASSWORD_VAULT_SRC) \
+		../components/password_manager/password_backup.c test_password_backup.c -o $@
+
 test_password_setup_policy: test_password_setup_policy.c $(PASSWORD_SETUP_POLICY_SRC) \
                             ../components/password_manager/include/password_setup_policy.h \
                             ../components/password_manager/include/password_policy.h
@@ -246,6 +254,7 @@ test: $(TEST_BINS) check
 	./test_key_definitions
 	./test_mouse_actions
 	./test_password_manager
+	./test_password_backup
 	./test_password_setup_policy
 	./test_password_picker_policy
 	./test_function_key

@@ -851,6 +851,81 @@ def check_mouse_invariants(root, errors):
                 errors.append(f"{path}: ble_post_mouse_event must only be used by the guarded BLE mouse path")
 
 
+def _char_registration_ok(code, uuid_name, perm, prop):
+    for match in re.finditer(re.escape(uuid_name), code):
+        window = code[match.end():match.end() + 600]
+        if "esp_ble_gatts_add_char(" in window and perm in window and prop in window:
+            return True
+    return False
+
+
+def check_password_backup_invariants(root, errors):
+    header_path = root / "components" / "ble" / "private_include" / "layout_service.h"
+    service_path = root / "components" / "ble" / "layout_service.c"
+    backup_path = root / "components" / "password_manager" / "password_backup.c"
+    vault_path = root / "components" / "password_manager" / "password_vault.c"
+    if not header_path.is_file() or not service_path.is_file():
+        errors.append("missing BLE layout service files")
+        return
+    header = strip_c(header_path.read_text(encoding="utf-8"))
+    service = strip_c(service_path.read_text(encoding="utf-8"))
+    expected_uuids = {
+        "PASSWORD_BACKUP_DATA_CHAR_UUID": "0xE101",
+        "PASSWORD_BACKUP_SELECT_CHAR_UUID": "0xE102",
+        "PASSWORD_BACKUP_INDEX_CHAR_UUID": "0xE103",
+    }
+    for name, value in expected_uuids.items():
+        if not re.search(r"#\s*define\s+" + name + r"\s+" + re.escape(value) + r"\b", header):
+            errors.append(f"layout_service.h: missing {name} {value}")
+
+    if not _char_registration_ok(service, "PASSWORD_BACKUP_DATA_CHAR_UUID",
+                                 "ESP_GATT_PERM_READ_ENCRYPTED",
+                                 "ESP_GATT_CHAR_PROP_BIT_READ"):
+        errors.append("layout_service.c: backup data char must use encrypted read-only registration")
+    if not _char_registration_ok(service, "PASSWORD_BACKUP_SELECT_CHAR_UUID",
+                                 "ESP_GATT_PERM_WRITE_ENCRYPTED",
+                                 "ESP_GATT_CHAR_PROP_BIT_WRITE"):
+        errors.append("layout_service.c: backup select char must use encrypted write-only registration")
+    if not _char_registration_ok(service, "PASSWORD_BACKUP_INDEX_CHAR_UUID",
+                                 "ESP_GATT_PERM_READ_ENCRYPTED",
+                                 "ESP_GATT_CHAR_PROP_BIT_READ"):
+        errors.append("layout_service.c: backup index char must use encrypted read-only registration")
+
+    count_match = re.search(r"#\s*define\s+LAYOUT_SERVICE_HANDLE_COUNT\s+(\d+)\b", service)
+    if not count_match or int(count_match.group(1)) < 25:
+        errors.append("layout_service.c: LAYOUT_SERVICE_HANDLE_COUNT must cover all 12 characteristics")
+    if not re.search(r"esp_ble_gatts_create_service\s*\([^;]*LAYOUT_SERVICE_HANDLE_COUNT", service):
+        errors.append("layout_service.c: create_service must use LAYOUT_SERVICE_HANDLE_COUNT")
+
+    for symbol in ("password_manager_backup_index", "password_manager_backup_select",
+                   "password_manager_backup_read_chunk", "pm_backup_parse_select"):
+        if not re.search(r"\b" + symbol + r"\s*\(", service):
+            errors.append(f"layout_service.c: missing {symbol} call")
+    if len(re.findall(r"\bpm_backup_session_init\s*\(", service)) < 3:
+        errors.append("layout_service.c: backup selection must be cleared on select/cleanup")
+
+    vault = strip_c(vault_path.read_text(encoding="utf-8"))
+    functions = _extract_functions(vault)
+    forbidden_vault = re.compile(
+        r"\b(?:pm_vault_unlock|vault_key|unlocked|aes_gcm_encrypt|aes_gcm_decrypt|"
+        r"pbkdf2_sha256|kv_write|kv_erase|random_bytes)\b"
+    )
+    for func in ("pm_vault_backup_index", "pm_vault_read_raw_meta", "pm_vault_read_raw_record"):
+        body = functions.get(func)
+        if body is None:
+            errors.append(f"password_vault.c: missing {func}")
+        elif forbidden_vault.search(body):
+            errors.append(f"password_vault.c: {func} must not unlock, decrypt or write storage")
+
+    if backup_path.is_file():
+        backup_code = strip_c(backup_path.read_text(encoding="utf-8"))
+        if re.search(r"\b(?:kv_write|kv_erase|pm_vault_unlock|aes_gcm_decrypt|"
+                     r"pbkdf2_sha256|vault_key|unlocked)\b", backup_code):
+            errors.append("password_backup.c: backup model must be read-only and crypto-free")
+    else:
+        errors.append("missing password_backup.c")
+
+
 def main():
     root = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
         pathlib.Path(__file__).resolve().parent.parent
@@ -893,6 +968,7 @@ def main():
 
     check_boot_gate_wiring(root, errors)
     check_mouse_invariants(root, errors)
+    check_password_backup_invariants(root, errors)
 
     if errors:
         for error in errors:
@@ -903,7 +979,8 @@ def main():
         "Static checks passed: no update_report_target references; "
         "GAP/GATTS callback registration and advertising start call sites are unique; "
         "USB boot gating and deferred-init wiring invariants hold; "
-        "mouse report ID/descriptor and mouse-path routing invariants hold"
+        "mouse report ID/descriptor and mouse-path routing invariants hold; "
+        "encrypted vault backup GATT/read-only invariants hold"
     )
     return 0
 

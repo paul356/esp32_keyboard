@@ -590,3 +590,151 @@ pm_status_t pm_vault_delete(pm_vault_t *vault, uint8_t id)
     }
     return PM_OK;
 }
+
+static void pm_zero_out(uint8_t *out, size_t cap)
+{
+    if (out && cap > 0) {
+        pm_secure_zero(out, cap);
+    }
+}
+
+pm_status_t pm_vault_read_raw_meta(pm_vault_t *vault,
+                                   uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (!vault || !out || !out_len) {
+        pm_zero_out(out, out_cap);
+        return PM_ERR_INVALID_ARG;
+    }
+
+    uint8_t blob[PM_META_BLOB_LEN];
+    size_t len = 0;
+    int r = vault->ops.kv_read(vault->ops.ctx, PM_META_NVS_KEY,
+                               blob, sizeof(blob), &len);
+    if (r == 1) {
+        pm_zero_out(out, out_cap);
+        return PM_ERR_NOT_INITIALIZED;
+    }
+    if (r < 0) {
+        pm_zero_out(out, out_cap);
+        return PM_ERR_STORAGE;
+    }
+    pm_meta_fields_t fields;
+    memset(&fields, 0, sizeof(fields));
+    pm_status_t st = (len == PM_META_BLOB_LEN)
+                         ? pm_meta_parse_blob(blob, len, &fields)
+                         : PM_ERR_CORRUPT;
+    pm_secure_zero(&fields, sizeof(fields));
+    if (st != PM_OK) {
+        pm_secure_zero(blob, sizeof(blob));
+        pm_zero_out(out, out_cap);
+        return PM_ERR_CORRUPT;
+    }
+    if (out_cap < PM_META_BLOB_LEN) {
+        pm_secure_zero(blob, sizeof(blob));
+        pm_zero_out(out, out_cap);
+        return PM_ERR_BUFFER_TOO_SMALL;
+    }
+    memcpy(out, blob, PM_META_BLOB_LEN);
+    *out_len = PM_META_BLOB_LEN;
+    pm_secure_zero(blob, sizeof(blob));
+    return PM_OK;
+}
+
+pm_status_t pm_vault_read_raw_record(pm_vault_t *vault, uint8_t id,
+                                     uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (!vault || !out || !out_len || !pm_id_is_valid(id)) {
+        pm_zero_out(out, out_cap);
+        return PM_ERR_INVALID_ARG;
+    }
+    char key[PM_RECORD_KEY_SIZE];
+    if (!pm_record_key(id, key)) {
+        pm_zero_out(out, out_cap);
+        return PM_ERR_INVALID_ARG;
+    }
+
+    uint8_t blob[PM_RECORD_BLOB_MAX];
+    memset(blob, 0, sizeof(blob));
+    size_t len = 0;
+    int r = vault->ops.kv_read(vault->ops.ctx, key, blob, sizeof(blob), &len);
+    if (r == 1) {
+        pm_secure_zero(blob, sizeof(blob));
+        pm_zero_out(out, out_cap);
+        return PM_ERR_NOT_FOUND;
+    }
+    if (r < 0) {
+        pm_secure_zero(blob, sizeof(blob));
+        pm_zero_out(out, out_cap);
+        return PM_ERR_STORAGE;
+    }
+    pm_record_info_t info;
+    memset(&info, 0, sizeof(info));
+    pm_status_t st = (len >= PM_RECORD_BLOB_MIN && len <= PM_RECORD_BLOB_MAX)
+                         ? pm_record_parse_blob(blob, len, id, &info)
+                         : PM_ERR_CORRUPT;
+    memset(&info, 0, sizeof(info));
+    if (st != PM_OK) {
+        pm_secure_zero(blob, sizeof(blob));
+        pm_zero_out(out, out_cap);
+        return PM_ERR_CORRUPT;
+    }
+    if (out_cap < len) {
+        pm_secure_zero(blob, sizeof(blob));
+        pm_zero_out(out, out_cap);
+        return PM_ERR_BUFFER_TOO_SMALL;
+    }
+    memcpy(out, blob, len);
+    *out_len = len;
+    pm_secure_zero(blob, sizeof(blob));
+    return PM_OK;
+}
+
+pm_status_t pm_vault_backup_index(pm_vault_t *vault,
+                                  uint8_t out[PM_BACKUP_INDEX_LEN])
+{
+    if (out) {
+        memset(out, 0, PM_BACKUP_INDEX_LEN);
+    }
+    if (!vault || !out) {
+        return PM_ERR_INVALID_ARG;
+    }
+
+    uint8_t meta[PM_META_BLOB_LEN];
+    size_t meta_len = 0;
+    pm_status_t st = pm_vault_read_raw_meta(vault, meta, sizeof(meta), &meta_len);
+    pm_secure_zero(meta, sizeof(meta));
+    if (st == PM_ERR_NOT_INITIALIZED) {
+        return PM_OK;
+    }
+    if (st != PM_OK) {
+        return (st == PM_ERR_STORAGE) ? PM_ERR_STORAGE : PM_ERR_CORRUPT;
+    }
+
+    uint8_t blob[PM_RECORD_BLOB_MAX];
+    for (uint8_t id = PM_ID_MIN; id <= PM_ID_MAX; id++) {
+        char key[PM_RECORD_KEY_SIZE];
+        if (!pm_record_key(id, key)) {
+            continue;
+        }
+        memset(blob, 0, sizeof(blob));
+        size_t len = 0;
+        int r = vault->ops.kv_read(vault->ops.ctx, key, blob, sizeof(blob), &len);
+        if (r == 0 && len >= PM_RECORD_BLOB_MIN && len <= PM_RECORD_BLOB_MAX) {
+            pm_record_info_t info;
+            memset(&info, 0, sizeof(info));
+            if (pm_record_parse_blob(blob, len, id, &info) == PM_OK) {
+                uint8_t bit = (uint8_t)(id - 1u);
+                out[bit / 8u] |= (uint8_t)(1u << (bit % 8u));
+            }
+            memset(&info, 0, sizeof(info));
+        }
+    }
+    pm_secure_zero(blob, sizeof(blob));
+    return PM_OK;
+}
