@@ -464,6 +464,35 @@ static bool password_has_class(const char *pw, size_t len, bool upper, bool lowe
     return upper && lower && digit && symbol;
 }
 
+static bool password_matches_mask(const char *pw, size_t len, uint8_t mask)
+{
+    bool seen[4] = { false, false, false, false };
+    for (size_t i = 0; i < len; i++) {
+        char c = pw[i];
+        size_t group = 4;
+        if (c >= 'A' && c <= 'Z') {
+            group = 0;
+        } else if (c >= 'a' && c <= 'z') {
+            group = 1;
+        } else if (c >= '0' && c <= '9') {
+            group = 2;
+        } else if (c != '\0' &&
+                   strchr("!@#$%^&*()-_=+[]{};:,.?/|~", c) != NULL) {
+            group = 3;
+        }
+        if (group >= 4 || (mask & (1u << group)) == 0u) {
+            return false;
+        }
+        seen[group] = true;
+    }
+    for (size_t g = 0; g < 4; g++) {
+        if ((mask & (1u << g)) != 0u && !seen[g]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool password_only_printable_nonspace(const char *pw, size_t len)
 {
     for (size_t i = 0; i < len; i++) {
@@ -484,7 +513,8 @@ static void test_generation(void)
         char buf[PM_GEN_MAX_LEN + 4];
         memset(buf, 0xAA, sizeof(buf));
         size_t len = lengths[i];
-        CHECK(pm_generate_password(buf, len + 1u, len, fake_random, &env) == PM_OK);
+        CHECK(pm_generate_password(buf, len + 1u, len, PM_CHARSET_ALL,
+                                   fake_random, &env) == PM_OK);
         CHECK(strlen(buf) == len);
         CHECK(buf[len] == '\0');
         CHECK(buf[len + 1u] == (char)0xAA);
@@ -495,36 +525,184 @@ static void test_generation(void)
     char first[PM_GEN_DEFAULT_LEN + 1];
     char second[PM_GEN_DEFAULT_LEN + 1];
     env_reset(&env, 0xCAFEBABEu);
-    CHECK(pm_generate_password(first, sizeof(first), PM_GEN_DEFAULT_LEN, fake_random, &env) == PM_OK);
+    CHECK(pm_generate_password(first, sizeof(first), PM_GEN_DEFAULT_LEN,
+                               PM_CHARSET_ALL, fake_random, &env) == PM_OK);
     env_reset(&env, 0xCAFEBABEu);
-    CHECK(pm_generate_password(second, sizeof(second), PM_GEN_DEFAULT_LEN, fake_random, &env) == PM_OK);
+    CHECK(pm_generate_password(second, sizeof(second), PM_GEN_DEFAULT_LEN,
+                               PM_CHARSET_ALL, fake_random, &env) == PM_OK);
     CHECK(strcmp(first, second) == 0);
     env_reset(&env, 0xCAFEBABFu);
-    CHECK(pm_generate_password(second, sizeof(second), PM_GEN_DEFAULT_LEN, fake_random, &env) == PM_OK);
+    CHECK(pm_generate_password(second, sizeof(second), PM_GEN_DEFAULT_LEN,
+                               PM_CHARSET_ALL, fake_random, &env) == PM_OK);
     CHECK(strcmp(first, second) != 0);
 
     char small[PM_GEN_DEFAULT_LEN];
     memset(small, 'S', sizeof(small));
-    CHECK(pm_generate_password(small, sizeof(small), PM_GEN_DEFAULT_LEN, fake_random, &env) ==
+    CHECK(pm_generate_password(small, sizeof(small), PM_GEN_DEFAULT_LEN,
+                               PM_CHARSET_ALL, fake_random, &env) ==
           PM_ERR_BUFFER_TOO_SMALL);
     CHECK(small[0] == '\0');
 
     CHECK(pm_generate_password(second, sizeof(second), PM_GEN_MIN_LEN - 1u,
-                               fake_random, &env) == PM_ERR_INVALID_ARG);
+                               PM_CHARSET_ALL, fake_random, &env) == PM_ERR_INVALID_ARG);
     CHECK(pm_generate_password(second, sizeof(second), PM_GEN_MAX_LEN + 1u,
-                               fake_random, &env) == PM_ERR_INVALID_ARG);
+                               PM_CHARSET_ALL, fake_random, &env) == PM_ERR_INVALID_ARG);
     CHECK(pm_generate_password(NULL, sizeof(second), PM_GEN_DEFAULT_LEN,
-                               fake_random, &env) == PM_ERR_INVALID_ARG);
+                               PM_CHARSET_ALL, fake_random, &env) == PM_ERR_INVALID_ARG);
     CHECK(pm_generate_password(second, sizeof(second), PM_GEN_DEFAULT_LEN,
-                               NULL, &env) == PM_ERR_INVALID_ARG);
+                               PM_CHARSET_ALL, NULL, &env) == PM_ERR_INVALID_ARG);
 
     /* Stuck RNG values must still terminate and produce valid classes. */
-    CHECK(pm_generate_password(first, sizeof(first), PM_GEN_DEFAULT_LEN, stuck_zero_rng, NULL) == PM_OK);
+    CHECK(pm_generate_password(first, sizeof(first), PM_GEN_DEFAULT_LEN,
+                               PM_CHARSET_ALL, stuck_zero_rng, NULL) == PM_OK);
     CHECK(password_has_class(first, PM_GEN_DEFAULT_LEN, false, false, false, false));
-    CHECK(pm_generate_password(first, sizeof(first), PM_GEN_DEFAULT_LEN, stuck_ff_rng, NULL) == PM_OK);
+    CHECK(pm_generate_password(first, sizeof(first), PM_GEN_DEFAULT_LEN,
+                               PM_CHARSET_ALL, stuck_ff_rng, NULL) == PM_OK);
     CHECK(password_has_class(first, PM_GEN_DEFAULT_LEN, false, false, false, false));
 
     printf("PASS password generation classes, bounds and determinism\n");
+}
+
+static void test_generation_charset_masks(void)
+{
+    test_env_t env;
+    char pw[PM_GEN_DEFAULT_LEN + 1];
+
+    /* Every non-empty subset: only selected classes, at least one of each,
+     * fixed 16-character length and NUL termination. */
+    for (uint8_t mask = 1u; mask < 16u; mask++) {
+        for (uint32_t sample = 0; sample < 64u; sample++) {
+            env_reset(&env, 0x9E3779B9u ^ (sample * 2654435761u) ^
+                             ((uint32_t)mask * 40503u));
+            memset(pw, 0x5A, sizeof(pw));
+            CHECK(pm_generate_password(pw, sizeof(pw), PM_GEN_DEFAULT_LEN, mask,
+                                       fake_random, &env) == PM_OK);
+            CHECK(strlen(pw) == PM_GEN_DEFAULT_LEN);
+            CHECK(pw[PM_GEN_DEFAULT_LEN] == '\0');
+            CHECK(password_matches_mask(pw, PM_GEN_DEFAULT_LEN, mask));
+        }
+        /* Stuck RNG fallback must still honor the mask and all enabled groups. */
+        CHECK(pm_generate_password(pw, sizeof(pw), PM_GEN_DEFAULT_LEN, mask,
+                                   stuck_zero_rng, NULL) == PM_OK);
+        CHECK(password_matches_mask(pw, PM_GEN_DEFAULT_LEN, mask));
+        CHECK(pm_generate_password(pw, sizeof(pw), PM_GEN_DEFAULT_LEN, mask,
+                                   stuck_ff_rng, NULL) == PM_OK);
+        CHECK(password_matches_mask(pw, PM_GEN_DEFAULT_LEN, mask));
+    }
+
+    const uint8_t subset_masks[] = {
+        PM_CHARSET_UPPER,
+        PM_CHARSET_LOWER,
+        PM_CHARSET_DIGITS,
+        PM_CHARSET_SYMBOLS,
+        PM_CHARSET_UPPER | PM_CHARSET_DIGITS,
+        PM_CHARSET_LOWER | PM_CHARSET_SYMBOLS,
+        PM_CHARSET_UPPER | PM_CHARSET_LOWER | PM_CHARSET_DIGITS,
+        PM_CHARSET_ALL,
+    };
+    for (size_t i = 0; i < sizeof(subset_masks) / sizeof(subset_masks[0]); i++) {
+        env_reset(&env, 0x13579BDFu + (uint32_t)i);
+        CHECK(pm_generate_password(pw, sizeof(pw), PM_GEN_DEFAULT_LEN,
+                                   subset_masks[i], fake_random, &env) == PM_OK);
+        CHECK(password_matches_mask(pw, PM_GEN_DEFAULT_LEN, subset_masks[i]));
+        CHECK(pm_generate_password(pw, sizeof(pw), PM_GEN_MIN_LEN,
+                                   subset_masks[i], fake_random, &env) == PM_OK);
+        CHECK(strlen(pw) == PM_GEN_MIN_LEN);
+        CHECK(pw[PM_GEN_MIN_LEN] == '\0');
+        CHECK(password_matches_mask(pw, PM_GEN_MIN_LEN, subset_masks[i]));
+    }
+
+    /* Same seed/mask reproduces the same password. */
+    char first[PM_GEN_DEFAULT_LEN + 1];
+    char second[PM_GEN_DEFAULT_LEN + 1];
+    env_reset(&env, 0xCAFEBABEu);
+    CHECK(pm_generate_password(first, sizeof(first), PM_GEN_DEFAULT_LEN,
+                               PM_CHARSET_DIGITS, fake_random, &env) == PM_OK);
+    env_reset(&env, 0xCAFEBABEu);
+    CHECK(pm_generate_password(second, sizeof(second), PM_GEN_DEFAULT_LEN,
+                               PM_CHARSET_DIGITS, fake_random, &env) == PM_OK);
+    CHECK(strcmp(first, second) == 0);
+    CHECK(password_matches_mask(first, PM_GEN_DEFAULT_LEN, PM_CHARSET_DIGITS));
+
+    /* Exact character membership for each single-set mask. */
+    const char *upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const char *lower = "abcdefghijklmnopqrstuvwxyz";
+    const char *digits = "0123456789";
+    const char *symbols = "!@#$%^&*()-_=+[]{};:,.?/|~";
+    const char *sets[] = { upper, lower, digits, symbols };
+    const uint8_t single[] = {
+        PM_CHARSET_UPPER, PM_CHARSET_LOWER, PM_CHARSET_DIGITS, PM_CHARSET_SYMBOLS
+    };
+    for (size_t s = 0; s < 4; s++) {
+        env_reset(&env, 0x2468ACE0u + (uint32_t)s);
+        CHECK(pm_generate_password(pw, sizeof(pw), PM_GEN_DEFAULT_LEN,
+                                   single[s], fake_random, &env) == PM_OK);
+        CHECK(pw[PM_GEN_DEFAULT_LEN] == '\0');
+        for (size_t i = 0; i < PM_GEN_DEFAULT_LEN; i++) {
+            CHECK(pw[i] != '\0' && strchr(sets[s], pw[i]) != NULL);
+        }
+        CHECK(password_matches_mask(pw, PM_GEN_DEFAULT_LEN, single[s]));
+    }
+
+    /* Zero mask and unknown bits are rejected with the output cleared. */
+    char rejected[PM_GEN_MAX_LEN + 4];
+    const uint8_t invalid_masks[] = {
+        0u,
+        (uint8_t)(PM_CHARSET_ALL | 0x10u),
+        (uint8_t)0x80u,
+        (uint8_t)(PM_CHARSET_UPPER | 0x40u),
+    };
+    for (size_t i = 0; i < sizeof(invalid_masks) / sizeof(invalid_masks[0]); i++) {
+        memset(rejected, 'Z', sizeof(rejected));
+        CHECK(pm_generate_password(rejected, sizeof(rejected), PM_GEN_DEFAULT_LEN,
+                                   invalid_masks[i], fake_random, &env) ==
+              PM_ERR_INVALID_ARG);
+        CHECK(rejected[0] == '\0');
+        CHECK(rejected[1] == 'Z');
+    }
+
+    /* Mask argument combines correctly with existing bounds/null checks. */
+    char small[PM_GEN_DEFAULT_LEN];
+    memset(small, 'S', sizeof(small));
+    CHECK(pm_generate_password(small, sizeof(small), PM_GEN_DEFAULT_LEN,
+                               PM_CHARSET_ALL, fake_random, &env) ==
+          PM_ERR_BUFFER_TOO_SMALL);
+    CHECK(small[0] == '\0');
+    memset(rejected, 'Z', sizeof(rejected));
+    CHECK(pm_generate_password(rejected, sizeof(rejected), PM_GEN_DEFAULT_LEN,
+                               PM_CHARSET_ALL, NULL, &env) == PM_ERR_INVALID_ARG);
+    CHECK(rejected[0] == '\0');
+    memset(rejected, 'Z', sizeof(rejected));
+    CHECK(pm_generate_password(rejected, sizeof(rejected), PM_GEN_MIN_LEN - 1u,
+                               PM_CHARSET_ALL, fake_random, &env) ==
+          PM_ERR_INVALID_ARG);
+    CHECK(rejected[0] == '\0');
+    memset(rejected, 'Z', sizeof(rejected));
+    CHECK(pm_generate_password(rejected, sizeof(rejected), PM_GEN_MAX_LEN + 1u,
+                               PM_CHARSET_ALL, fake_random, &env) ==
+          PM_ERR_INVALID_ARG);
+    CHECK(rejected[0] == '\0');
+    CHECK(pm_generate_password(NULL, sizeof(rejected), PM_GEN_DEFAULT_LEN,
+                               PM_CHARSET_ALL, fake_random, &env) ==
+          PM_ERR_INVALID_ARG);
+
+    printf("PASS charset mask generation subsets, exclusions and rejection\n");
+}
+
+static void test_manual_password_rules(void)
+{
+    char pw[PM_PASSWORD_MAX_LEN + 2];
+    CHECK(pm_validate_password("Abcdef1!", 8) == PM_OK);
+    CHECK(pm_validate_password("Manual Pw1!", 11) == PM_ERR_PASSWORD);
+    CHECK(pm_validate_password("Short1!", 7) == PM_ERR_PASSWORD);
+    fill_chars(pw, PM_PASSWORD_MAX_LEN, 'M');
+    CHECK(pm_validate_password(pw, PM_PASSWORD_MAX_LEN) == PM_OK);
+    fill_chars(pw, PM_PASSWORD_MAX_LEN + 1, 'M');
+    CHECK(pm_validate_password(pw, PM_PASSWORD_MAX_LEN + 1) == PM_ERR_PASSWORD);
+    CHECK(pm_validate_local_password("LocalPw1!", 9) == PM_OK);
+    CHECK(pm_validate_local_password("Local Pw1!", 10) == PM_ERR_LOCAL_PASSWORD);
+
+    printf("PASS manual and local password rules unchanged\n");
 }
 
 static void test_id_allocation(void)
@@ -1488,6 +1666,8 @@ int main(void)
 {
     test_validation();
     test_generation();
+    test_generation_charset_masks();
+    test_manual_password_rules();
     test_id_allocation();
     test_record_name_metadata_aad();
     test_meta_and_record_blobs();

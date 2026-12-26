@@ -33,3 +33,15 @@
          : 0u)
 
 #define PW_LIST_VISIBLE_ITEMS PW_LIST_MAX_ROWS_FOR(LCD_HEIGHT)
+
+/* Add Password setup screen: title plus up to four body lines (2x2 charset
+ * grid, action line and status/hint line) fit the 284x76 panel. */
+#define PW_CHOOSE_BODY_LINES        4u
+#define PW_CHOOSE_BODY_MAX_LINES \
+    (((LCD_HEIGHT) > (2u * PW_LIST_CONTAINER_PAD_PX + PW_LIST_TITLE_LINE_PX)) \
+         ? (((LCD_HEIGHT) - 2u * PW_LIST_CONTAINER_PAD_PX - PW_LIST_TITLE_LINE_PX) / \
+            PW_LIST_ROW_LINE_PX) \
+         : 0u)
+#define PW_CHOOSE_REQUIRED_HEIGHT(lines) \
+    (2u * PW_LIST_CONTAINER_PAD_PX + PW_LIST_TITLE_LINE_PX + \
+     (lines) * PW_LIST_ROW_LINE_PX)

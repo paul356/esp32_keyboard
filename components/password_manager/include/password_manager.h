@@ -48,8 +48,10 @@ pm_status_t password_manager_get_name(uint8_t id, char *out, size_t out_cap, siz
 pm_status_t password_manager_get_password(uint8_t id, char *out, size_t out_cap, size_t *out_len);
 pm_status_t password_manager_delete(uint8_t id);
 
-/* Generate a strong random password (character classes guaranteed). */
-bool password_manager_generate_password(char *out, size_t out_size, size_t length);
+/* Generate a strong random password using only the character sets enabled in
+ * enabled_mask (PM_CHARSET_*); every enabled set appears at least once. */
+bool password_manager_generate_password(char *out, size_t out_size, size_t length,
+                                        uint8_t enabled_mask);
 
 /* Validate and queue a decrypted password for typing on the dedicated output
  * worker. Returns PM_OK once accepted (UI should then show "Typing..."), or

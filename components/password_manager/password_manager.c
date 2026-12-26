@@ -357,9 +357,11 @@ pm_status_t password_manager_delete(uint8_t id)
     return pm_vault_delete(&s_vault, id);
 }
 
-bool password_manager_generate_password(char *out, size_t out_size, size_t length)
+bool password_manager_generate_password(char *out, size_t out_size, size_t length,
+                                        uint8_t enabled_mask)
 {
-    return pm_generate_password(out, out_size, length, esp_random_bytes, NULL) == PM_OK;
+    return pm_generate_password(out, out_size, length, enabled_mask,
+                                esp_random_bytes, NULL) == PM_OK;
 }
 
 pm_status_t password_manager_type_password_async(const char *password, size_t password_len)
