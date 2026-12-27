@@ -37,7 +37,7 @@
 // Define BLE default MTU size (23 bytes according to BLE specification)
 #define BLE_DEFAULT_MTU_SIZE 23
 #define BLE_MAX_ATTR_LEN 512 // Maximum attribute length for responses
-// Service handle + 14 characteristics x 2 handles (declaration + value) = 29;
+// Service handle + 13 characteristics x 2 handles (declaration + value) = 27;
 // reserve 32 so all chained add_char calls succeed.
 #define LAYOUT_SERVICE_HANDLE_COUNT 32
 
@@ -98,7 +98,6 @@ static uint16_t macro_update_char_handle = 0;
 // Read-only encrypted vault backup characteristic handles
 static uint16_t password_backup_data_char_handle = 0;
 static uint16_t password_backup_select_char_handle = 0;
-static uint16_t password_backup_index_char_handle = 0;
 // Authenticated encrypted vault management characteristic handles
 static uint16_t password_admin_command_char_handle = 0;
 static uint16_t password_admin_result_char_handle = 0;
@@ -264,7 +263,7 @@ static void cleanup_connection_data(connection_context_t* ctx) {
     ctx->macro_query_offset = 0;
     memset(ctx->macro_id, 0, sizeof(ctx->macro_id));
     ctx->mtu_size = BLE_DEFAULT_MTU_SIZE;
-    pm_backup_session_init(&ctx->backup_session);
+    pm_backup_session_clear(&ctx->backup_session);
 }
 
 static esp_err_t layout_post_update_event(uint8_t* json_data, size_t data_len)
@@ -622,24 +621,6 @@ void layout_service_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatt
                 password_backup_select_char_handle = param->add_char.attr_handle;
                 ESP_LOGI(TAG, "Password backup select characteristic added, handle: %d", password_backup_select_char_handle);
 
-                // Add encrypted vault backup index characteristic (read-only)
-                esp_bt_uuid_t backup_index_uuid;
-                backup_index_uuid.len = ESP_UUID_LEN_16;
-                backup_index_uuid.uuid.uuid16 = PASSWORD_BACKUP_INDEX_CHAR_UUID;
-                esp_err_t ret = esp_ble_gatts_add_char(layout_service_handle, &backup_index_uuid,
-                                                       ESP_GATT_PERM_READ_ENCRYPTED,
-                                                       ESP_GATT_CHAR_PROP_BIT_READ,
-                                                       NULL, NULL);
-                if (ret != ESP_OK)
-                {
-                    ESP_LOGE(TAG, "Add password backup index characteristic failed: %d", ret);
-                }
-            }
-            else if (param->add_char.char_uuid.uuid.uuid16 == PASSWORD_BACKUP_INDEX_CHAR_UUID)
-            {
-                password_backup_index_char_handle = param->add_char.attr_handle;
-                ESP_LOGI(TAG, "Password backup index characteristic added, handle: %d", password_backup_index_char_handle);
-
                 // Add encrypted vault admin command characteristic (write-only)
                 esp_bt_uuid_t admin_command_uuid;
                 admin_command_uuid.len = ESP_UUID_LEN_16;
@@ -988,41 +969,6 @@ void layout_service_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatt
             ctx->macro_query_data.data_len = 0; // Reset the length
             ctx->macro_query_data.data = NULL; // Free the buffer after sending
         }
-        else if (param->read.handle == password_backup_index_char_handle)
-        {
-            connection_context_t* ctx = get_connection_context(param->read.conn_id);
-            if (!ctx) {
-                ESP_LOGE(TAG, "No connection context found for conn_id %d", param->read.conn_id);
-                esp_ble_gatts_send_response(gatts_if, param->read.conn_id, param->read.trans_id, ESP_GATT_INTERNAL_ERROR, NULL);
-                break;
-            }
-
-            esp_gatt_rsp_t rsp = {0};
-            if (param->read.offset != 0) {
-                rsp.attr_value.len = 0;
-                rsp.attr_value.handle = param->read.handle;
-                rsp.attr_value.offset = param->read.offset;
-                esp_ble_gatts_send_response(gatts_if, param->read.conn_id, param->read.trans_id, ESP_GATT_OK, &rsp);
-                break;
-            }
-
-            uint8_t index_mask[PM_BACKUP_INDEX_LEN];
-            memset(index_mask, 0, sizeof(index_mask));
-            (void)password_manager_backup_index(index_mask);
-
-            rsp.attr_value.len = PM_BACKUP_INDEX_LEN;
-            rsp.attr_value.handle = param->read.handle;
-            rsp.attr_value.offset = 0;
-            memcpy(rsp.attr_value.value, index_mask, PM_BACKUP_INDEX_LEN);
-
-            esp_err_t ret = esp_ble_gatts_send_response(gatts_if, param->read.conn_id,
-                                                        param->read.trans_id, ESP_GATT_OK, &rsp);
-            if (ret != ESP_OK) {
-                ESP_LOGE(TAG, "Send password backup index response failed: %d", ret);
-            }
-            pm_secure_zero(index_mask, sizeof(index_mask));
-            pm_secure_zero(rsp.attr_value.value, sizeof(rsp.attr_value.value));
-        }
         else if (param->read.handle == password_backup_data_char_handle)
         {
             connection_context_t* ctx = get_connection_context(param->read.conn_id);
@@ -1063,8 +1009,8 @@ void layout_service_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatt
             rsp.attr_value.handle = param->read.handle;
             rsp.attr_value.offset = 0;
 
-            ESP_LOGI(TAG, "Password backup data read, conn_id: %d, selector: %u, offset: %u, chunk: %u",
-                     param->read.conn_id, (unsigned)ctx->backup_session.selector,
+            ESP_LOGI(TAG, "Password backup data read, conn_id: %d, kind: %u, offset: %u, chunk: %u",
+                     param->read.conn_id, (unsigned)ctx->backup_session.kind,
                      (unsigned)ctx->backup_session.offset, (unsigned)chunk_len);
 
             esp_err_t ret = esp_ble_gatts_send_response(gatts_if, param->read.conn_id,
@@ -1362,24 +1308,29 @@ void layout_service_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatt
                     break;
                 }
 
-                // Fail closed: always drop the previous selection before parsing.
-                pm_backup_session_init(&ctx->backup_session);
-                uint8_t selector = 0;
-                uint16_t offset = 0;
+                // Fail closed: always drop/free the previous selection before parsing.
+                pm_backup_session_clear(&ctx->backup_session);
+                pm_backup_select_t selection;
+                memset(&selection, 0, sizeof(selection));
                 pm_status_t st = pm_backup_parse_select(param->write.value, param->write.len,
-                                                        &selector, &offset);
+                                                        &selection);
                 if (st == PM_OK) {
-                    st = password_manager_backup_select(&ctx->backup_session, selector, offset);
+                    st = password_manager_backup_select(&ctx->backup_session,
+                                                        selection.kind, selection.offset,
+                                                        selection.name, selection.name_len);
                 }
+                pm_secure_zero(&selection, sizeof(selection));
                 if (st != PM_OK) {
-                    pm_backup_session_init(&ctx->backup_session);
+                    pm_backup_session_clear(&ctx->backup_session);
                     ESP_LOGW(TAG, "Invalid password backup select, conn_id: %d, len: %d, status: %d",
                              param->write.conn_id, param->write.len, (int)st);
                 } else {
-                    ESP_LOGI(TAG, "Password backup select, conn_id: %d, selector: %u, offset: %u",
-                             param->write.conn_id, (unsigned)selector, (unsigned)offset);
+                    ESP_LOGI(TAG, "Password backup select, conn_id: %d, kind: %u, offset: %u",
+                             param->write.conn_id,
+                             (unsigned)ctx->backup_session.kind,
+                             (unsigned)ctx->backup_session.offset);
                 }
-                // Standard response below sends ESP_GATT_OK when needed; selector
+                // Standard response below sends ESP_GATT_OK when needed; select
                 // writes always complete so the client never hangs.
             }
             else if (param->write.handle == password_admin_command_char_handle)
@@ -1398,7 +1349,6 @@ void layout_service_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatt
             // just ignore it or respond with an error if response is needed
             else if (param->write.handle == layout_char_handle || param->write.handle == keycode_char_handle || param->write.handle == macro_char_handle
                      || param->write.handle == password_backup_data_char_handle
-                     || param->write.handle == password_backup_index_char_handle
                      || param->write.handle == password_admin_result_char_handle)
             {
                 ESP_LOGW(TAG, "Attempt to write to read-only characteristic: %d", param->write.handle);
@@ -1473,10 +1423,10 @@ void layout_service_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatt
             }
             else if (param->write.handle == password_backup_select_char_handle)
             {
-                // Prepared writes are not supported for selector; clear selection.
+                // Prepared writes are not supported for select; clear selection.
                 connection_context_t* ctx = get_connection_context(param->write.conn_id);
                 if (ctx) {
-                    pm_backup_session_init(&ctx->backup_session);
+                    pm_backup_session_clear(&ctx->backup_session);
                 }
                 esp_ble_gatts_send_response(gatts_if, param->write.conn_id, param->write.trans_id,
                                             ESP_GATT_WRITE_NOT_PERMIT, NULL);
@@ -1621,8 +1571,10 @@ void layout_service_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatt
 
 esp_err_t layout_service_init(void)
 {
-    // Initialize connection contexts array
+    // Initialize connection contexts array; release anything owned if the
+    // service is initialized again after connections were used.
     for (int i = 0; i < MAX_CONCURRENT_CONNECTIONS; i++) {
+        cleanup_connection_data(&connection_contexts[i]);
         connection_contexts[i].in_use = false;
         connection_contexts[i].conn_id = 0;
         connection_contexts[i].mtu_size = BLE_DEFAULT_MTU_SIZE;

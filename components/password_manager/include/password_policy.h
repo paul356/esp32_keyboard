@@ -22,8 +22,6 @@ extern "C" {
 #define PM_PASSWORD_MAX_LEN   64u
 #define PM_LOCAL_MIN_LEN      8u
 #define PM_LOCAL_MAX_LEN      64u
-#define PM_ID_MIN             1u
-#define PM_ID_MAX             99u
 #define PM_GEN_DEFAULT_LEN    16u
 #define PM_GEN_MIN_LEN        8u
 #define PM_GEN_MAX_LEN        64u
@@ -50,7 +48,7 @@ extern "C" {
 #define PM_RECORD_MAGIC_0       'P'
 #define PM_RECORD_MAGIC_1       'R'
 #define PM_META_FORMAT_VERSION   1u
-#define PM_RECORD_FORMAT_VERSION 2u
+#define PM_RECORD_FORMAT_VERSION 3u
 
 /* Metadata blob layout:
  * [0..1] magic "PM", [2] version, [3] reserved (0),
@@ -64,15 +62,16 @@ extern "C" {
 #define PM_META_TAG_OFFSET     (PM_META_KEY_OFFSET + PM_KEY_LEN)
 #define PM_META_BLOB_LEN       (PM_META_TAG_OFFSET + PM_TAG_LEN)
 
-/* Record blob layout (v2), names are plaintext metadata, passwords are secret:
- * [0..1] magic "PR", [2] version, [3] record id, [4] name length,
- * [5..5+name_len-1] plaintext name metadata,
- * [5+name_len..+11] unique random nonce,
+/* Record blob layout (v3), names are plaintext metadata, passwords are secret:
+ * [0..1] magic "PR", [2] version = 3, [3] name length,
+ * [4..4+name_len-1] plaintext name metadata,
+ * [4+name_len..+11] unique random nonce,
  * then AES-256-GCM ciphertext of only the password bytes, tag at end.
- * The entire header [0 .. 5+name_len-1] (magic/version/id/name length/name)
+ * The entire header [0 .. 4+name_len-1] (magic/version/name length/name)
  * is used as AES-GCM AAD so tampering with record metadata fails decrypt.
+ * There is no numeric record ID byte; record identity is its plaintext name.
  */
-#define PM_RECORD_HEADER_FIXED_LEN 5u
+#define PM_RECORD_HEADER_FIXED_LEN 4u
 #define PM_RECORD_NAME_OFFSET      PM_RECORD_HEADER_FIXED_LEN
 #define PM_RECORD_AAD_MAX_LEN      (PM_RECORD_HEADER_FIXED_LEN + PM_NAME_MAX_LEN)
 #define PM_RECORD_HEADER_LEN(name_len) (PM_RECORD_HEADER_FIXED_LEN + (name_len))
@@ -137,7 +136,6 @@ typedef struct {
 } pm_meta_fields_t;
 
 typedef struct {
-    uint8_t id;
     char name[PM_NAME_MAX_LEN + 1];
     size_t name_len;
     size_t header_len;
@@ -158,7 +156,6 @@ void pm_secure_zero(void *buf, size_t len);
 
 bool pm_is_printable_ascii(uint8_t c);
 bool pm_is_printable_nonspace(uint8_t c);
-bool pm_id_is_valid(uint8_t id);
 
 /* Names: leading/trailing ASCII spaces (0x20) are trimmed; internal spaces are
  * allowed; the trimmed name must be 1..15 printable ASCII bytes. */
@@ -171,6 +168,10 @@ bool pm_name_is_reserved(const char *name, size_t len);
  * significant. Both arguments are already trimmed by callers. */
 bool pm_name_canonical_equal(const char *a, size_t a_len,
                              const char *b, size_t b_len);
+/* Deterministic ordering of trimmed names: ASCII A-Z folded to a-z, byte
+ * comparison, shorter prefix first. Returns <0, 0 or >0. */
+int pm_name_canonical_compare(const char *a, size_t a_len,
+                              const char *b, size_t b_len);
 pm_status_t pm_validate_password(const char *password, size_t len);
 pm_status_t pm_validate_local_password(const char *password, size_t len);
 
@@ -183,24 +184,20 @@ pm_status_t pm_generate_password(char *out, size_t out_size, size_t length,
                                  uint8_t enabled_mask,
                                  pm_random_fn rng, void *rng_ctx);
 
-/* Lowest free ID in 1..99. presence is indexed by ID and has PM_ID_MAX+1 entries. */
-pm_status_t pm_find_free_id(const uint8_t *presence, size_t presence_len, uint8_t *out_id);
-
 /* Metadata blob codec. */
 void pm_meta_build_blob(const pm_meta_fields_t *fields, uint8_t out[PM_META_BLOB_LEN]);
 pm_status_t pm_meta_parse_blob(const uint8_t *blob, size_t len, pm_meta_fields_t *out);
 void pm_meta_make_aad(const pm_meta_fields_t *fields, uint8_t out[PM_META_HEADER_LEN]);
 
-/* Record blob codec. Name/id/version are authenticated as GCM AAD. */
-pm_status_t pm_record_make_aad(uint8_t id, const char *name, size_t name_len,
+/* Record blob codec. Name/version are authenticated as GCM AAD. */
+pm_status_t pm_record_make_aad(const char *name, size_t name_len,
                                uint8_t out[PM_RECORD_AAD_MAX_LEN], size_t *out_len);
-pm_status_t pm_record_build_blob(uint8_t id,
-                                 const char *name, size_t name_len,
+pm_status_t pm_record_build_blob(const char *name, size_t name_len,
                                  const uint8_t nonce[PM_NONCE_LEN],
                                  const uint8_t *ciphertext, size_t ciphertext_len,
                                  const uint8_t tag[PM_TAG_LEN],
                                  uint8_t *out_blob, size_t out_cap, size_t *out_len);
-pm_status_t pm_record_parse_blob(const uint8_t *blob, size_t len, uint8_t expected_id,
+pm_status_t pm_record_parse_blob(const uint8_t *blob, size_t len,
                                  pm_record_info_t *out);
 
 /* Async output job state, owned password buffer and result propagation (pure).

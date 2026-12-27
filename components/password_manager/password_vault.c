@@ -6,14 +6,16 @@
  * Name-keyed physical storage:
  *   - metadata blob: NVS key "meta" (reserved, case-insensitive)
  *   - record blob:   NVS key == trimmed plaintext record name (1..15 bytes)
- * Records whose stored blob name does not exactly equal the NVS key are
- * ignored; this excludes legacy rNN records (no migration) while still
- * supporting a legitimate name such as "r01". The numeric header ID is only
- * metadata used by on-device menus and baseline backup selector mapping.
+ * Records are structurally valid v3 blobs whose stored trimmed name exactly
+ * equals the NVS key. Legacy rNN/v2 blobs are ignored (no migration) while a
+ * legitimate name such as "r01" still works. Ambiguous canonical names or
+ * valid-looking v3 blobs stored under a mismatched/malformed key fail closed.
+ * There are no numeric record IDs anywhere.
  */
 
 #include "password_vault.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static void pm_zero_output(char *out, size_t cap)
@@ -38,7 +40,7 @@ static bool pm_vault_ops_valid(const pm_vault_ops_t *ops)
            ops->kv_iterate;
 }
 
-static pm_status_t pm_vault_require_unique_ids(pm_vault_t *vault);
+static pm_status_t pm_vault_require_integrity(pm_vault_t *vault);
 
 pm_status_t pm_vault_init(pm_vault_t *vault, const pm_vault_ops_t *ops)
 {
@@ -132,7 +134,7 @@ pm_status_t pm_vault_setup(pm_vault_t *vault,
     if (initialized) {
         return PM_ERR_ALREADY_INITIALIZED;
     }
-    st = pm_vault_require_unique_ids(vault);
+    st = pm_vault_require_integrity(vault);
     if (st != PM_OK) {
         return st;
     }
@@ -176,7 +178,7 @@ pm_status_t pm_vault_setup(pm_vault_t *vault,
     rc = vault->ops.kv_write(vault->ops.ctx, PM_META_NVS_KEY, blob, sizeof(blob));
     if (rc != 0) {
         pm_secure_zero(blob, sizeof(blob));
-        st = PM_ERR_STORAGE;
+        st = (rc == PM_KV_ERR_FULL) ? PM_ERR_FULL : PM_ERR_STORAGE;
         goto cleanup;
     }
     pm_secure_zero(blob, sizeof(blob));
@@ -347,24 +349,53 @@ uint32_t pm_vault_lockout_remaining_s(pm_vault_t *vault)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Name-keyed record enumeration                                             */
+/* Name-keyed record enumeration and integrity                               */
 /* ------------------------------------------------------------------------- */
 
-typedef int (*pm_record_visit_fn)(void *cb_ctx,
-                                  const char *key, size_t key_len,
-                                  const pm_record_info_t *info,
-                                  const uint8_t *blob, size_t blob_len);
+static void pm_free_entries(pm_entry_t *entries, size_t count)
+{
+    if (!entries) {
+        return;
+    }
+    if (count > 0) {
+        pm_secure_zero(entries, count * sizeof(*entries));
+    }
+    free(entries);
+}
+
+static int pm_entry_compare(const pm_entry_t *a, const pm_entry_t *b)
+{
+    return pm_name_canonical_compare(a->name, a->name_len,
+                                     b->name, b->name_len);
+}
+
+static void pm_sort_entries(pm_entry_t *entries, size_t count)
+{
+    if (!entries || count < 2u) {
+        return;
+    }
+    for (size_t i = 1u; i < count; i++) {
+        pm_entry_t key = entries[i];
+        size_t j = i;
+        while (j > 0u && pm_entry_compare(&entries[j - 1u], &key) > 0) {
+            entries[j] = entries[j - 1u];
+            j--;
+        }
+        entries[j] = key;
+    }
+}
 
 typedef struct {
     pm_vault_t *vault;
-    pm_record_visit_fn fn;
-    void *cb_ctx;
+    pm_entry_t *entries;
+    size_t count;
+    size_t capacity;
     pm_status_t status;
-} pm_visit_ctx_t;
+} pm_collect_ctx_t;
 
-static int pm_vault_visit_key(void *arg, const char *key)
+static int pm_collect_cb(void *arg, const char *key)
 {
-    pm_visit_ctx_t *vc = (pm_visit_ctx_t *)arg;
+    pm_collect_ctx_t *ctx = (pm_collect_ctx_t *)arg;
     if (!key) {
         return 0;
     }
@@ -375,159 +406,205 @@ static int pm_vault_visit_key(void *arg, const char *key)
     if (key_len < PM_NAME_MIN_LEN || key_len > PM_NVS_KEY_MAX_LEN) {
         return 0;
     }
-    if (key[0] == ' ' || key[key_len - 1u] == ' ') {
-        return 0;
-    }
-    if (pm_name_is_reserved(key, key_len) ||
-        pm_validate_name(key, key_len) != PM_OK) {
+    if (strcmp(key, PM_META_NVS_KEY) == 0) {
         return 0;
     }
 
     uint8_t blob[PM_RECORD_BLOB_MAX];
+    memset(blob, 0, sizeof(blob));
     size_t len = 0;
-    int r = vc->vault->ops.kv_read(vc->vault->ops.ctx, key, blob, sizeof(blob), &len);
+    int r = ctx->vault->ops.kv_read(ctx->vault->ops.ctx, key,
+                                    blob, sizeof(blob), &len);
     if (r == 1) {
+        pm_secure_zero(blob, sizeof(blob));
         return 0;
     }
     if (r < 0) {
-        vc->status = PM_ERR_STORAGE;
+        pm_secure_zero(blob, sizeof(blob));
+        ctx->status = PM_ERR_STORAGE;
+        return -1;
+    }
+    if (len < PM_RECORD_BLOB_MIN || len > PM_RECORD_BLOB_MAX) {
+        pm_secure_zero(blob, sizeof(blob));
+        return 0;
+    }
+
+    pm_record_info_t info;
+    memset(&info, 0, sizeof(info));
+    if (pm_record_parse_blob(blob, len, &info) != PM_OK) {
+        /* Legacy v2 or structurally invalid blob: ignored, never migrated. */
+        pm_secure_zero(&info, sizeof(info));
+        pm_secure_zero(blob, sizeof(blob));
+        return 0;
+    }
+
+    bool key_ok = info.name_len == key_len &&
+                  memcmp(info.name, key, key_len) == 0 &&
+                  !pm_name_is_reserved(key, key_len) &&
+                  pm_validate_name(key, key_len) == PM_OK &&
+                  key[0] != ' ' && key[key_len - 1u] != ' ';
+    if (!key_ok) {
+        /* A structurally valid v3 blob whose stored name/key binding is
+         * malformed or ambiguous fails closed rather than being skipped. */
+        pm_secure_zero(&info, sizeof(info));
+        pm_secure_zero(blob, sizeof(blob));
+        ctx->status = PM_ERR_CORRUPT;
         return -1;
     }
 
-    int cbret = 0;
-    if (len >= PM_RECORD_BLOB_MIN && len <= PM_RECORD_BLOB_MAX) {
-        pm_record_info_t info;
-        memset(&info, 0, sizeof(info));
-        if (pm_record_parse_blob(blob, len, 0, &info) == PM_OK &&
-            info.name_len == key_len &&
-            memcmp(info.name, key, key_len) == 0) {
-            cbret = vc->fn(vc->cb_ctx, key, key_len, &info, blob, len);
-            memset(&info, 0, sizeof(info));
+    if (ctx->count == ctx->capacity) {
+        size_t new_cap = ctx->capacity ? ctx->capacity * 2u : 8u;
+        size_t new_bytes = new_cap * sizeof(*ctx->entries);
+        pm_entry_t *grown = realloc(ctx->entries, new_bytes);
+        if (!grown) {
+            pm_secure_zero(&info, sizeof(info));
+            pm_secure_zero(blob, sizeof(blob));
+            ctx->status = PM_ERR_STORAGE;
+            return -1;
         }
+        ctx->entries = grown;
+        ctx->capacity = new_cap;
     }
+
+    pm_entry_t *entry = &ctx->entries[ctx->count];
+    memset(entry, 0, sizeof(*entry));
+    memcpy(entry->name, info.name, info.name_len);
+    entry->name[info.name_len] = '\0';
+    entry->name_len = info.name_len;
+    ctx->count++;
+    pm_secure_zero(&info, sizeof(info));
     pm_secure_zero(blob, sizeof(blob));
-    if (cbret < 0) {
-        if (vc->status == PM_OK) {
-            vc->status = PM_ERR_STORAGE;
-        }
-        return -1;
-    }
-    return cbret > 0 ? 1 : 0;
+    return 0;
 }
 
-static pm_status_t pm_vault_visit_records(pm_vault_t *vault,
-                                          pm_record_visit_fn fn, void *cb_ctx)
+static pm_status_t pm_vault_collect_sorted(pm_vault_t *vault,
+                                           pm_entry_t **out_entries,
+                                           size_t *out_count)
 {
-    pm_visit_ctx_t vc;
-    memset(&vc, 0, sizeof(vc));
-    vc.vault = vault;
-    vc.fn = fn;
-    vc.cb_ctx = cb_ctx;
-    vc.status = PM_OK;
-    int r = vault->ops.kv_iterate(vault->ops.ctx, pm_vault_visit_key, &vc);
-    if (r < 0 || vc.status != PM_OK) {
-        return vc.status != PM_OK ? vc.status : PM_ERR_STORAGE;
+    if (out_entries) {
+        *out_entries = NULL;
     }
+    if (out_count) {
+        *out_count = 0;
+    }
+    if (!vault || !out_entries || !out_count) {
+        return PM_ERR_INVALID_ARG;
+    }
+    pm_collect_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.vault = vault;
+    ctx.status = PM_OK;
+    int r = vault->ops.kv_iterate(vault->ops.ctx, pm_collect_cb, &ctx);
+    if (r < 0 || ctx.status != PM_OK) {
+        pm_status_t st = ctx.status != PM_OK ? ctx.status : PM_ERR_STORAGE;
+        pm_free_entries(ctx.entries, ctx.count);
+        return st;
+    }
+    pm_sort_entries(ctx.entries, ctx.count);
+    for (size_t i = 1u; i < ctx.count; i++) {
+        if (pm_entry_compare(&ctx.entries[i - 1u], &ctx.entries[i]) == 0) {
+            pm_free_entries(ctx.entries, ctx.count);
+            return PM_ERR_CORRUPT;
+        }
+    }
+    *out_entries = ctx.entries;
+    *out_count = ctx.count;
     return PM_OK;
 }
 
-typedef struct {
-    uint8_t want_id;
-    pm_vault_ref_t ref;
-    int count;
-    pm_status_t status;
-} pm_find_id_ctx_t;
-
-static int pm_find_id_cb(void *arg, const char *key, size_t key_len,
-                         const pm_record_info_t *info,
-                         const uint8_t *blob, size_t blob_len)
+static pm_status_t pm_vault_require_integrity(pm_vault_t *vault)
 {
-    (void)blob;
-    (void)blob_len;
-    pm_find_id_ctx_t *ctx = (pm_find_id_ctx_t *)arg;
-    if (info->id != ctx->want_id) {
-        return 0;
-    }
-    ctx->count++;
-    if (ctx->count == 1) {
-        memset(&ctx->ref, 0, sizeof(ctx->ref));
-        memcpy(ctx->ref.key, key, key_len);
-        ctx->ref.key[key_len] = '\0';
-        ctx->ref.key_len = (uint8_t)key_len;
-        ctx->ref.id = info->id;
-        return 0;
-    }
-    ctx->status = PM_ERR_CORRUPT;
-    return 1;
-}
-
-static pm_status_t pm_vault_resolve_id(pm_vault_t *vault, uint8_t id,
-                                       pm_vault_ref_t *ref_out, bool *found)
-{
-    if (found) {
-        *found = false;
-    }
-    if (!vault || !pm_id_is_valid(id) || !found) {
-        return PM_ERR_INVALID_ARG;
-    }
-    pm_find_id_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.want_id = id;
-    ctx.status = PM_OK;
-    pm_status_t st = pm_vault_visit_records(vault, pm_find_id_cb, &ctx);
+    pm_entry_t *entries = NULL;
+    size_t count = 0;
+    pm_status_t st = pm_vault_collect_sorted(vault, &entries, &count);
     if (st != PM_OK) {
         return st;
     }
-    if (ctx.status != PM_OK) {
-        return ctx.status;
+    pm_free_entries(entries, count);
+    return PM_OK;
+}
+
+static pm_status_t pm_prepare_name(const char *name, size_t name_len,
+                                   const char **trimmed_out, size_t *trimmed_len_out)
+{
+    if (!name) {
+        return PM_ERR_INVALID_ARG;
     }
-    if (ctx.count == 1) {
-        *found = true;
-        if (ref_out) {
-            *ref_out = ctx.ref;
-        }
+    const char *trimmed = NULL;
+    size_t trimmed_len = 0;
+    pm_trim_name(name, name_len, &trimmed, &trimmed_len);
+    if (trimmed_len < PM_NAME_MIN_LEN || trimmed_len > PM_NAME_MAX_LEN) {
+        return PM_ERR_NAME;
+    }
+    pm_status_t st = pm_validate_name(trimmed, trimmed_len);
+    if (st != PM_OK) {
+        return st;
+    }
+    if (pm_name_is_reserved(trimmed, trimmed_len)) {
+        return PM_ERR_RESERVED_NAME;
+    }
+    if (trimmed_out) {
+        *trimmed_out = trimmed;
+    }
+    if (trimmed_len_out) {
+        *trimmed_len_out = trimmed_len;
     }
     return PM_OK;
 }
 
-pm_status_t pm_vault_exists(pm_vault_t *vault, uint8_t id, bool *exists)
+static pm_status_t pm_vault_resolve_name(pm_vault_t *vault,
+                                         const char *name, size_t name_len,
+                                         pm_vault_ref_t *ref_out, bool *found_out)
+{
+    if (found_out) {
+        *found_out = false;
+    }
+    if (!vault || !found_out) {
+        return PM_ERR_INVALID_ARG;
+    }
+    const char *trimmed = NULL;
+    size_t trimmed_len = 0;
+    pm_status_t st = pm_prepare_name(name, name_len, &trimmed, &trimmed_len);
+    if (st != PM_OK) {
+        return st;
+    }
+
+    pm_entry_t *entries = NULL;
+    size_t count = 0;
+    st = pm_vault_collect_sorted(vault, &entries, &count);
+    if (st != PM_OK) {
+        return st;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (pm_name_canonical_equal(entries[i].name, entries[i].name_len,
+                                    trimmed, trimmed_len)) {
+            if (ref_out) {
+                memset(ref_out, 0, sizeof(*ref_out));
+                memcpy(ref_out->key, entries[i].name, entries[i].name_len);
+                ref_out->key[entries[i].name_len] = '\0';
+                ref_out->key_len = (uint8_t)entries[i].name_len;
+            }
+            *found_out = true;
+            break;
+        }
+    }
+    pm_free_entries(entries, count);
+    return PM_OK;
+}
+
+pm_status_t pm_vault_exists(pm_vault_t *vault,
+                            const char *name, size_t name_len,
+                            bool *exists)
 {
     if (!exists) {
         return PM_ERR_INVALID_ARG;
     }
-    return pm_vault_resolve_id(vault, id, NULL, exists);
-}
-
-typedef struct {
-    const char *name;
-    size_t name_len;
-    const char *exclude_key;
-    bool duplicate;
-    pm_status_t status;
-} pm_canonical_dup_ctx_t;
-
-static int pm_canonical_dup_cb(void *arg, const char *key, size_t key_len,
-                               const pm_record_info_t *info,
-                               const uint8_t *blob, size_t blob_len)
-{
-    (void)blob;
-    (void)blob_len;
-    pm_canonical_dup_ctx_t *ctx = (pm_canonical_dup_ctx_t *)arg;
-    if (ctx->exclude_key && strcmp(key, ctx->exclude_key) == 0) {
-        return 0;
-    }
-    if (pm_name_canonical_equal(info->name, info->name_len,
-                                ctx->name, ctx->name_len)) {
-        ctx->duplicate = true;
-        return 1;
-    }
-    (void)key_len;
-    return 0;
+    return pm_vault_resolve_name(vault, name, name_len, NULL, exists);
 }
 
 /* Returns PM_OK with *taken set when the trimmed name collides with an exact
- * NVS key or another record's canonical name. Legacy rNN keys do not match
- * any canonical record name unless the new name itself is literally rNN. */
+ * NVS key (including a legacy/invalid blob that must never be overwritten) or
+ * another valid record's canonical name. */
 static pm_status_t pm_vault_name_taken(pm_vault_t *vault,
                                        const char *name, size_t name_len,
                                        const char *exclude_key, bool *taken)
@@ -541,77 +618,36 @@ static pm_status_t pm_vault_name_taken(pm_vault_t *vault,
     memcpy(key, name, name_len);
     key[name_len] = '\0';
 
+    pm_entry_t *entries = NULL;
+    size_t count = 0;
+    pm_status_t st = pm_vault_collect_sorted(vault, &entries, &count);
+    if (st != PM_OK) {
+        pm_secure_zero(key, sizeof(key));
+        return st;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (exclude_key && strcmp(entries[i].name, exclude_key) == 0) {
+            continue;
+        }
+        if (pm_name_canonical_equal(entries[i].name, entries[i].name_len,
+                                    name, name_len)) {
+            *taken = true;
+            break;
+        }
+    }
+    pm_free_entries(entries, count);
+
     bool same_as_excluded = exclude_key && strcmp(key, exclude_key) == 0;
-    if (!same_as_excluded) {
+    if (!*taken && !same_as_excluded) {
         int r = vault->ops.kv_exists(vault->ops.ctx, key);
         if (r < 0) {
-            return PM_ERR_STORAGE;
-        }
-        if (r == 1) {
+            st = PM_ERR_STORAGE;
+        } else if (r == 1) {
             *taken = true;
-            return PM_OK;
         }
     }
-
-    pm_canonical_dup_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.name = name;
-    ctx.name_len = name_len;
-    ctx.exclude_key = exclude_key;
-    ctx.status = PM_OK;
-    pm_status_t st = pm_vault_visit_records(vault, pm_canonical_dup_cb, &ctx);
-    if (st != PM_OK) {
-        return st;
-    }
-    if (ctx.status != PM_OK) {
-        return ctx.status;
-    }
-    if (ctx.duplicate) {
-        *taken = true;
-    }
-    return PM_OK;
-}
-
-typedef struct {
-    uint8_t presence[PM_ID_MAX + 1u];
-    pm_status_t status;
-} pm_presence_ctx_t;
-
-static int pm_presence_cb(void *arg, const char *key, size_t key_len,
-                          const pm_record_info_t *info,
-                          const uint8_t *blob, size_t blob_len)
-{
-    (void)key;
-    (void)key_len;
-    (void)blob;
-    (void)blob_len;
-    pm_presence_ctx_t *ctx = (pm_presence_ctx_t *)arg;
-    if (!pm_id_is_valid(info->id) || ctx->presence[info->id] != 0) {
-        ctx->status = PM_ERR_CORRUPT;
-        return 1;
-    }
-    ctx->presence[info->id] = 1u;
-    return 0;
-}
-
-static pm_status_t pm_vault_presence(pm_vault_t *vault, pm_presence_ctx_t *presence)
-{
-    memset(presence, 0, sizeof(*presence));
-    presence->status = PM_OK;
-    pm_status_t st = pm_vault_visit_records(vault, pm_presence_cb, presence);
-    if (st != PM_OK) {
-        return st;
-    }
-    if (presence->status != PM_OK) {
-        return presence->status;
-    }
-    return PM_OK;
-}
-
-static pm_status_t pm_vault_require_unique_ids(pm_vault_t *vault)
-{
-    pm_presence_ctx_t presence;
-    return pm_vault_presence(vault, &presence);
+    pm_secure_zero(key, sizeof(key));
+    return st;
 }
 
 static pm_status_t pm_vault_read_blob_by_key(pm_vault_t *vault, const char *key,
@@ -636,73 +672,6 @@ static pm_status_t pm_vault_read_blob_by_key(pm_vault_t *vault, const char *key,
     return PM_OK;
 }
 
-pm_status_t pm_vault_get_name(pm_vault_t *vault, uint8_t id,
-                              char *name_out, size_t name_cap, size_t *name_len_out)
-{
-    pm_zero_output(name_out, name_cap);
-    if (name_len_out) {
-        *name_len_out = 0;
-    }
-    if (!vault || !pm_id_is_valid(id) || !name_out) {
-        return PM_ERR_INVALID_ARG;
-    }
-    pm_vault_ref_t ref;
-    memset(&ref, 0, sizeof(ref));
-    bool found = false;
-    pm_status_t st = pm_vault_resolve_id(vault, id, &ref, &found);
-    if (st != PM_OK) {
-        return st;
-    }
-    if (!found) {
-        return PM_ERR_NOT_FOUND;
-    }
-    if (name_cap < (size_t)ref.key_len + 1u) {
-        return PM_ERR_BUFFER_TOO_SMALL;
-    }
-    memcpy(name_out, ref.key, ref.key_len);
-    name_out[ref.key_len] = '\0';
-    if (name_len_out) {
-        *name_len_out = ref.key_len;
-    }
-    return PM_OK;
-}
-
-typedef struct {
-    pm_entry_t *entries;
-    size_t max_entries;
-    size_t count;
-    bool overflow;
-    bool seen[PM_ID_MAX + 1u];
-    pm_status_t status;
-} pm_list_ctx_t;
-
-static int pm_list_cb(void *arg, const char *key, size_t key_len,
-                      const pm_record_info_t *info,
-                      const uint8_t *blob, size_t blob_len)
-{
-    (void)key;
-    (void)blob;
-    (void)blob_len;
-    pm_list_ctx_t *ctx = (pm_list_ctx_t *)arg;
-    uint8_t id = info->id;
-    if (!pm_id_is_valid(id) || ctx->seen[id]) {
-        ctx->status = PM_ERR_CORRUPT;
-        return 1;
-    }
-    ctx->seen[id] = true;
-    if (ctx->count >= ctx->max_entries) {
-        ctx->overflow = true;
-        return 0;
-    }
-    pm_entry_t *entry = &ctx->entries[ctx->count];
-    memset(entry, 0, sizeof(*entry));
-    entry->id = id;
-    memcpy(entry->name, key, key_len);
-    entry->name[key_len] = '\0';
-    ctx->count++;
-    return 0;
-}
-
 pm_status_t pm_vault_list(pm_vault_t *vault, pm_entry_t *entries,
                           size_t max_entries, size_t *count_out)
 {
@@ -711,33 +680,43 @@ pm_status_t pm_vault_list(pm_vault_t *vault, pm_entry_t *entries,
     }
     *count_out = 0;
 
-    pm_list_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.entries = entries;
-    ctx.max_entries = max_entries;
-    ctx.status = PM_OK;
-    pm_status_t st = pm_vault_visit_records(vault, pm_list_cb, &ctx);
-    if (st == PM_OK && ctx.status != PM_OK) {
-        st = ctx.status;
-    }
+    pm_entry_t *found = NULL;
+    size_t count = 0;
+    pm_status_t st = pm_vault_collect_sorted(vault, &found, &count);
     if (st != PM_OK) {
         pm_secure_zero(entries, max_entries * sizeof(*entries));
         return st;
     }
-    if (ctx.overflow) {
+    if (count > max_entries) {
+        pm_free_entries(found, count);
         pm_secure_zero(entries, max_entries * sizeof(*entries));
         return PM_ERR_BUFFER_TOO_SMALL;
     }
-    for (size_t i = 1; i < ctx.count; i++) {
-        pm_entry_t tmp = entries[i];
-        size_t j = i;
-        while (j > 0 && entries[j - 1u].id > tmp.id) {
-            entries[j] = entries[j - 1u];
-            j--;
-        }
-        entries[j] = tmp;
+    for (size_t i = 0; i < count; i++) {
+        entries[i] = found[i];
     }
-    *count_out = ctx.count;
+    pm_free_entries(found, count);
+    *count_out = count;
+    return PM_OK;
+}
+
+pm_status_t pm_vault_count(pm_vault_t *vault, size_t *count_out)
+{
+    if (!count_out) {
+        return PM_ERR_INVALID_ARG;
+    }
+    *count_out = 0;
+    if (!vault) {
+        return PM_ERR_INVALID_ARG;
+    }
+    pm_entry_t *entries = NULL;
+    size_t count = 0;
+    pm_status_t st = pm_vault_collect_sorted(vault, &entries, &count);
+    if (st != PM_OK) {
+        return st;
+    }
+    pm_free_entries(entries, count);
+    *count_out = count;
     return PM_OK;
 }
 
@@ -748,37 +727,22 @@ pm_status_t pm_vault_list(pm_vault_t *vault, pm_entry_t *entries,
 static pm_status_t pm_vault_add_keyed(pm_vault_t *vault,
                                       const uint8_t vault_key[PM_KEY_LEN],
                                       const char *name, size_t name_len,
-                                      const char *password, size_t password_len,
-                                      uint8_t *out_id)
+                                      const char *password, size_t password_len)
 {
     if (!vault || !vault_key || !name || !password) {
         return PM_ERR_INVALID_ARG;
     }
     const char *trimmed = NULL;
     size_t trimmed_len = 0;
-    pm_trim_name(name, name_len, &trimmed, &trimmed_len);
-    if (trimmed_len < PM_NAME_MIN_LEN || trimmed_len > PM_NAME_MAX_LEN) {
-        return PM_ERR_NAME;
-    }
-    pm_status_t st = pm_validate_name(trimmed, trimmed_len);
+    pm_status_t st = pm_prepare_name(name, name_len, &trimmed, &trimmed_len);
     if (st != PM_OK) {
         return st;
-    }
-    if (pm_name_is_reserved(trimmed, trimmed_len)) {
-        return PM_ERR_RESERVED_NAME;
     }
     st = pm_validate_password(password, password_len);
     if (st != PM_OK) {
         return st;
     }
 
-    /* Fail closed on duplicate header IDs before any name/ID semantics or
-     * writes; presence also supplies the free-ID bitmap below. */
-    pm_presence_ctx_t presence;
-    st = pm_vault_presence(vault, &presence);
-    if (st != PM_OK) {
-        return st;
-    }
     bool taken = false;
     st = pm_vault_name_taken(vault, trimmed, trimmed_len, NULL, &taken);
     if (st != PM_OK) {
@@ -786,11 +750,6 @@ static pm_status_t pm_vault_add_keyed(pm_vault_t *vault,
     }
     if (taken) {
         return PM_ERR_DUPLICATE_NAME;
-    }
-    uint8_t id = 0;
-    st = pm_find_free_id(presence.presence, sizeof(presence.presence), &id);
-    if (st != PM_OK) {
-        return st;
     }
 
     uint8_t ciphertext[PM_RECORD_PASSWORD_MAX];
@@ -806,7 +765,7 @@ static pm_status_t pm_vault_add_keyed(pm_vault_t *vault,
     size_t aad_len = 0;
     size_t blob_len = 0;
 
-    st = pm_record_make_aad(id, trimmed, trimmed_len, aad, &aad_len);
+    st = pm_record_make_aad(trimmed, trimmed_len, aad, &aad_len);
     if (st != PM_OK) {
         goto cleanup;
     }
@@ -820,7 +779,7 @@ static pm_status_t pm_vault_add_keyed(pm_vault_t *vault,
         st = PM_ERR_CRYPTO;
         goto cleanup;
     }
-    st = pm_record_build_blob(id, trimmed, trimmed_len, nonce,
+    st = pm_record_build_blob(trimmed, trimmed_len, nonce,
                               ciphertext, password_len, tag,
                               blob, sizeof(blob), &blob_len);
     if (st != PM_OK) {
@@ -834,11 +793,8 @@ static pm_status_t pm_vault_add_keyed(pm_vault_t *vault,
     rc = vault->ops.kv_write(vault->ops.ctx, key, blob, blob_len);
     pm_secure_zero(key, sizeof(key));
     if (rc != 0) {
-        st = PM_ERR_STORAGE;
+        st = (rc == PM_KV_ERR_FULL) ? PM_ERR_FULL : PM_ERR_STORAGE;
         goto cleanup;
-    }
-    if (out_id) {
-        *out_id = id;
     }
     st = PM_OK;
 
@@ -853,17 +809,16 @@ cleanup:
 
 pm_status_t pm_vault_add(pm_vault_t *vault,
                          const char *name, size_t name_len,
-                         const char *password, size_t password_len,
-                         uint8_t *out_id)
+                         const char *password, size_t password_len)
 {
-    if (!vault || !name || !password || !out_id) {
+    if (!vault || !name || !password) {
         return PM_ERR_INVALID_ARG;
     }
     if (!vault->unlocked) {
         return PM_ERR_NOT_UNLOCKED;
     }
     return pm_vault_add_keyed(vault, vault->vault_key, name, name_len,
-                              password, password_len, out_id);
+                              password, password_len);
 }
 
 pm_status_t pm_vault_manage_add(pm_vault_t *vault,
@@ -872,10 +827,11 @@ pm_status_t pm_vault_manage_add(pm_vault_t *vault,
                                 const char *password, size_t password_len)
 {
     return pm_vault_add_keyed(vault, vault_key, name, name_len,
-                              password, password_len, NULL);
+                              password, password_len);
 }
 
-pm_status_t pm_vault_decrypt(pm_vault_t *vault, uint8_t id,
+pm_status_t pm_vault_decrypt(pm_vault_t *vault,
+                             const char *name, size_t name_len,
                              char *password_out, size_t password_cap,
                              size_t *password_len_out)
 {
@@ -883,8 +839,14 @@ pm_status_t pm_vault_decrypt(pm_vault_t *vault, uint8_t id,
     if (password_len_out) {
         *password_len_out = 0;
     }
-    if (!vault || !pm_id_is_valid(id) || !password_out) {
+    if (!vault || !name || !password_out) {
         return PM_ERR_INVALID_ARG;
+    }
+    const char *trimmed = NULL;
+    size_t trimmed_len = 0;
+    pm_status_t st = pm_prepare_name(name, name_len, &trimmed, &trimmed_len);
+    if (st != PM_OK) {
+        return st;
     }
     if (!vault->unlocked) {
         return PM_ERR_NOT_UNLOCKED;
@@ -893,7 +855,7 @@ pm_status_t pm_vault_decrypt(pm_vault_t *vault, uint8_t id,
     pm_vault_ref_t ref;
     memset(&ref, 0, sizeof(ref));
     bool found = false;
-    pm_status_t st = pm_vault_resolve_id(vault, id, &ref, &found);
+    st = pm_vault_resolve_name(vault, trimmed, trimmed_len, &ref, &found);
     if (st != PM_OK) {
         return st;
     }
@@ -912,7 +874,7 @@ pm_status_t pm_vault_decrypt(pm_vault_t *vault, uint8_t id,
 
     pm_record_info_t info;
     memset(&info, 0, sizeof(info));
-    st = pm_record_parse_blob(blob, blob_len, id, &info);
+    st = pm_record_parse_blob(blob, blob_len, &info);
     if (st != PM_OK || info.name_len != ref.key_len ||
         memcmp(info.name, ref.key, ref.key_len) != 0) {
         pm_secure_zero(blob, sizeof(blob));
@@ -953,10 +915,17 @@ pm_status_t pm_vault_decrypt(pm_vault_t *vault, uint8_t id,
     return PM_OK;
 }
 
-pm_status_t pm_vault_delete(pm_vault_t *vault, uint8_t id)
+pm_status_t pm_vault_delete(pm_vault_t *vault,
+                            const char *name, size_t name_len)
 {
-    if (!vault || !pm_id_is_valid(id)) {
+    if (!vault || !name) {
         return PM_ERR_INVALID_ARG;
+    }
+    const char *trimmed = NULL;
+    size_t trimmed_len = 0;
+    pm_status_t st = pm_prepare_name(name, name_len, &trimmed, &trimmed_len);
+    if (st != PM_OK) {
+        return st;
     }
     if (!vault->unlocked) {
         return PM_ERR_NOT_UNLOCKED;
@@ -964,7 +933,7 @@ pm_status_t pm_vault_delete(pm_vault_t *vault, uint8_t id)
     pm_vault_ref_t ref;
     memset(&ref, 0, sizeof(ref));
     bool found = false;
-    pm_status_t st = pm_vault_resolve_id(vault, id, &ref, &found);
+    st = pm_vault_resolve_name(vault, trimmed, trimmed_len, &ref, &found);
     if (st != PM_OK) {
         return st;
     }
@@ -978,38 +947,6 @@ pm_status_t pm_vault_delete(pm_vault_t *vault, uint8_t id)
     return PM_OK;
 }
 
-typedef struct {
-    const char *name;
-    size_t name_len;
-    pm_vault_ref_t ref;
-    int count;
-    pm_status_t status;
-} pm_lookup_ctx_t;
-
-static int pm_lookup_cb(void *arg, const char *key, size_t key_len,
-                        const pm_record_info_t *info,
-                        const uint8_t *blob, size_t blob_len)
-{
-    (void)blob;
-    (void)blob_len;
-    pm_lookup_ctx_t *ctx = (pm_lookup_ctx_t *)arg;
-    if (!pm_name_canonical_equal(info->name, info->name_len,
-                                 ctx->name, ctx->name_len)) {
-        return 0;
-    }
-    ctx->count++;
-    if (ctx->count == 1) {
-        memset(&ctx->ref, 0, sizeof(ctx->ref));
-        memcpy(ctx->ref.key, key, key_len);
-        ctx->ref.key[key_len] = '\0';
-        ctx->ref.key_len = (uint8_t)key_len;
-        ctx->ref.id = info->id;
-        return 0;
-    }
-    ctx->status = PM_ERR_CORRUPT;
-    return 1;
-}
-
 pm_status_t pm_vault_manage_lookup(pm_vault_t *vault,
                                    const char *name, size_t name_len,
                                    pm_vault_ref_t *out_ref)
@@ -1017,44 +954,38 @@ pm_status_t pm_vault_manage_lookup(pm_vault_t *vault,
     if (!vault || !name || !out_ref) {
         return PM_ERR_INVALID_ARG;
     }
-    const char *trimmed = NULL;
-    size_t trimmed_len = 0;
-    pm_trim_name(name, name_len, &trimmed, &trimmed_len);
-    if (trimmed_len < PM_NAME_MIN_LEN || trimmed_len > PM_NAME_MAX_LEN) {
-        return PM_ERR_NAME;
-    }
-    pm_status_t st = pm_validate_name(trimmed, trimmed_len);
+    pm_vault_ref_t ref;
+    memset(&ref, 0, sizeof(ref));
+    bool found = false;
+    pm_status_t st = pm_vault_resolve_name(vault, name, name_len, &ref, &found);
     if (st != PM_OK) {
         return st;
     }
-    if (pm_name_is_reserved(trimmed, trimmed_len)) {
-        return PM_ERR_RESERVED_NAME;
-    }
-    st = pm_vault_require_unique_ids(vault);
-    if (st != PM_OK) {
-        return st;
-    }
-
-    pm_lookup_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.name = trimmed;
-    ctx.name_len = trimmed_len;
-    ctx.status = PM_OK;
-    st = pm_vault_visit_records(vault, pm_lookup_cb, &ctx);
-    if (st != PM_OK) {
-        return st;
-    }
-    if (ctx.status != PM_OK) {
-        return ctx.status;
-    }
-    if (ctx.count == 0) {
+    if (!found) {
         return PM_ERR_NOT_FOUND;
     }
-    if (ctx.count > 1) {
-        return PM_ERR_CORRUPT;
-    }
-    *out_ref = ctx.ref;
+    *out_ref = ref;
     return PM_OK;
+}
+
+static bool pm_vault_ref_valid(const pm_vault_ref_t *target)
+{
+    if (!target ||
+        target->key_len < PM_NAME_MIN_LEN ||
+        target->key_len > PM_NVS_KEY_MAX_LEN ||
+        target->key[target->key_len] != '\0') {
+        return false;
+    }
+    if (target->key[0] == ' ' || target->key[target->key_len - 1u] == ' ') {
+        return false;
+    }
+    if (pm_validate_name(target->key, target->key_len) != PM_OK) {
+        return false;
+    }
+    if (pm_name_is_reserved(target->key, target->key_len)) {
+        return false;
+    }
+    return true;
 }
 
 pm_status_t pm_vault_manage_update(pm_vault_t *vault,
@@ -1063,13 +994,7 @@ pm_status_t pm_vault_manage_update(pm_vault_t *vault,
                                    const char *new_name, size_t new_name_len,
                                    const char *new_password, size_t new_password_len)
 {
-    if (!vault || !vault_key || !target) {
-        return PM_ERR_INVALID_ARG;
-    }
-    if (target->key_len < PM_NAME_MIN_LEN ||
-        target->key_len > PM_NVS_KEY_MAX_LEN ||
-        !pm_id_is_valid(target->id) ||
-        target->key[target->key_len] != '\0') {
+    if (!vault || !vault_key || !pm_vault_ref_valid(target)) {
         return PM_ERR_INVALID_ARG;
     }
 
@@ -1078,7 +1003,7 @@ pm_status_t pm_vault_manage_update(pm_vault_t *vault,
     if (!rename && !replace) {
         return PM_ERR_INVALID_ARG;
     }
-    pm_status_t ust = pm_vault_require_unique_ids(vault);
+    pm_status_t ust = pm_vault_require_integrity(vault);
     if (ust != PM_OK) {
         return ust;
     }
@@ -1086,16 +1011,10 @@ pm_status_t pm_vault_manage_update(pm_vault_t *vault,
     const char *trimmed_new = NULL;
     size_t trimmed_new_len = 0;
     if (rename) {
-        pm_trim_name(new_name, new_name_len, &trimmed_new, &trimmed_new_len);
-        if (trimmed_new_len < PM_NAME_MIN_LEN || trimmed_new_len > PM_NAME_MAX_LEN) {
-            return PM_ERR_NAME;
-        }
-        pm_status_t vst = pm_validate_name(trimmed_new, trimmed_new_len);
+        pm_status_t vst = pm_prepare_name(new_name, new_name_len,
+                                          &trimmed_new, &trimmed_new_len);
         if (vst != PM_OK) {
             return vst;
-        }
-        if (pm_name_is_reserved(trimmed_new, trimmed_new_len)) {
-            return PM_ERR_RESERVED_NAME;
         }
         bool taken = false;
         pm_status_t dst = pm_vault_name_taken(vault, trimmed_new, trimmed_new_len,
@@ -1124,9 +1043,10 @@ pm_status_t pm_vault_manage_update(pm_vault_t *vault,
     }
     pm_record_info_t old_info;
     memset(&old_info, 0, sizeof(old_info));
-    if (pm_record_parse_blob(old_blob, old_len, target->id, &old_info) != PM_OK ||
+    if (pm_record_parse_blob(old_blob, old_len, &old_info) != PM_OK ||
         old_info.name_len != target->key_len ||
         memcmp(old_info.name, target->key, target->key_len) != 0) {
+        pm_secure_zero(&old_info, sizeof(old_info));
         pm_secure_zero(old_blob, sizeof(old_blob));
         return PM_ERR_CORRUPT;
     }
@@ -1173,7 +1093,7 @@ pm_status_t pm_vault_manage_update(pm_vault_t *vault,
     size_t aad_len = 0;
     size_t new_blob_len = 0;
 
-    st = pm_record_make_aad(old_info.id, final_name, final_name_len, aad, &aad_len);
+    st = pm_record_make_aad(final_name, final_name_len, aad, &aad_len);
     if (st != PM_OK) {
         result = st;
         goto cleanup_new;
@@ -1188,7 +1108,7 @@ pm_status_t pm_vault_manage_update(pm_vault_t *vault,
         result = PM_ERR_CRYPTO;
         goto cleanup_new;
     }
-    st = pm_record_build_blob(old_info.id, final_name, final_name_len, nonce,
+    st = pm_record_build_blob(final_name, final_name_len, nonce,
                               ciphertext, plain_len, tag,
                               new_blob, sizeof(new_blob), &new_blob_len);
     if (st != PM_OK) {
@@ -1202,13 +1122,15 @@ pm_status_t pm_vault_manage_update(pm_vault_t *vault,
     new_key[final_name_len] = '\0';
 
     if (strcmp(new_key, target->key) == 0) {
-        if (vault->ops.kv_write(vault->ops.ctx, new_key, new_blob, new_blob_len) != 0) {
-            result = PM_ERR_STORAGE;
+        int wrc = vault->ops.kv_write(vault->ops.ctx, new_key, new_blob, new_blob_len);
+        if (wrc != 0) {
+            result = (wrc == PM_KV_ERR_FULL) ? PM_ERR_FULL : PM_ERR_STORAGE;
         }
     } else {
-        if (vault->ops.kv_write(vault->ops.ctx, new_key, new_blob, new_blob_len) != 0) {
+        int wrc = vault->ops.kv_write(vault->ops.ctx, new_key, new_blob, new_blob_len);
+        if (wrc != 0) {
             (void)vault->ops.kv_erase(vault->ops.ctx, new_key);
-            result = PM_ERR_STORAGE;
+            result = (wrc == PM_KV_ERR_FULL) ? PM_ERR_FULL : PM_ERR_STORAGE;
         } else {
             uint8_t verify[PM_RECORD_BLOB_MAX];
             memset(verify, 0, sizeof(verify));
@@ -1249,13 +1171,10 @@ cleanup:
 
 pm_status_t pm_vault_manage_delete(pm_vault_t *vault, const pm_vault_ref_t *target)
 {
-    if (!vault || !target ||
-        target->key_len < PM_NAME_MIN_LEN ||
-        target->key_len > PM_NVS_KEY_MAX_LEN ||
-        target->key[target->key_len] != '\0') {
+    if (!vault || !pm_vault_ref_valid(target)) {
         return PM_ERR_INVALID_ARG;
     }
-    pm_status_t st = pm_vault_require_unique_ids(vault);
+    pm_status_t st = pm_vault_require_integrity(vault);
     if (st != PM_OK) {
         return st;
     }
@@ -1322,21 +1241,37 @@ pm_status_t pm_vault_read_raw_meta(pm_vault_t *vault,
     return PM_OK;
 }
 
-pm_status_t pm_vault_read_raw_record(pm_vault_t *vault, uint8_t id,
+static pm_status_t pm_require_meta(pm_vault_t *vault)
+{
+    uint8_t meta[PM_META_BLOB_LEN];
+    size_t meta_len = 0;
+    pm_status_t st = pm_vault_read_raw_meta(vault, meta, sizeof(meta), &meta_len);
+    pm_secure_zero(meta, sizeof(meta));
+    return st;
+}
+
+pm_status_t pm_vault_read_raw_record(pm_vault_t *vault,
+                                     const char *name, size_t name_len,
                                      uint8_t *out, size_t out_cap, size_t *out_len)
 {
     if (out_len) {
         *out_len = 0;
     }
-    if (!vault || !out || !out_len || !pm_id_is_valid(id)) {
+    if (!vault || !name || !out || !out_len) {
         pm_zero_out(out, out_cap);
         return PM_ERR_INVALID_ARG;
+    }
+
+    pm_status_t st = pm_require_meta(vault);
+    if (st != PM_OK) {
+        pm_zero_out(out, out_cap);
+        return st;
     }
 
     pm_vault_ref_t ref;
     memset(&ref, 0, sizeof(ref));
     bool found = false;
-    pm_status_t st = pm_vault_resolve_id(vault, id, &ref, &found);
+    st = pm_vault_resolve_name(vault, name, name_len, &ref, &found);
     if (st != PM_OK) {
         pm_zero_out(out, out_cap);
         return st;
@@ -1349,33 +1284,24 @@ pm_status_t pm_vault_read_raw_record(pm_vault_t *vault, uint8_t id,
     uint8_t blob[PM_RECORD_BLOB_MAX];
     memset(blob, 0, sizeof(blob));
     size_t len = 0;
-    int r = vault->ops.kv_read(vault->ops.ctx, ref.key, blob, sizeof(blob), &len);
-    if (r == 1) {
+    st = pm_vault_read_blob_by_key(vault, ref.key, blob, &len);
+    if (st != PM_OK) {
         pm_secure_zero(blob, sizeof(blob));
         pm_zero_out(out, out_cap);
-        return PM_ERR_NOT_FOUND;
-    }
-    if (r < 0) {
-        pm_secure_zero(blob, sizeof(blob));
-        pm_zero_out(out, out_cap);
-        return PM_ERR_STORAGE;
+        return (st == PM_ERR_NOT_FOUND) ? PM_ERR_NOT_FOUND : st;
     }
     pm_record_info_t info;
     memset(&info, 0, sizeof(info));
-    st = (len >= PM_RECORD_BLOB_MIN && len <= PM_RECORD_BLOB_MAX)
-             ? pm_record_parse_blob(blob, len, id, &info)
-             : PM_ERR_CORRUPT;
-    if (st == PM_OK &&
-        (info.name_len != ref.key_len ||
-         memcmp(info.name, ref.key, ref.key_len) != 0)) {
-        st = PM_ERR_CORRUPT;
-    }
-    memset(&info, 0, sizeof(info));
-    if (st != PM_OK) {
+    st = pm_record_parse_blob(blob, len, &info);
+    if (st != PM_OK ||
+        info.name_len != ref.key_len ||
+        memcmp(info.name, ref.key, ref.key_len) != 0) {
+        pm_secure_zero(&info, sizeof(info));
         pm_secure_zero(blob, sizeof(blob));
         pm_zero_out(out, out_cap);
         return PM_ERR_CORRUPT;
     }
+    pm_secure_zero(&info, sizeof(info));
     if (out_cap < len) {
         pm_secure_zero(blob, sizeof(blob));
         pm_zero_out(out, out_cap);
@@ -1387,64 +1313,109 @@ pm_status_t pm_vault_read_raw_record(pm_vault_t *vault, uint8_t id,
     return PM_OK;
 }
 
-typedef struct {
-    uint8_t *out;
-    bool seen[PM_ID_MAX + 1u];
-    pm_status_t status;
-} pm_backup_index_ctx_t;
-
-static int pm_backup_index_cb(void *arg, const char *key, size_t key_len,
-                              const pm_record_info_t *info,
-                              const uint8_t *blob, size_t blob_len)
+pm_status_t pm_vault_snapshot_name_list(pm_vault_t *vault,
+                                        uint8_t **out_data, size_t *out_len)
 {
-    (void)key;
-    (void)key_len;
-    (void)blob;
-    (void)blob_len;
-    pm_backup_index_ctx_t *ctx = (pm_backup_index_ctx_t *)arg;
-    uint8_t id = info->id;
-    if (!pm_id_is_valid(id) || ctx->seen[id]) {
-        ctx->status = PM_ERR_CORRUPT;
-        return 1;
+    if (out_data) {
+        *out_data = NULL;
     }
-    ctx->seen[id] = true;
-    uint8_t bit = (uint8_t)(id - 1u);
-    ctx->out[bit / 8u] |= (uint8_t)(1u << (bit % 8u));
-    return 0;
-}
-
-pm_status_t pm_vault_backup_index(pm_vault_t *vault,
-                                  uint8_t out[PM_BACKUP_INDEX_LEN])
-{
-    if (out) {
-        memset(out, 0, PM_BACKUP_INDEX_LEN);
+    if (out_len) {
+        *out_len = 0;
     }
-    if (!vault || !out) {
+    if (!vault || !out_data || !out_len) {
         return PM_ERR_INVALID_ARG;
     }
-
-    uint8_t meta[PM_META_BLOB_LEN];
-    size_t meta_len = 0;
-    pm_status_t st = pm_vault_read_raw_meta(vault, meta, sizeof(meta), &meta_len);
-    pm_secure_zero(meta, sizeof(meta));
-    if (st == PM_ERR_NOT_INITIALIZED) {
-        return PM_OK;
-    }
+    pm_status_t st = pm_require_meta(vault);
     if (st != PM_OK) {
-        return (st == PM_ERR_STORAGE) ? PM_ERR_STORAGE : PM_ERR_CORRUPT;
-    }
-
-    pm_backup_index_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.out = out;
-    ctx.status = PM_OK;
-    st = pm_vault_visit_records(vault, pm_backup_index_cb, &ctx);
-    if (st == PM_OK && ctx.status != PM_OK) {
-        st = ctx.status;
-    }
-    if (st != PM_OK) {
-        memset(out, 0, PM_BACKUP_INDEX_LEN);
         return st;
     }
+    pm_entry_t *entries = NULL;
+    size_t count = 0;
+    st = pm_vault_collect_sorted(vault, &entries, &count);
+    if (st != PM_OK) {
+        return st;
+    }
+    size_t total = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t entry_len = 1u + entries[i].name_len;
+        if (total > (size_t)-1 - entry_len) {
+            pm_free_entries(entries, count);
+            return PM_ERR_STORAGE;
+        }
+        total += entry_len;
+    }
+    uint8_t *data = NULL;
+    if (total > 0) {
+        data = malloc(total);
+        if (!data) {
+            pm_free_entries(entries, count);
+            return PM_ERR_STORAGE;
+        }
+        size_t pos = 0;
+        for (size_t i = 0; i < count; i++) {
+            data[pos++] = (uint8_t)entries[i].name_len;
+            memcpy(&data[pos], entries[i].name, entries[i].name_len);
+            pos += entries[i].name_len;
+        }
+    }
+    pm_free_entries(entries, count);
+    *out_data = data;
+    *out_len = total;
+    return PM_OK;
+}
+
+pm_status_t pm_vault_name_list_len(pm_vault_t *vault, size_t *out_len)
+{
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (!vault || !out_len) {
+        return PM_ERR_INVALID_ARG;
+    }
+    uint8_t *data = NULL;
+    size_t len = 0;
+    pm_status_t st = pm_vault_snapshot_name_list(vault, &data, &len);
+    if (st != PM_OK) {
+        return st;
+    }
+    if (data) {
+        pm_secure_zero(data, len);
+        free(data);
+    }
+    *out_len = len;
+    return PM_OK;
+}
+
+pm_status_t pm_vault_read_name_list(pm_vault_t *vault,
+                                    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (!vault || !out || !out_len) {
+        pm_zero_out(out, out_cap);
+        return PM_ERR_INVALID_ARG;
+    }
+    uint8_t *snapshot = NULL;
+    size_t len = 0;
+    pm_status_t st = pm_vault_snapshot_name_list(vault, &snapshot, &len);
+    if (st != PM_OK) {
+        pm_zero_out(out, out_cap);
+        return st;
+    }
+    if (out_cap < len) {
+        if (snapshot) {
+            pm_secure_zero(snapshot, len);
+            free(snapshot);
+        }
+        pm_zero_out(out, out_cap);
+        return PM_ERR_BUFFER_TOO_SMALL;
+    }
+    if (len > 0) {
+        memcpy(out, snapshot, len);
+        pm_secure_zero(snapshot, len);
+        free(snapshot);
+    }
+    *out_len = len;
     return PM_OK;
 }

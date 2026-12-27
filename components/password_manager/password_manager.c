@@ -115,7 +115,10 @@ static int esp_kv_write(void *ctx, const char *key, const uint8_t *data, size_t 
         err = nvs_commit(handle);
     }
     nvs_close(handle);
-    return err == ESP_OK ? 0 : -1;
+    if (err == ESP_OK) {
+        return 0;
+    }
+    return (err == ESP_ERR_NVS_NOT_ENOUGH_SPACE) ? PM_KV_ERR_FULL : -1;
 }
 
 static int esp_kv_erase(void *ctx, const char *key)
@@ -422,22 +425,21 @@ uint32_t password_manager_lockout_remaining_s(void)
     return remaining;
 }
 
-pm_status_t password_manager_exists(uint8_t id, bool *exists)
+pm_status_t password_manager_exists(const char *name, size_t name_len, bool *exists)
 {
     ensure_initialized();
     vault_state_lock();
-    pm_status_t st = pm_vault_exists(&s_vault, id, exists);
+    pm_status_t st = pm_vault_exists(&s_vault, name, name_len, exists);
     vault_state_unlock();
     return st;
 }
 
 pm_status_t password_manager_add(const char *name, size_t name_len,
-                                 const char *password, size_t password_len,
-                                 uint8_t *out_id)
+                                 const char *password, size_t password_len)
 {
     ensure_initialized();
     vault_state_lock();
-    pm_status_t st = pm_vault_add(&s_vault, name, name_len, password, password_len, out_id);
+    pm_status_t st = pm_vault_add(&s_vault, name, name_len, password, password_len);
     vault_state_unlock();
     return st;
 }
@@ -451,54 +453,45 @@ pm_status_t password_manager_list(pm_entry_t *entries, size_t max_entries, size_
     return st;
 }
 
-pm_status_t password_manager_get_password(uint8_t id, char *out, size_t out_cap, size_t *out_len)
+pm_status_t password_manager_count(size_t *count_out)
+{
+    ensure_initialized();
+    vault_state_lock();
+    pm_status_t st = pm_vault_count(&s_vault, count_out);
+    vault_state_unlock();
+    return st;
+}
+
+pm_status_t password_manager_get_password(const char *name, size_t name_len,
+                                          char *out, size_t out_cap, size_t *out_len)
 {
     ensure_initialized();
     if (!out || out_cap == 0) {
         return PM_ERR_INVALID_ARG;
     }
     vault_state_lock();
-    pm_status_t st = pm_vault_decrypt(&s_vault, id, out, out_cap, out_len);
+    pm_status_t st = pm_vault_decrypt(&s_vault, name, name_len, out, out_cap, out_len);
     vault_state_unlock();
     return st;
 }
 
-pm_status_t password_manager_get_name(uint8_t id, char *out, size_t out_cap, size_t *out_len)
-{
-    ensure_initialized();
-    if (!out || out_cap == 0) {
-        return PM_ERR_INVALID_ARG;
-    }
-    vault_state_lock();
-    pm_status_t st = pm_vault_get_name(&s_vault, id, out, out_cap, out_len);
-    vault_state_unlock();
-    return st;
-}
-
-pm_status_t password_manager_delete(uint8_t id)
+pm_status_t password_manager_delete(const char *name, size_t name_len)
 {
     ensure_initialized();
     vault_state_lock();
-    pm_status_t st = pm_vault_delete(&s_vault, id);
-    vault_state_unlock();
-    return st;
-}
-
-pm_status_t password_manager_backup_index(uint8_t out[PM_BACKUP_INDEX_LEN])
-{
-    ensure_initialized();
-    vault_state_lock();
-    pm_status_t st = pm_vault_backup_index(&s_vault, out);
+    pm_status_t st = pm_vault_delete(&s_vault, name, name_len);
     vault_state_unlock();
     return st;
 }
 
 pm_status_t password_manager_backup_select(pm_backup_session_t *session,
-                                           uint8_t selector, uint16_t offset)
+                                           uint8_t kind, uint16_t offset,
+                                           const char *name, size_t name_len)
 {
     ensure_initialized();
     vault_state_lock();
-    pm_status_t st = pm_backup_select(&s_vault, session, selector, offset);
+    pm_status_t st = pm_backup_select(&s_vault, session, kind, offset,
+                                      name, name_len);
     vault_state_unlock();
     return st;
 }

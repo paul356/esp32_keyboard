@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
  * Secure on-device password manager LCD menu screens.
+ * Records are selected strictly by plaintext name; no numeric IDs exist.
  */
 
 #include <stdarg.h>
@@ -24,6 +25,7 @@
 
 #define PW_STATUS_BUF_SIZE    64u
 #define PW_BODY_BUF_SIZE      512u
+#define PW_LIST_RETRY_LIMIT   4
 
 _Static_assert(PW_LIST_REQUIRED_HEIGHT(PW_LIST_VISIBLE_ITEMS) <= LCD_HEIGHT,
                "Password list rows/title/footer must fit the LCD height");
@@ -53,7 +55,7 @@ typedef enum {
 } list_state_t;
 
 typedef enum {
-    INPUT_STATE_ID = 0,
+    INPUT_STATE_SELECT = 0,
     INPUT_STATE_LOCAL,
     INPUT_STATE_TYPING,
     INPUT_STATE_DONE,
@@ -62,7 +64,7 @@ typedef enum {
 
 typedef enum {
     DELETE_STATE_UNLOCK = 0,
-    DELETE_STATE_ID,
+    DELETE_STATE_SELECT,
     DELETE_STATE_CONFIRM,
     DELETE_STATE_DONE
 } delete_state_t;
@@ -93,11 +95,12 @@ typedef struct {
     size_t name_len;
 
     pm_setup_state_t setup;
-    uint8_t id;
 
     pm_entry_t *entries;
     size_t entry_count;
+    size_t entry_capacity;
     size_t scroll_offset;
+    bool list_loaded; /* true only after a successful name-list load */
     pm_picker_state_t picker;
 
     char status[PW_STATUS_BUF_SIZE];
@@ -106,6 +109,7 @@ typedef struct {
 static void password_gui_render(password_gui_t *gui);
 static void password_gui_load_list(password_gui_t *gui);
 static void password_gui_load_picker(password_gui_t *gui);
+static void password_gui_load_select(password_gui_t *gui);
 static password_gui_t *s_active_input_gui = NULL;
 
 static void password_gui_appendf(char *buf, size_t cap, size_t *len, const char *fmt, ...)
@@ -144,16 +148,22 @@ static void password_gui_masked_input(char *out, size_t cap, const password_gui_
     out[n] = '\0';
 }
 
-static void password_gui_wipe_entry_names(password_gui_t *gui)
+static void password_gui_release_entries(password_gui_t *gui)
 {
     if (!gui) {
         return;
     }
     if (gui->entries) {
-        pm_secure_zero(gui->entries, PM_ID_MAX * sizeof(pm_entry_t));
+        if (gui->entry_capacity > 0) {
+            pm_secure_zero(gui->entries, gui->entry_capacity * sizeof(pm_entry_t));
+        }
+        free(gui->entries);
     }
+    gui->entries = NULL;
+    gui->entry_capacity = 0;
     gui->entry_count = 0;
     gui->scroll_offset = 0;
+    gui->list_loaded = false;
 }
 
 static void password_gui_wipe_secrets(password_gui_t *gui)
@@ -167,7 +177,7 @@ static void password_gui_wipe_secrets(password_gui_t *gui)
     gui->pending_local_len = 0;
     pm_secure_zero(gui->name, sizeof(gui->name));
     gui->name_len = 0;
-    password_gui_wipe_entry_names(gui);
+    password_gui_release_entries(gui);
     gui->status[0] = '\0';
 }
 
@@ -195,10 +205,10 @@ static void password_gui_set_error(password_gui_t *gui, pm_status_t status)
         msg = "Vault already set up";
         break;
     case PM_ERR_NOT_FOUND:
-        msg = "ID not found";
+        msg = "Password not found";
         break;
     case PM_ERR_FULL:
-        msg = "Vault full (99 IDs)";
+        msg = "Vault storage full";
         break;
     case PM_ERR_LOCKED:
         msg = "";
@@ -237,7 +247,6 @@ static void password_gui_set_error(password_gui_t *gui, pm_status_t status)
 static void password_gui_reset_flow(password_gui_t *gui)
 {
     password_gui_wipe_secrets(gui);
-    gui->id = 0;
     pm_setup_reset(&gui->setup);
 
     switch (gui->mode) {
@@ -256,7 +265,8 @@ static void password_gui_reset_flow(password_gui_t *gui)
         gui->state = LIST_STATE_ENTRIES;
         break;
     case PW_GUI_INPUT:
-        gui->state = INPUT_STATE_ID;
+        gui->state = INPUT_STATE_SELECT;
+        pm_picker_init(&gui->picker, 0, PW_LIST_VISIBLE_ITEMS);
         break;
     case PW_GUI_PICKER:
         gui->state = PICKER_STATE_LIST;
@@ -308,6 +318,35 @@ static password_gui_t *password_gui_create(void)
     lv_label_set_text(gui->body_label, "");
 
     return gui;
+}
+
+static void password_gui_render_select_list(password_gui_t *gui, char *body,
+                                            size_t cap, size_t *len)
+{
+    if (gui->entry_count == 0) {
+        password_gui_appendf(body, cap, len, "No saved passwords\nEsc: exit");
+        return;
+    }
+    size_t start = pm_picker_visible_start(&gui->picker);
+    size_t visible = pm_picker_visible_count(&gui->picker);
+    for (size_t i = 0; i < visible; i++) {
+        size_t index = start + i;
+        const pm_entry_t *entry = &gui->entries[index];
+        password_gui_appendf(body, cap, len, "%s%c %s",
+                             i == 0 ? "" : "\n",
+                             index == gui->picker.selected ? '>' : ' ',
+                             entry->name);
+    }
+    if (gui->entry_count > visible) {
+        password_gui_appendf(body, cap, len, "\n%u-%u of %u  Up/Dn",
+                             (unsigned)(start + 1u),
+                             (unsigned)(start + visible),
+                             (unsigned)gui->entry_count);
+    } else {
+        password_gui_appendf(body, cap, len, "\n%u of %u  Up/Dn",
+                             (unsigned)(gui->picker.selected + 1u),
+                             (unsigned)gui->entry_count);
+    }
 }
 
 static void password_gui_render(password_gui_t *gui)
@@ -386,8 +425,8 @@ static void password_gui_render(password_gui_t *gui)
             break;
         case ADD_STATE_DONE:
             password_gui_appendf(body, sizeof(body), &len,
-                                 "Saved ID %02u\nName: %s\nEnter: new  Esc: exit",
-                                 (unsigned)gui->id, gui->name);
+                                 "Saved\nName: %s\nEnter: new  Esc: exit",
+                                 gui->name);
             break;
         default:
             break;
@@ -411,9 +450,8 @@ static void password_gui_render(password_gui_t *gui)
                 }
                 for (size_t i = 0; i < visible; i++) {
                     const pm_entry_t *entry = &gui->entries[start + i];
-                    password_gui_appendf(body, sizeof(body), &len, "%s%02u %s",
-                                         i == 0 ? "" : "\n",
-                                         (unsigned)entry->id, entry->name);
+                    password_gui_appendf(body, sizeof(body), &len, "%s%s",
+                                         i == 0 ? "" : "\n", entry->name);
                 }
                 password_gui_appendf(body, sizeof(body), &len,
                                      "\n%u-%u of %u  Up/Down",
@@ -430,31 +468,29 @@ static void password_gui_render(password_gui_t *gui)
     case PW_GUI_INPUT:
         title = "Input Password";
         switch (gui->state) {
-        case INPUT_STATE_ID:
-            password_gui_appendf(body, sizeof(body), &len,
-                                 "Password ID (1-99)\n> %s", gui->input);
+        case INPUT_STATE_SELECT:
+            password_gui_render_select_list(gui, body, sizeof(body), &len);
             break;
         case INPUT_STATE_LOCAL:
             password_gui_masked_input(masked, sizeof(masked), gui);
             password_gui_appendf(body, sizeof(body), &len,
-                                 "ID %02u local password\n> %s",
-                                 (unsigned)gui->id, masked);
+                                 "%s local password\n> %s",
+                                 gui->name, masked);
             show_lockout = true;
             break;
         case INPUT_STATE_TYPING:
             password_gui_appendf(body, sizeof(body), &len,
-                                 "Typing ID %02u to host...\nPlease wait",
-                                 (unsigned)gui->id);
+                                 "Typing %s to host...\nPlease wait", gui->name);
             break;
         case INPUT_STATE_DONE:
             password_gui_appendf(body, sizeof(body), &len,
-                                 "Typed ID %02u to host\nEnter: new  Esc: exit",
-                                 (unsigned)gui->id);
+                                 "Typed %s to host\nEnter: new  Esc: exit",
+                                 gui->name);
             break;
         case INPUT_STATE_FAILED:
             password_gui_appendf(body, sizeof(body), &len,
-                                 "Typing ID %02u failed\nEnter: new  Esc: exit",
-                                 (unsigned)gui->id);
+                                 "Typing %s failed\nEnter: new  Esc: exit",
+                                 gui->name);
             break;
         default:
             break;
@@ -464,61 +500,33 @@ static void password_gui_render(password_gui_t *gui)
     case PW_GUI_PICKER:
         switch (gui->state) {
         case PICKER_STATE_LIST:
-            title = "Select password ID";
-            if (gui->entry_count == 0) {
-                password_gui_appendf(body, sizeof(body), &len,
-                                     "No saved passwords\nEsc: exit");
-            } else {
-                size_t start = pm_picker_visible_start(&gui->picker);
-                size_t visible = pm_picker_visible_count(&gui->picker);
-                for (size_t i = 0; i < visible; i++) {
-                    size_t index = start + i;
-                    const pm_entry_t *entry = &gui->entries[index];
-                    password_gui_appendf(body, sizeof(body), &len,
-                                         "%s%c ID %02u  %s",
-                                         i == 0 ? "" : "\n",
-                                         index == gui->picker.selected ? '>' : ' ',
-                                         (unsigned)entry->id, entry->name);
-                }
-                if (gui->entry_count > visible) {
-                    password_gui_appendf(body, sizeof(body), &len,
-                                         "\n%u-%u of %u  Up/Dn",
-                                         (unsigned)(start + 1u),
-                                         (unsigned)(start + visible),
-                                         (unsigned)gui->entry_count);
-                } else {
-                    password_gui_appendf(body, sizeof(body), &len,
-                                         "\n%u of %u  Up/Dn",
-                                         (unsigned)(gui->picker.selected + 1u),
-                                         (unsigned)gui->entry_count);
-                }
-            }
+            title = "Select Password";
+            password_gui_render_select_list(gui, body, sizeof(body), &len);
             break;
         case PICKER_STATE_LOCAL:
             title = "Input Password";
             password_gui_masked_input(masked, sizeof(masked), gui);
             password_gui_appendf(body, sizeof(body), &len,
-                                 "ID %02u local password\n> %s",
-                                 (unsigned)gui->id, masked);
+                                 "%s local password\n> %s",
+                                 gui->name, masked);
             show_lockout = true;
             break;
         case PICKER_STATE_TYPING:
             title = "Input Password";
             password_gui_appendf(body, sizeof(body), &len,
-                                 "Typing ID %02u to host...\nPlease wait",
-                                 (unsigned)gui->id);
+                                 "Typing %s to host...\nPlease wait", gui->name);
             break;
         case PICKER_STATE_DONE:
             title = "Input Password";
             password_gui_appendf(body, sizeof(body), &len,
-                                 "Typed ID %02u to host\nEnter: new  Esc: exit",
-                                 (unsigned)gui->id);
+                                 "Typed %s to host\nEnter: new  Esc: exit",
+                                 gui->name);
             break;
         case PICKER_STATE_FAILED:
             title = "Input Password";
             password_gui_appendf(body, sizeof(body), &len,
-                                 "Typing ID %02u failed\nEnter: new  Esc: exit",
-                                 (unsigned)gui->id);
+                                 "Typing %s failed\nEnter: new  Esc: exit",
+                                 gui->name);
             break;
         default:
             break;
@@ -534,19 +542,18 @@ static void password_gui_render(password_gui_t *gui)
                                  "Enter local password\n> %s", masked);
             show_lockout = true;
             break;
-        case DELETE_STATE_ID:
-            password_gui_appendf(body, sizeof(body), &len,
-                                 "ID to delete (1-99)\n> %s", gui->input);
+        case DELETE_STATE_SELECT:
+            password_gui_render_select_list(gui, body, sizeof(body), &len);
             break;
         case DELETE_STATE_CONFIRM:
             password_gui_appendf(body, sizeof(body), &len,
-                                 "Delete ID %02u?\nEnter=Yes Backspace=No",
-                                 (unsigned)gui->id);
+                                 "Delete %s?\nEnter=Yes Backspace=No",
+                                 gui->name);
             break;
         case DELETE_STATE_DONE:
             password_gui_appendf(body, sizeof(body), &len,
-                                 "Deleted ID %02u\nEnter: new  Esc: exit",
-                                 (unsigned)gui->id);
+                                 "Deleted %s\nEnter: new  Esc: exit",
+                                 gui->name);
             break;
         default:
             break;
@@ -591,19 +598,13 @@ static esp_err_t password_gui_prepare(struct menu_item *self, password_gui_mode_
         s_active_input_gui = gui;
     }
 
-    if ((mode == PW_GUI_LIST || mode == PW_GUI_PICKER) && !gui->entries) {
-        gui->entries = malloc(PM_ID_MAX * sizeof(pm_entry_t));
-        if (!gui->entries) {
-            ESP_LOGE(TAG, "Failed to allocate password list buffer");
-            return ESP_ERR_NO_MEM;
-        }
-    }
-
     password_gui_reset_flow(gui);
     if (mode == PW_GUI_LIST) {
         password_gui_load_list(gui);
     } else if (mode == PW_GUI_PICKER) {
         password_gui_load_picker(gui);
+    } else if (mode == PW_GUI_INPUT) {
+        password_gui_load_select(gui);
     }
     lv_obj_remove_flag(gui->container, LV_OBJ_FLAG_HIDDEN);
     password_gui_render(gui);
@@ -621,11 +622,6 @@ static esp_err_t password_gui_post(struct menu_item *self)
         s_active_input_gui = NULL;
     }
     password_gui_wipe_secrets(gui);
-    if (gui->entries) {
-        pm_secure_zero(gui->entries, PM_ID_MAX * sizeof(pm_entry_t));
-        free(gui->entries);
-        gui->entries = NULL;
-    }
     if (gui->title_label) {
         lv_label_set_text(gui->title_label, "");
     }
@@ -673,6 +669,25 @@ static bool password_gui_handle_password_key(password_gui_t *gui, input_event_e 
         return true;
     }
     return true;
+}
+
+static bool password_gui_handle_select_key(password_gui_t *gui, input_event_e event)
+{
+    if (event == INPUT_EVENT_UP_ARROW || event == INPUT_EVENT_ENCODER_CCW) {
+        if (pm_picker_move(&gui->picker, -1)) {
+            password_gui_render(gui);
+        }
+        return true;
+    }
+    if (event == INPUT_EVENT_DOWN_ARROW || event == INPUT_EVENT_ENCODER_CW ||
+        event == INPUT_EVENT_LEFT_ARROW || event == INPUT_EVENT_RIGHT_ARROW ||
+        event == INPUT_EVENT_TAB) {
+        if (pm_picker_move(&gui->picker, 1)) {
+            password_gui_render(gui);
+        }
+        return true;
+    }
+    return false;
 }
 
 bool keyboard_gui_passwords_handle_input(void *user_ctx, input_event_e input_event, char key_code)
@@ -757,18 +772,8 @@ bool keyboard_gui_passwords_handle_input(void *user_ctx, input_event_e input_eve
 
     case PW_GUI_INPUT:
         switch (gui->state) {
-        case INPUT_STATE_ID:
-            if (input_event == INPUT_EVENT_KEYCODE) {
-                if (key_code >= '0' && key_code <= '9' && gui->input_len < 2u) {
-                    gui->input[gui->input_len++] = key_code;
-                    gui->input[gui->input_len] = '\0';
-                    password_gui_render(gui);
-                }
-                return true;
-            }
-            if (input_event == INPUT_EVENT_BACKSPACE) {
-                password_gui_input_backspace(gui);
-                password_gui_render(gui);
+        case INPUT_STATE_SELECT:
+            if (password_gui_handle_select_key(gui, input_event)) {
                 return true;
             }
             return true;
@@ -784,16 +789,8 @@ bool keyboard_gui_passwords_handle_input(void *user_ctx, input_event_e input_eve
     case PW_GUI_PICKER:
         switch (gui->state) {
         case PICKER_STATE_LIST:
-            if (input_event == INPUT_EVENT_UP_ARROW ||
-                input_event == INPUT_EVENT_ENCODER_CCW) {
-                if (pm_picker_move(&gui->picker, -1)) {
-                    password_gui_render(gui);
-                }
-            } else if (input_event == INPUT_EVENT_DOWN_ARROW ||
-                       input_event == INPUT_EVENT_ENCODER_CW) {
-                if (pm_picker_move(&gui->picker, 1)) {
-                    password_gui_render(gui);
-                }
+            if (password_gui_handle_select_key(gui, input_event)) {
+                return true;
             }
             return true;
         case PICKER_STATE_LOCAL:
@@ -809,27 +806,18 @@ bool keyboard_gui_passwords_handle_input(void *user_ctx, input_event_e input_eve
         switch (gui->state) {
         case DELETE_STATE_UNLOCK:
             return password_gui_handle_password_key(gui, input_event, key_code);
-        case DELETE_STATE_ID:
-            if (input_event == INPUT_EVENT_KEYCODE) {
-                if (key_code >= '0' && key_code <= '9' && gui->input_len < 2u) {
-                    gui->input[gui->input_len++] = key_code;
-                    gui->input[gui->input_len] = '\0';
-                    password_gui_render(gui);
-                }
-                return true;
-            }
-            if (input_event == INPUT_EVENT_BACKSPACE) {
-                password_gui_input_backspace(gui);
-                password_gui_render(gui);
+        case DELETE_STATE_SELECT:
+            if (password_gui_handle_select_key(gui, input_event)) {
                 return true;
             }
             return true;
         case DELETE_STATE_CONFIRM:
             if (input_event == INPUT_EVENT_BACKSPACE) {
-                gui->state = DELETE_STATE_ID;
-                pm_secure_zero(gui->input, sizeof(gui->input));
-                gui->input_len = 0;
+                gui->state = DELETE_STATE_SELECT;
+                pm_secure_zero(gui->name, sizeof(gui->name));
+                gui->name_len = 0;
                 gui->status[0] = '\0';
+                password_gui_load_select(gui);
                 password_gui_render(gui);
             }
             return true;
@@ -843,33 +831,11 @@ bool keyboard_gui_passwords_handle_input(void *user_ctx, input_event_e input_eve
     }
 }
 
-static bool password_gui_parse_id(const password_gui_t *gui, uint8_t *out_id)
-{
-    if (gui->input_len == 0 || gui->input_len > 2u) {
-        return false;
-    }
-    uint32_t value = 0;
-    for (size_t i = 0; i < gui->input_len; i++) {
-        char c = gui->input[i];
-        if (c < '0' || c > '9') {
-            return false;
-        }
-        value = value * 10u + (uint32_t)(c - '0');
-    }
-    if (value < PM_ID_MIN || value > PM_ID_MAX) {
-        return false;
-    }
-    *out_id = (uint8_t)value;
-    return true;
-}
-
 static void password_gui_add_save(password_gui_t *gui, const char *password, size_t password_len)
 {
-    uint8_t id = 0;
     pm_status_t st = password_manager_add(gui->name, gui->name_len,
-                                          password, password_len, &id);
+                                          password, password_len);
     if (st == PM_OK) {
-        gui->id = id;
         gui->state = ADD_STATE_DONE;
         gui->status[0] = '\0';
         password_manager_lock();
@@ -943,20 +909,28 @@ static void password_gui_action_add(password_gui_t *gui)
         }
         break;
 
-    case ADD_STATE_NAME:
+    case ADD_STATE_NAME: {
+        const char *trimmed = NULL;
+        size_t trimmed_len = 0;
         if (pm_validate_name(gui->input, gui->input_len) != PM_OK) {
             snprintf(gui->status, sizeof(gui->status), "Name 1-15 printable");
             return;
         }
-        memcpy(gui->name, gui->input, gui->input_len);
-        gui->name[gui->input_len] = '\0';
-        gui->name_len = gui->input_len;
+        pm_trim_name(gui->input, gui->input_len, &trimmed, &trimmed_len);
+        if (pm_name_is_reserved(trimmed, trimmed_len)) {
+            snprintf(gui->status, sizeof(gui->status), "Name meta is reserved");
+            return;
+        }
+        memcpy(gui->name, trimmed, trimmed_len);
+        gui->name[trimmed_len] = '\0';
+        gui->name_len = trimmed_len;
         pm_secure_zero(gui->input, sizeof(gui->input));
         gui->input_len = 0;
         pm_setup_reset(&gui->setup);
         gui->state = ADD_STATE_CHOOSE;
         gui->status[0] = '\0';
         break;
+    }
 
     case ADD_STATE_CHOOSE:
         if (gui->setup.manual_mode) {
@@ -1004,49 +978,97 @@ static void password_gui_action_add(password_gui_t *gui)
     }
 }
 
+/* Count + allocate the current plaintext name list dynamically. Retries when
+ * the record count changes between count and list; never uses a fixed cap. */
+static bool password_gui_load_entries(password_gui_t *gui)
+{
+    password_gui_release_entries(gui);
+
+    size_t count = 0;
+    pm_status_t st = password_manager_count(&count);
+    if (st != PM_OK) {
+        password_gui_set_error(gui, st);
+        return false;
+    }
+    if (count == 0) {
+        gui->status[0] = '\0';
+        gui->list_loaded = true;
+        return true;
+    }
+
+    for (int attempt = 0; attempt < PW_LIST_RETRY_LIMIT; attempt++) {
+        if (count > ((size_t)-1) / sizeof(pm_entry_t)) {
+            snprintf(gui->status, sizeof(gui->status), "No memory");
+            return false;
+        }
+        pm_entry_t *buffer = calloc(count, sizeof(pm_entry_t));
+        if (!buffer) {
+            snprintf(gui->status, sizeof(gui->status), "No memory");
+            return false;
+        }
+        size_t actual = 0;
+        st = password_manager_list(buffer, count, &actual);
+        if (st == PM_OK) {
+            pm_picker_sort_entries(buffer, actual);
+            gui->entries = buffer;
+            gui->entry_capacity = count;
+            gui->entry_count = actual;
+            gui->list_loaded = true;
+            gui->status[0] = '\0';
+            return true;
+        }
+        pm_secure_zero(buffer, count * sizeof(pm_entry_t));
+        free(buffer);
+        if (st != PM_ERR_BUFFER_TOO_SMALL) {
+            password_gui_set_error(gui, st);
+            return false;
+        }
+        size_t next = 0;
+        st = password_manager_count(&next);
+        if (st != PM_OK) {
+            password_gui_set_error(gui, st);
+            return false;
+        }
+        if (next == 0) {
+            gui->status[0] = '\0';
+            gui->list_loaded = true;
+            return true;
+        }
+        count = next;
+    }
+    snprintf(gui->status, sizeof(gui->status), "List busy, retry");
+    return false;
+}
+
 static void password_gui_load_list(password_gui_t *gui)
 {
     gui->state = LIST_STATE_ENTRIES;
     gui->scroll_offset = 0;
-    if (!gui->entries) {
-        gui->entry_count = 0;
-        snprintf(gui->status, sizeof(gui->status), "No memory");
+    (void)password_gui_load_entries(gui);
+}
+
+static void password_gui_load_select(password_gui_t *gui)
+{
+    if (gui->mode == PW_GUI_DELETE) {
+        gui->state = DELETE_STATE_SELECT;
+    } else {
+        gui->state = INPUT_STATE_SELECT;
+    }
+    pm_picker_init(&gui->picker, 0, PW_LIST_VISIBLE_ITEMS);
+    if (!password_gui_load_entries(gui)) {
         return;
     }
-    size_t count = 0;
-    pm_status_t list_status = password_manager_list(gui->entries, PM_ID_MAX, &count);
-    if (list_status == PM_OK) {
-        gui->entry_count = count;
-        gui->status[0] = '\0';
-    } else {
-        gui->entry_count = 0;
-        password_gui_wipe_entry_names(gui);
-        password_gui_set_error(gui, list_status);
-    }
+    pm_picker_init(&gui->picker, gui->entry_count, PW_LIST_VISIBLE_ITEMS);
 }
 
 static void password_gui_load_picker(password_gui_t *gui)
 {
     gui->state = PICKER_STATE_LIST;
     pm_picker_init(&gui->picker, 0, PW_LIST_VISIBLE_ITEMS);
-    if (!gui->entries) {
-        gui->entry_count = 0;
-        snprintf(gui->status, sizeof(gui->status), "No memory");
+    if (!password_gui_load_entries(gui)) {
         return;
     }
-    pm_secure_zero(gui->entries, PM_ID_MAX * sizeof(pm_entry_t));
-    size_t count = 0;
-    pm_status_t list_status = password_manager_list(gui->entries, PM_ID_MAX, &count);
-    if (list_status == PM_OK) {
-        pm_picker_sort_entries(gui->entries, count);
-        gui->entry_count = count;
-        pm_picker_init(&gui->picker, count, PW_LIST_VISIBLE_ITEMS);
-        gui->status[0] = '\0';
-    } else {
-        gui->entry_count = 0;
-        password_gui_wipe_entry_names(gui);
-        password_gui_set_error(gui, list_status);
-    }
+    pm_picker_init(&gui->picker, gui->entry_count, PW_LIST_VISIBLE_ITEMS);
 }
 
 static void password_gui_action_list(password_gui_t *gui)
@@ -1071,6 +1093,10 @@ static void password_gui_set_result_state(password_gui_t *gui, bool success)
 
 static void password_gui_verify_and_type(password_gui_t *gui)
 {
+    if (gui->name_len == 0) {
+        snprintf(gui->status, sizeof(gui->status), "No password selected");
+        return;
+    }
     if (pm_validate_local_password(gui->input, gui->input_len) != PM_OK) {
         snprintf(gui->status, sizeof(gui->status), "Use 8-64 chars, no spaces");
         return;
@@ -1088,7 +1114,7 @@ static void password_gui_verify_and_type(password_gui_t *gui)
     memset(password, 0, sizeof(password));
     size_t password_len = 0;
     pm_status_t get_status = password_manager_get_password(
-        gui->id, password, sizeof(password), &password_len);
+        gui->name, gui->name_len, password, sizeof(password), &password_len);
     password_manager_lock();
     if (get_status != PM_OK) {
         password_gui_set_error(gui, get_status);
@@ -1119,34 +1145,45 @@ static void password_gui_verify_and_type(password_gui_t *gui)
     pm_secure_zero(password, sizeof(password));
 }
 
+static bool password_gui_take_selected_name(password_gui_t *gui)
+{
+    const pm_entry_t *entry = NULL;
+    if (!pm_picker_confirm(&gui->picker, gui->entries, gui->entry_count, &entry)) {
+        return false;
+    }
+    if (!entry || entry->name_len == 0 || entry->name_len > PM_NAME_MAX_LEN) {
+        return false;
+    }
+    memcpy(gui->name, entry->name, entry->name_len);
+    gui->name[entry->name_len] = '\0';
+    gui->name_len = entry->name_len;
+    password_gui_release_entries(gui);
+    gui->status[0] = '\0';
+    pm_secure_zero(gui->input, sizeof(gui->input));
+    gui->input_len = 0;
+    return true;
+}
+
+/* Enter on a name-list screen with nothing selectable: show the empty-state
+ * hint only if the list actually loaded. If loading failed (corrupt/storage/
+ * full/etc.), keep the load error status intact instead of overwriting it. */
+static void password_gui_handle_unselected_list(password_gui_t *gui)
+{
+    if (gui->list_loaded && gui->entry_count == 0 && gui->status[0] == '\0') {
+        snprintf(gui->status, sizeof(gui->status), "No saved passwords");
+    }
+}
+
 static void password_gui_action_input(password_gui_t *gui)
 {
     switch (gui->state) {
-    case INPUT_STATE_ID: {
-        uint8_t id = 0;
-        if (!password_gui_parse_id(gui, &id)) {
-            snprintf(gui->status, sizeof(gui->status), "ID 1-99");
-            pm_secure_zero(gui->input, sizeof(gui->input));
-            gui->input_len = 0;
-            return;
+    case INPUT_STATE_SELECT:
+        if (password_gui_take_selected_name(gui)) {
+            gui->state = INPUT_STATE_LOCAL;
+        } else {
+            password_gui_handle_unselected_list(gui);
         }
-        bool exists = false;
-        pm_status_t st = password_manager_exists(id, &exists);
-        pm_secure_zero(gui->input, sizeof(gui->input));
-        gui->input_len = 0;
-        if (st != PM_OK) {
-            password_gui_set_error(gui, st);
-            return;
-        }
-        if (!exists) {
-            snprintf(gui->status, sizeof(gui->status), "ID not found");
-            return;
-        }
-        gui->id = id;
-        gui->state = INPUT_STATE_LOCAL;
-        gui->status[0] = '\0';
         break;
-    }
 
     case INPUT_STATE_LOCAL:
         password_gui_verify_and_type(gui);
@@ -1160,6 +1197,7 @@ static void password_gui_action_input(password_gui_t *gui)
     case INPUT_STATE_FAILED:
     case INPUT_STATE_DONE:
         password_gui_reset_flow(gui);
+        password_gui_load_select(gui);
         password_manager_lock();
         break;
 
@@ -1208,19 +1246,13 @@ bool keyboard_gui_passwords_is_typing(void)
 static void password_gui_action_picker(password_gui_t *gui)
 {
     switch (gui->state) {
-    case PICKER_STATE_LIST: {
-        uint8_t id = 0;
-        if (!pm_picker_confirm(&gui->picker, gui->entries, gui->entry_count, &id)) {
-            return;
+    case PICKER_STATE_LIST:
+        if (password_gui_take_selected_name(gui)) {
+            gui->state = PICKER_STATE_LOCAL;
+        } else {
+            password_gui_handle_unselected_list(gui);
         }
-        gui->id = id;
-        gui->state = PICKER_STATE_LOCAL;
-        gui->status[0] = '\0';
-        pm_secure_zero(gui->input, sizeof(gui->input));
-        gui->input_len = 0;
-        password_gui_wipe_entry_names(gui);
         break;
-    }
 
     case PICKER_STATE_LOCAL:
         password_gui_verify_and_type(gui);
@@ -1251,42 +1283,24 @@ static void password_gui_action_delete(password_gui_t *gui)
             pm_secure_zero(gui->input, sizeof(gui->input));
             gui->input_len = 0;
             if (st == PM_OK) {
-                gui->state = DELETE_STATE_ID;
                 gui->status[0] = '\0';
+                password_gui_load_select(gui);
             } else {
                 password_gui_set_error(gui, st);
             }
         }
         break;
 
-    case DELETE_STATE_ID: {
-        uint8_t id = 0;
-        if (!password_gui_parse_id(gui, &id)) {
-            snprintf(gui->status, sizeof(gui->status), "ID 1-99");
-            pm_secure_zero(gui->input, sizeof(gui->input));
-            gui->input_len = 0;
-            return;
+    case DELETE_STATE_SELECT:
+        if (password_gui_take_selected_name(gui)) {
+            gui->state = DELETE_STATE_CONFIRM;
+        } else {
+            password_gui_handle_unselected_list(gui);
         }
-        bool exists = false;
-        pm_status_t st = password_manager_exists(id, &exists);
-        pm_secure_zero(gui->input, sizeof(gui->input));
-        gui->input_len = 0;
-        if (st != PM_OK) {
-            password_gui_set_error(gui, st);
-            return;
-        }
-        if (!exists) {
-            snprintf(gui->status, sizeof(gui->status), "ID not found");
-            return;
-        }
-        gui->id = id;
-        gui->state = DELETE_STATE_CONFIRM;
-        gui->status[0] = '\0';
         break;
-    }
 
     case DELETE_STATE_CONFIRM: {
-        pm_status_t st = password_manager_delete(gui->id);
+        pm_status_t st = password_manager_delete(gui->name, gui->name_len);
         password_manager_lock();
         if (st == PM_OK) {
             gui->state = DELETE_STATE_DONE;

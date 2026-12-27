@@ -5,10 +5,10 @@
  *
  * Physical NVS storage is name-keyed: metadata lives under the reserved key
  * "meta"; every password record is stored directly under the NVS key equal to
- * its trimmed plaintext name (ASCII case preserved, max 15 bytes). No rNN
- * record keys are created or read, and legacy rNN records are intentionally
- * ignored (no migration). The record's numeric header ID remains metadata for
- * the on-device keyboard menus and the baseline backup selector mapping only.
+ * its trimmed plaintext name (ASCII case preserved, max 15 bytes). Record
+ * identity and lookup are by canonical plaintext name only; there are no
+ * numeric record IDs. No rNN record keys are created or read, and legacy rNN
+ * records and v2 record blobs are intentionally ignored (no migration).
  *
  * Storage, crypto, RNG and time are injected through callbacks so the state
  * machine and authentication gating can be tested on a host while the
@@ -31,7 +31,12 @@ extern "C" {
 #define PM_META_NVS_KEY         "meta"
 #define PM_NVS_KEY_MAX_LEN      PM_NAME_MAX_LEN
 #define PM_NVS_KEY_SIZE         (PM_NVS_KEY_MAX_LEN + 1u)
-#define PM_BACKUP_INDEX_LEN     13u /* 104 bits: IDs 1..99, bit id-1 */
+
+/* Documented ops return code for storage-capacity exhaustion. kv_write (and
+ * optionally kv_erase) returns PM_KV_ERR_FULL when the backing store has no
+ * space left; metadata setup, record add and record update map it to
+ * PM_ERR_FULL. All other non-zero failures map to PM_ERR_STORAGE. */
+#define PM_KV_ERR_FULL          2
 
 typedef struct {
     void *ctx;
@@ -90,8 +95,8 @@ typedef struct {
 } pm_vault_t;
 
 typedef struct {
-    uint8_t id;
     char name[PM_NAME_MAX_LEN + 1];
+    size_t name_len;
 } pm_entry_t;
 
 /* Resolved physical name-key record reference. key_len is the trimmed name
@@ -99,7 +104,6 @@ typedef struct {
 typedef struct {
     char key[PM_NVS_KEY_SIZE];
     uint8_t key_len;
-    uint8_t id;
 } pm_vault_ref_t;
 
 pm_status_t pm_vault_init(pm_vault_t *vault, const pm_vault_ops_t *ops);
@@ -131,37 +135,47 @@ pm_status_t pm_vault_admin_authenticate(pm_vault_t *vault,
 
 uint32_t pm_vault_lockout_remaining_s(pm_vault_t *vault);
 
-/* Record existence and plaintext name/list metadata do not require an unlocked vault. */
-pm_status_t pm_vault_exists(pm_vault_t *vault, uint8_t id, bool *exists);
+/* Record existence and plaintext name/list metadata do not require an unlocked
+ * vault. Names are trimmed and resolved canonically (ASCII case-insensitive).
+ * Integrity failures (a structurally valid v3 blob stored under a key that is
+ * not its trimmed stored name, or two distinct keys with the same canonical
+ * name) fail closed with PM_ERR_CORRUPT. */
+pm_status_t pm_vault_exists(pm_vault_t *vault,
+                            const char *name, size_t name_len,
+                            bool *exists);
 
-/* Read a record's plaintext name metadata without decrypting its password. */
-pm_status_t pm_vault_get_name(pm_vault_t *vault, uint8_t id,
-                              char *name_out, size_t name_cap, size_t *name_len_out);
-
-/* List ID + plaintext name metadata without unlocking; passwords are never decrypted. */
+/* List plaintext names without unlocking; passwords are never decrypted.
+ * Entries are sorted by canonical ASCII-case-insensitive name and carry the
+ * preserved trimmed display name. Integrity failures return PM_ERR_CORRUPT
+ * and clear the output buffer. */
 pm_status_t pm_vault_list(pm_vault_t *vault, pm_entry_t *entries,
                           size_t max_entries, size_t *count_out);
+
+/* Count valid records (same integrity and ordering scan as pm_vault_list). */
+pm_status_t pm_vault_count(pm_vault_t *vault, size_t *count_out);
 
 /* All operations below require an unlocked vault. */
 pm_status_t pm_vault_add(pm_vault_t *vault,
                          const char *name, size_t name_len,
-                         const char *password, size_t password_len,
-                         uint8_t *out_id);
+                         const char *password, size_t password_len);
 
-/* Decrypt only the password for one record. Output buffer is zeroed on error;
- * password_out requires cap >= password_len + 1. */
-pm_status_t pm_vault_decrypt(pm_vault_t *vault, uint8_t id,
+/* Decrypt only the password for one record selected by canonical name.
+ * Output buffer is zeroed on error; password_out requires cap >= len + 1. */
+pm_status_t pm_vault_decrypt(pm_vault_t *vault,
+                             const char *name, size_t name_len,
                              char *password_out, size_t password_cap,
                              size_t *password_len_out);
 
-pm_status_t pm_vault_delete(pm_vault_t *vault, uint8_t id);
+pm_status_t pm_vault_delete(pm_vault_t *vault,
+                            const char *name, size_t name_len);
 
 /* Name-keyed management primitives used by the BLE admin core. The caller
  * supplies the derived vault key (from pm_vault_admin_authenticate) and has
  * already enforced frame/auth status precedence. All names are trimmed and
  * validated again here; passwords are plaintext inputs that are never
  * returned or logged. Mutations fail closed with PM_ERR_CORRUPT before any
- * lookup/write/erase when valid name-keyed records have duplicate header IDs. */
+ * lookup/write/erase when the name-keyed storage has ambiguous canonical
+ * names or malformed v3 name/key bindings. */
 pm_status_t pm_vault_manage_lookup(pm_vault_t *vault,
                                    const char *name, size_t name_len,
                                    pm_vault_ref_t *out_ref);
@@ -182,15 +196,32 @@ pm_status_t pm_vault_manage_delete(pm_vault_t *vault,
 /* Read-only raw vault backup helpers. These only read and structurally
  * validate existing NVS blobs; they never decrypt, derive keys, unlock or
  * change lockout state. Provided output buffers (non-NULL) are wiped on
- * failure. Records are enumerated from name-keyed NVS blobs and mapped by
- * their numeric header ID metadata; legacy rNN blobs and malformed entries
- * are ignored. Duplicate header IDs fail closed. */
-pm_status_t pm_vault_backup_index(pm_vault_t *vault,
-                                  uint8_t out[PM_BACKUP_INDEX_LEN]);
+ * failure. Records are enumerated from name-keyed NVS v3 blobs whose stored
+ * trimmed name equals the NVS key; legacy rNN/v2 blobs are ignored, while
+ * ambiguous canonical names or malformed v3 key/name bindings fail closed
+ * with PM_ERR_CORRUPT. All record helpers require structurally valid
+ * initialized vault metadata. */
 pm_status_t pm_vault_read_raw_meta(pm_vault_t *vault,
                                    uint8_t *out, size_t out_cap, size_t *out_len);
-pm_status_t pm_vault_read_raw_record(pm_vault_t *vault, uint8_t id,
+pm_status_t pm_vault_read_raw_record(pm_vault_t *vault,
+                                     const char *name, size_t name_len,
                                      uint8_t *out, size_t out_cap, size_t *out_len);
+
+/* Virtual sorted name-list blob: concatenation of [name_len u8][name bytes]
+ * entries for every valid record, sorted by canonical ASCII-case-insensitive
+ * name, without a count or ID prefix. Empty (length 0, *out_data=NULL) when no
+ * records exist. Never persisted; requires valid initialized metadata and
+ * fails closed on integrity errors.
+ *
+ * pm_vault_snapshot_name_list builds one owned snapshot with exactly one
+ * metadata validation and one NVS enumeration/sort; the caller owns *out_data
+ * (non-NULL only when *out_len > 0) and must wipe/free it. The len/read
+ * compatibility helpers call the same single-snapshot builder. */
+pm_status_t pm_vault_snapshot_name_list(pm_vault_t *vault,
+                                        uint8_t **out_data, size_t *out_len);
+pm_status_t pm_vault_name_list_len(pm_vault_t *vault, size_t *out_len);
+pm_status_t pm_vault_read_name_list(pm_vault_t *vault,
+                                    uint8_t *out, size_t out_cap, size_t *out_len);
 
 #ifdef __cplusplus
 }
