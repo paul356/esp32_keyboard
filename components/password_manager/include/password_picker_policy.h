@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Pure, host-testable password ID picker selection policy.
+ * Pure, host-testable password name picker selection policy.
  * This module must not depend on ESP-IDF APIs.
  */
 
@@ -17,8 +17,9 @@
 extern "C" {
 #endif
 
-/* Selection state for the on-screen password ID picker. The entry list is
- * ordered by ascending ID and the selected index always addresses that list. */
+/* Selection state for the on-screen password name picker. The entry list is
+ * ordered by canonical ASCII-case-insensitive name and the selected index
+ * always addresses that list. */
 typedef struct {
     size_t count;
     size_t selected;
@@ -26,10 +27,11 @@ typedef struct {
     size_t visible_rows;
 } pm_picker_state_t;
 
-/* Sort entries by ascending ID (insertion sort; stable for equal IDs). */
+/* Sort entries by canonical ASCII-case-insensitive name (insertion sort;
+ * stable for equal names). */
 void pm_picker_sort_entries(pm_entry_t *entries, size_t count);
 
-/* Initialize a picker for count ascending entries with the given visible row
+/* Initialize a picker for count sorted entries with the given visible row
  * budget. Empty lists keep selection/scroll at zero. */
 void pm_picker_init(pm_picker_state_t *state, size_t count, size_t visible_rows);
 
@@ -38,10 +40,10 @@ void pm_picker_init(pm_picker_state_t *state, size_t count, size_t visible_rows)
  * selected index changed, false for empty lists or direction 0. */
 bool pm_picker_move(pm_picker_state_t *state, int direction);
 
-/* Confirm the selected entry and return its ID. Returns false for an empty or
- * out-of-range selection without writing *out_id. */
+/* Confirm the selected entry and return a pointer to it. Returns false for an
+ * empty or out-of-range selection without writing *out_entry. */
 bool pm_picker_confirm(const pm_picker_state_t *state, const pm_entry_t *entries,
-                       size_t entry_count, uint8_t *out_id);
+                       size_t entry_count, const pm_entry_t **out_entry);
 
 /* Cancel the picker: clears selection and scroll position. */
 void pm_picker_cancel(pm_picker_state_t *state);

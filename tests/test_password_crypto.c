@@ -368,11 +368,8 @@ static void test_real_vault_roundtrip(void)
     const char *pw2 = "Another1!Pass";
     const size_t name1_len = strlen(name1);
     const size_t name2_len = strlen(name2);
-    uint8_t id = 0;
-    CHECK(pm_vault_add(&vault, name1, name1_len, pw1, strlen(pw1), &id) == PM_OK);
-    CHECK(id == 1);
-    CHECK(pm_vault_add(&vault, name2, name2_len, pw2, strlen(pw2), &id) == PM_OK);
-    CHECK(id == 2);
+    CHECK(pm_vault_add(&vault, name1, name1_len, pw1, strlen(pw1)) == PM_OK);
+    CHECK(pm_vault_add(&vault, name2, name2_len, pw2, strlen(pw2)) == PM_OK);
 
     CHECK(!kv_contains_text(&env, local));
     CHECK(kv_contains_text(&env, name1));
@@ -387,101 +384,119 @@ static void test_real_vault_roundtrip(void)
     CHECK(kv_get(&env, "r01") == NULL);
     CHECK(kv_get(&env, "r02") == NULL);
     if (r01 && r02) {
+        CHECK(r01->len == PM_RECORD_CIPHER_OFFSET(name1_len) + strlen(pw1) + PM_TAG_LEN);
+        CHECK(r02->len == PM_RECORD_CIPHER_OFFSET(name2_len) + strlen(pw2) + PM_TAG_LEN);
+        CHECK(r01->data[0] == 'P' && r01->data[1] == 'R');
+        CHECK(r02->data[2] == 3u);
+        CHECK(r02->data[3] == name2_len);
+        CHECK(memcmp(&r02->data[PM_RECORD_NAME_OFFSET], name2, name2_len) == 0);
         CHECK(memcmp(&r01->data[PM_RECORD_NONCE_OFFSET(name1_len)],
                      &r02->data[PM_RECORD_NONCE_OFFSET(name2_len)], PM_NONCE_LEN) != 0);
+        CHECK(PM_RECORD_HEADER_FIXED_LEN == 4u);
+        CHECK(PM_RECORD_FORMAT_VERSION == 3u);
     }
+
+    /* Old v2 blob under a name key is ignored and never overwritten. */
+    uint8_t v2[64];
+    size_t v2_len = 5u + 7u + PM_NONCE_LEN + 10u + PM_TAG_LEN;
+    CHECK(v2_len <= sizeof(v2));
+    memset(v2, 0, sizeof(v2));
+    v2[0] = 'P';
+    v2[1] = 'R';
+    v2[2] = 2u;
+    v2[3] = 9u;
+    v2[4] = 7u;
+    memcpy(&v2[5], "OldSite", 7);
+    for (size_t i = 12; i < v2_len; i++) {
+        v2[i] = (uint8_t)(i + 3u);
+    }
+    CHECK(test_kv_write(&env, "OldSite", v2, v2_len) == 0);
+    CHECK(pm_vault_add(&vault, "OldSite", 7, "NewPass12!", 10) == PM_ERR_DUPLICATE_NAME);
+    CHECK(test_kv_erase(&env, "OldSite") == 0);
 
     /* Wrong local password must fail the wrapped-key GCM authentication, and
      * the locked vault still lists plaintext names without decrypting passwords. */
     pm_vault_lock(&vault);
     CHECK(!pm_vault_is_unlocked(&vault));
-    char name[PM_NAME_MAX_LEN + 1];
     char pw[PM_PASSWORD_MAX_LEN + 1];
-    size_t name_len = 0;
     size_t pw_len = 99;
     CHECK(pm_vault_unlock(&vault, "WrongPass1!", 11) == PM_ERR_AUTH);
     CHECK(!pm_vault_is_unlocked(&vault));
     CHECK(vault.lockout.consecutive_failures == 1);
     fill_chars(pw, 16, 'Y');
-    CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_UNLOCKED);
+    CHECK(pm_vault_decrypt(&vault, name1, name1_len, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_UNLOCKED);
     CHECK(pw[0] == '\0');
     CHECK(pw_len == 0);
-    CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_OK);
-    CHECK(strcmp(name, name1) == 0);
-    pm_entry_t entries[PM_ID_MAX];
+    bool exists = false;
+    CHECK(pm_vault_exists(&vault, name1, name1_len, &exists) == PM_OK && exists);
+    CHECK(pm_vault_exists(&vault, "OldSite", 7, &exists) == PM_OK && !exists);
+    pm_entry_t entries[4];
     size_t count = 0;
-    CHECK(pm_vault_list(&vault, entries, PM_ID_MAX, &count) == PM_OK);
+    CHECK(pm_vault_list(&vault, entries, 4, &count) == PM_OK);
     CHECK(count == 2);
-    CHECK(strcmp(entries[0].name, name1) == 0);
-    CHECK(strcmp(entries[1].name, name2) == 0);
+    CHECK(strcmp(entries[0].name, name1) == 0 && entries[0].name_len == name1_len);
+    CHECK(strcmp(entries[1].name, name2) == 0 && entries[1].name_len == name2_len);
 
     CHECK(pm_vault_unlock(&vault, local, strlen(local)) == PM_OK);
     CHECK(vault.lockout.consecutive_failures == 0);
-    CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_OK);
+    CHECK(pm_vault_decrypt(&vault, name1, name1_len, pw, sizeof(pw), &pw_len) == PM_OK);
     CHECK(strcmp(pw, pw1) == 0);
-    CHECK(pm_vault_decrypt(&vault, 2, pw, sizeof(pw), &pw_len) == PM_OK);
+    fill_chars(pw, 16, 'Y');
+    CHECK(pm_vault_decrypt(&vault, "github", 6, pw, sizeof(pw), &pw_len) == PM_OK);
+    CHECK(strcmp(pw, pw1) == 0);
+    fill_chars(pw, 16, 'Y');
+    CHECK(pm_vault_decrypt(&vault, name2, name2_len, pw, sizeof(pw), &pw_len) == PM_OK);
     CHECK(strcmp(pw, pw2) == 0);
+    fill_chars(pw, 16, 'Y');
+    CHECK(pm_vault_decrypt(&vault, "OldSite", 7, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_FOUND);
 
     /* Tampered record ciphertext/tag fails GCM and never yields plaintext. */
-    if (r01) {
+    if (r01 && r02) {
         uint8_t saved[KV_DATA_MAX];
         size_t saved_len = r01->len;
         memcpy(saved, r01->data, saved_len);
         r01->data[PM_RECORD_CIPHER_OFFSET(name1_len)] ^= 0x01u;
         fill_chars(pw, 16, 'Y');
-        CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
+        CHECK(pm_vault_decrypt(&vault, name1, name1_len, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
         CHECK(pw[0] == '\0');
         CHECK(pw_len == 0);
         memcpy(r01->data, saved, saved_len);
         r01->data[saved_len - 1u] ^= 0x01u;
         fill_chars(pw, 16, 'Y');
-        CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
+        CHECK(pm_vault_decrypt(&vault, name1, name1_len, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
         CHECK(pw[0] == '\0');
         memcpy(r01->data, saved, saved_len);
 
-        /* Stored name must equal the physical NVS key: tampering only the
-         * blob name makes the record ignored (legacy rNN exclusion rule). */
-        r01->data[PM_RECORD_NAME_OFFSET] = 'X';
-        CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_ERR_NOT_FOUND);
-        CHECK(name[0] == '\0');
-        fill_chars(pw, 16, 'Y');
-        CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_FOUND);
-        CHECK(pw[0] == '\0');
-        memcpy(r01->data, saved, saved_len);
-
-        /* Corrupt non-printable name metadata fails parsing/ignored. */
+        /* Corrupt non-printable name metadata fails parsing -> ignored. */
         r01->data[PM_RECORD_NAME_OFFSET] = 0x7f;
-        CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_ERR_NOT_FOUND);
-        CHECK(name[0] == '\0');
+        CHECK(pm_vault_exists(&vault, name1, name1_len, &exists) == PM_OK && !exists);
         fill_chars(pw, 16, 'Y');
-        CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_FOUND);
+        CHECK(pm_vault_decrypt(&vault, name1, name1_len, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_FOUND);
         CHECK(pw[0] == '\0');
         memcpy(r01->data, saved, saved_len);
 
-        /* Patching the header ID moves selector metadata to ID 3, but the
-         * record ID is bound into the real AES-GCM AAD. */
-        uint8_t copied[KV_DATA_MAX];
-        memcpy(copied, saved, saved_len);
-        copied[3] = 3;
-        memcpy(r01->data, copied, saved_len);
+        /* Stored name mismatch under the same key fails closed as corrupt. */
+        r01->data[PM_RECORD_NAME_OFFSET] = 'X';
+        CHECK(pm_vault_exists(&vault, name1, name1_len, &exists) == PM_ERR_CORRUPT);
         fill_chars(pw, 16, 'Y');
-        CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_NOT_FOUND);
-        CHECK(pm_vault_decrypt(&vault, 3, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
-        CHECK(pw[0] == '\0');
-        CHECK(pw_len == 0);
+        CHECK(pm_vault_decrypt(&vault, name1, name1_len, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
         memcpy(r01->data, saved, saved_len);
 
-        /* Consistent key/name pair still fails GCM because the name is AAD.
-         * Remove the original key so the header ID stays unique. */
+        /* Old v2 version byte is rejected/ignored, never read. */
+        r01->data[2] = 2u;
+        CHECK(pm_vault_exists(&vault, name1, name1_len, &exists) == PM_OK && !exists);
+        r01->data[2] = 3u;
+
+        /* Consistent key/name pair after renaming the plaintext name still
+         * fails GCM because the name is bound into the v3 AAD. */
         uint8_t copied_name[KV_DATA_MAX];
         memcpy(copied_name, saved, saved_len);
         copied_name[PM_RECORD_NAME_OFFSET] = 'X';
         CHECK(test_kv_erase(&env, name1) == 0);
         CHECK(test_kv_write(&env, "XitHub", copied_name, saved_len) == 0);
-        CHECK(pm_vault_get_name(&vault, 1, name, sizeof(name), &name_len) == PM_OK);
-        CHECK(strcmp(name, "XitHub") == 0);
+        CHECK(pm_vault_exists(&vault, "XitHub", 6, &exists) == PM_OK && exists);
         fill_chars(pw, 16, 'Y');
-        CHECK(pm_vault_decrypt(&vault, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
+        CHECK(pm_vault_decrypt(&vault, "XitHub", 6, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
         CHECK(pw[0] == '\0');
         CHECK(test_kv_erase(&env, "XitHub") == 0);
         CHECK(test_kv_write(&env, name1, saved, saved_len) == 0);
@@ -507,10 +522,9 @@ static void test_real_vault_roundtrip(void)
     pm_vault_t rebooted;
     CHECK(pm_vault_init(&rebooted, &ops) == PM_OK);
     CHECK(pm_vault_probe(&rebooted, &initialized) == PM_OK && initialized);
-    CHECK(pm_vault_get_name(&rebooted, 1, name, sizeof(name), &name_len) == PM_OK);
-    CHECK(strcmp(name, name1) == 0);
+    CHECK(pm_vault_exists(&rebooted, name1, name1_len, &exists) == PM_OK && exists);
     CHECK(pm_vault_unlock(&rebooted, local, strlen(local)) == PM_OK);
-    CHECK(pm_vault_decrypt(&rebooted, 1, pw, sizeof(pw), &pw_len) == PM_OK);
+    CHECK(pm_vault_decrypt(&rebooted, name1, name1_len, pw, sizeof(pw), &pw_len) == PM_OK);
     CHECK(strcmp(pw, pw1) == 0);
     CHECK(pw_len == strlen(pw1));
 
@@ -527,12 +541,12 @@ static void test_real_vault_roundtrip(void)
     if (r01_1) {
         CHECK(test_kv_write(&env2, name1, r01_1->data, r01_1->len) == 0);
         fill_chars(pw, 16, 'Y');
-        CHECK(pm_vault_decrypt(&vault2, 1, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
+        CHECK(pm_vault_decrypt(&vault2, name1, name1_len, pw, sizeof(pw), &pw_len) == PM_ERR_CORRUPT);
         CHECK(pw[0] == '\0');
         CHECK(pw_len == 0);
     }
 
-    printf("PASS real mbedTLS vault encrypt/decrypt/auth/name-AAD/tamper/reboot flow\n");
+    printf("PASS real mbedTLS v3 vault encrypt/decrypt/auth/name-AAD/tamper/v2-reject/reboot flow\n");
 }
 
 int main(void)

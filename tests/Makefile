@@ -109,9 +109,9 @@ test_key_definitions: test_key_definitions.c $(KEY_DEF_SRC) $(FUNCTION_KEY_NAMES
 	$(CC) $(CFLAGS) $(KEY_DEF_INCLUDES) $(KEY_DEF_SRC) $(FUNCTION_KEY_NAMES_SRC) \
 		test_key_definitions.c -o $@
 
-test_password_picker_policy: test_password_picker_policy.c $(PASSWORD_PICKER_POLICY_SRC) \
+test_password_picker_policy: test_password_picker_policy.c $(PASSWORD_PICKER_POLICY_SRC) $(PASSWORD_POLICY_SRC) \
                              ../components/password_manager/include/password_picker_policy.h
-	$(CC) $(CFLAGS) $(PASSWORD_INCLUDES) $(PASSWORD_PICKER_POLICY_SRC) \
+	$(CC) $(CFLAGS) $(PASSWORD_INCLUDES) $(PASSWORD_POLICY_SRC) $(PASSWORD_PICKER_POLICY_SRC) \
 		test_password_picker_policy.c -o $@
 
 test_function_key: test_function_key.c ../components/keymap/keymap.c \

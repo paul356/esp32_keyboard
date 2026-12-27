@@ -863,7 +863,9 @@ def check_password_backup_invariants(root, errors):
     header_path = root / "components" / "ble" / "private_include" / "layout_service.h"
     service_path = root / "components" / "ble" / "layout_service.c"
     backup_path = root / "components" / "password_manager" / "password_backup.c"
+    backup_hdr_path = root / "components" / "password_manager" / "include" / "password_backup.h"
     vault_path = root / "components" / "password_manager" / "password_vault.c"
+    vault_hdr_path = root / "components" / "password_manager" / "include" / "password_vault.h"
     if not header_path.is_file() or not service_path.is_file():
         errors.append("missing BLE layout service files")
         return
@@ -872,13 +874,17 @@ def check_password_backup_invariants(root, errors):
     expected_uuids = {
         "PASSWORD_BACKUP_DATA_CHAR_UUID": "0xE101",
         "PASSWORD_BACKUP_SELECT_CHAR_UUID": "0xE102",
-        "PASSWORD_BACKUP_INDEX_CHAR_UUID": "0xE103",
         "PASSWORD_ADMIN_COMMAND_CHAR_UUID": "0xE104",
         "PASSWORD_ADMIN_RESULT_CHAR_UUID": "0xE105",
     }
     for name, value in expected_uuids.items():
         if not re.search(r"#\s*define\s+" + name + r"\s+" + re.escape(value) + r"\b", header):
             errors.append(f"layout_service.h: missing {name} {value}")
+    for name in ("PASSWORD_BACKUP_INDEX_CHAR_UUID", "0xE103"):
+        if re.search(r"\b" + re.escape(name) + r"\b", header) or re.search(
+            r"\b" + re.escape(name) + r"\b", service
+        ):
+            errors.append(f"layout_service: legacy backup index {name} must be removed")
 
     if not _char_registration_ok(service, "PASSWORD_BACKUP_DATA_CHAR_UUID",
                                  "ESP_GATT_PERM_READ_ENCRYPTED",
@@ -888,10 +894,6 @@ def check_password_backup_invariants(root, errors):
                                  "ESP_GATT_PERM_WRITE_ENCRYPTED",
                                  "ESP_GATT_CHAR_PROP_BIT_WRITE"):
         errors.append("layout_service.c: backup select char must use encrypted write-only registration")
-    if not _char_registration_ok(service, "PASSWORD_BACKUP_INDEX_CHAR_UUID",
-                                 "ESP_GATT_PERM_READ_ENCRYPTED",
-                                 "ESP_GATT_CHAR_PROP_BIT_READ"):
-        errors.append("layout_service.c: backup index char must use encrypted read-only registration")
     if not _char_registration_ok(service, "PASSWORD_ADMIN_COMMAND_CHAR_UUID",
                                  "ESP_GATT_PERM_WRITE_ENCRYPTED",
                                  "ESP_GATT_CHAR_PROP_BIT_WRITE"):
@@ -901,9 +903,15 @@ def check_password_backup_invariants(root, errors):
                                  "ESP_GATT_CHAR_PROP_BIT_READ"):
         errors.append("layout_service.c: admin result char must use encrypted read-only registration")
 
+    char_adds = len(re.findall(r"\besp_ble_gatts_add_char\s*\(", service))
+    if char_adds != 13:
+        errors.append(
+            f"layout_service.c: expected 13 characteristic registrations, found {char_adds}"
+        )
+
     count_match = re.search(r"#\s*define\s+LAYOUT_SERVICE_HANDLE_COUNT\s+(\d+)\b", service)
-    if not count_match or int(count_match.group(1)) < 29:
-        errors.append("layout_service.c: LAYOUT_SERVICE_HANDLE_COUNT must cover all 14 characteristics")
+    if not count_match or int(count_match.group(1)) < 27:
+        errors.append("layout_service.c: LAYOUT_SERVICE_HANDLE_COUNT must cover 13 characteristics")
     if not re.search(r"esp_ble_gatts_create_service\s*\([^;]*LAYOUT_SERVICE_HANDLE_COUNT", service):
         errors.append("layout_service.c: create_service must use LAYOUT_SERVICE_HANDLE_COUNT")
 
@@ -915,8 +923,6 @@ def check_password_backup_invariants(root, errors):
     else:
         read_section = service[read_pos:write_pos]
         write_section = service[write_pos:exec_pos]
-        # E104 must never be read/executed from the READ branch and must be
-        # rejected there with READ_NOT_PERMIT.
         if re.search(r"\bpassword_manager_admin_command\b", read_section):
             errors.append("layout_service.c: admin command must not execute in the READ branch")
         e104_read = re.search(
@@ -925,7 +931,6 @@ def check_password_backup_invariants(root, errors):
         )
         if not e104_read:
             errors.append("layout_service.c: read of admin command char must return READ_NOT_PERMIT")
-        # E105 read returns the latest 8-byte result.
         e105_read = re.search(
             r"param->read\.handle\s*==\s*password_admin_result_char_handle",
             read_section,
@@ -934,7 +939,6 @@ def check_password_backup_invariants(root, errors):
             e105_read.end():e105_read.end() + 900
         ]:
             errors.append("layout_service.c: E105 read must return password_manager_admin_result")
-        # E104 write executes one complete frame synchronously.
         e104_write = re.search(
             r"param->write\.handle\s*==\s*password_admin_command_char_handle",
             write_section,
@@ -945,7 +949,6 @@ def check_password_backup_invariants(root, errors):
             errors.append("layout_service.c: E104 write must execute password_manager_admin_command")
         if not re.search(r"\bpassword_manager_admin_command\s*\(\s*param->write\.value\s*,\s*param->write\.len\b", write_section):
             errors.append("layout_service.c: E104 write must pass the complete write frame")
-        # E105 write must be rejected with WRITE_NOT_PERMIT.
         e105_write_ok = False
         for match in re.finditer(
             r"param->write\.handle\s*==\s*password_admin_result_char_handle", write_section
@@ -956,19 +959,34 @@ def check_password_backup_invariants(root, errors):
                 break
         if not e105_write_ok:
             errors.append("layout_service.c: write to admin result char must return WRITE_NOT_PERMIT")
-        # Prepared writes for E104 are rejected instead of entering macro paths.
         e104_prepare_ok = False
         for match in re.finditer(
             r"param->write\.handle\s*==\s*password_admin_command_char_handle", write_section
         ):
-            window = write_section[match.end():match.end() + 400]
+            window = write_section[match.end():match.end() + 500]
             if "ESP_GATT_WRITE_NOT_PERMIT" in window:
                 e104_prepare_ok = True
                 break
         if not e104_prepare_ok:
             errors.append("layout_service.c: E104 must reject prepared writes with WRITE_NOT_PERMIT")
+        # E102 select uses the structured parser and passes kind/offset/name.
+        e102_write = re.search(
+            r"param->write\.handle\s*==\s*password_backup_select_char_handle", write_section
+        )
+        if not e102_write:
+            errors.append("layout_service.c: missing E102 select write branch")
+        else:
+            window = write_section[e102_write.end():e102_write.end() + 1800]
+            for needed in ("pm_backup_parse_select", "password_manager_backup_select",
+                           "pm_backup_session_clear",
+                           "selection.kind", "selection.offset", "selection.name"):
+                if needed not in window:
+                    errors.append(f"layout_service.c: E102 write must use {needed}")
+        if "PASSWORD_BACKUP_INDEX_CHAR_UUID" in read_section or "password_backup_index" in read_section:
+            errors.append("layout_service.c: E103 index read must be removed")
+        if "PASSWORD_BACKUP_INDEX_CHAR_UUID" in write_section or "password_backup_index" in write_section:
+            errors.append("layout_service.c: E103 index write handling must be removed")
 
-    # Admin core must never add typing/input/report-target behavior or log secrets.
     admin_path = root / "components" / "password_manager" / "password_admin.c"
     admin_hdr_path = root / "components" / "password_manager" / "include" / "password_admin.h"
     if not admin_path.is_file() or not admin_hdr_path.is_file():
@@ -1011,42 +1029,108 @@ def check_password_backup_invariants(root, errors):
             errors.append("password_admin.h: missing pm_admin_execute")
 
     policy_hdr_path = root / "components" / "password_manager" / "include" / "password_policy.h"
-    if not policy_hdr_path.is_file():
-        errors.append("missing password_policy.h")
+    policy_src_path = root / "components" / "password_manager" / "password_policy.c"
+    if not policy_hdr_path.is_file() or not policy_src_path.is_file():
+        errors.append("missing password_policy.c/.h")
     else:
         policy_hdr = strip_c(policy_hdr_path.read_text(encoding="utf-8"))
+        policy_src = strip_c(policy_src_path.read_text(encoding="utf-8"))
         if not re.search(r"#\s*define\s+PM_NAME_MAX_LEN\s+15u\b", policy_hdr):
             errors.append("password_policy.h: PM_NAME_MAX_LEN must be 15")
+        if not re.search(r"#\s*define\s+PM_RECORD_FORMAT_VERSION\s+3u\b", policy_hdr):
+            errors.append("password_policy.h: PM_RECORD_FORMAT_VERSION must be 3")
+        if not re.search(r"#\s*define\s+PM_RECORD_HEADER_FIXED_LEN\s+4u\b", policy_hdr):
+            errors.append("password_policy.h: PM_RECORD_HEADER_FIXED_LEN must be 4 (no ID byte)")
+        if not re.search(r"#\s*define\s+PM_RECORD_AAD_MAX_LEN\s+\(PM_RECORD_HEADER_FIXED_LEN \+ PM_NAME_MAX_LEN\)", policy_hdr):
+            errors.append("password_policy.h: PM_RECORD_AAD_MAX_LEN must be 4+15")
         for needed in ("PM_ERR_DUPLICATE_NAME", "PM_ERR_RESERVED_NAME"):
             if needed not in policy_hdr:
                 errors.append(f"password_policy.h: missing {needed}")
+        for forbidden in ("PM_ID_MIN", "PM_ID_MAX", "pm_id_is_valid", "pm_find_free_id",
+                          "expected_id", "out_id"):
+            if forbidden in policy_hdr or forbidden in policy_src:
+                errors.append(f"password_policy: legacy ID symbol {forbidden} must be removed")
 
-    for symbol in ("password_manager_backup_index", "password_manager_backup_select",
-                   "password_manager_backup_read_chunk", "pm_backup_parse_select"):
-        if not re.search(r"\b" + symbol + r"\s*\(", service):
+    for symbol in ("password_manager_backup_select", "password_manager_backup_read_chunk",
+                   "pm_backup_parse_select", "pm_vault_read_name_list"):
+        if not re.search(r"\b" + symbol + r"\s*\(", service) and symbol in (
+            "password_manager_backup_select", "password_manager_backup_read_chunk"
+        ):
             errors.append(f"layout_service.c: missing {symbol} call")
-    if len(re.findall(r"\bpm_backup_session_init\s*\(", service)) < 3:
-        errors.append("layout_service.c: backup selection must be cleared on select/cleanup")
+    if re.search(r"\bpassword_manager_backup_index\b|\bpm_vault_backup_index\b|PM_BACKUP_INDEX_LEN", service):
+        errors.append("layout_service.c: legacy backup index API must be removed")
+    if len(re.findall(r"\bpm_backup_session_init\s*\(", service)) < 1:
+        errors.append("layout_service.c: fresh connection context must initialize backup session")
+    if len(re.findall(r"\bpm_backup_session_clear\s*\(", service)) < 4:
+        errors.append(
+            "layout_service.c: backup selection must be cleared/freed on select/cleanup/reject"
+        )
+    service_functions = _extract_functions(service)
+    cleanup_body = service_functions.get("cleanup_connection_data")
+    if cleanup_body is None or "pm_backup_session_clear" not in cleanup_body:
+        errors.append("layout_service.c: cleanup_connection_data must release backup snapshot")
+
+    if backup_hdr_path.is_file():
+        backup_hdr = strip_c(backup_hdr_path.read_text(encoding="utf-8"))
+        for name, value in (
+            ("PM_BACKUP_SELECT_PAYLOAD_MAX", "19u"),
+            ("PM_BACKUP_KIND_META", "0u"),
+            ("PM_BACKUP_KIND_NAME_LIST", "1u"),
+            ("PM_BACKUP_KIND_RECORD", "2u"),
+        ):
+            if not re.search(r"#\s*define\s+" + name + r"\s+" + re.escape(value) + r"\b", backup_hdr):
+                errors.append(f"password_backup.h: missing {name} {value}")
+        if "selector" in backup_hdr or "PM_BACKUP_INDEX" in backup_hdr:
+            errors.append("password_backup.h: selector/index ID protocol must be removed")
+        for symbol in ("pm_backup_session_init", "pm_backup_session_clear"):
+            if not re.search(r"\b" + symbol + r"\s*\(", backup_hdr):
+                errors.append(f"password_backup.h: missing {symbol} declaration")
+    else:
+        errors.append("missing password_backup.h")
+
+    if vault_hdr_path.is_file():
+        vault_hdr = strip_c(vault_hdr_path.read_text(encoding="utf-8"))
+        if "PM_BACKUP_INDEX_LEN" in vault_hdr or "backup_index" in vault_hdr:
+            errors.append("password_vault.h: backup index ID bitmask must be removed")
+        if not re.search(r"#\s*define\s+PM_KV_ERR_FULL\b", vault_hdr):
+            errors.append("password_vault.h: missing PM_KV_ERR_FULL storage-full signal")
+        if not re.search(r"\bpm_vault_snapshot_name_list\s*\(", vault_hdr):
+            errors.append("password_vault.h: missing single-scan snapshot name-list helper")
+    else:
+        errors.append("missing password_vault.h")
 
     vault = strip_c(vault_path.read_text(encoding="utf-8"))
     if re.search(r"\bpm_record_key\b", vault):
         errors.append("password_vault.c: pm_record_key must not exist in the name-key storage path")
     if not re.search(r"\bkv_iterate\b", vault):
         errors.append("password_vault.c: must enumerate name keys via kv_iterate")
+    for legacy in ("pm_id_is_valid", "pm_find_free_id", "PM_ID_MIN", "PM_ID_MAX",
+                   "pm_vault_resolve_id", "pm_vault_require_unique_ids",
+                   "pm_vault_backup_index", "pm_backup_index",
+                   "pm_vault_presence", "pm_vault_get_name"):
+        if re.search(r"\b" + legacy + r"\b", vault):
+            errors.append(f"password_vault.c: legacy ID symbol {legacy} must be removed")
     functions = _extract_functions(vault)
-    for needed in ("pm_vault_setup", "pm_vault_manage_lookup",
-                   "pm_vault_manage_update", "pm_vault_manage_delete"):
+    for needed in ("pm_vault_setup", "pm_vault_manage_update", "pm_vault_manage_delete"):
         body = functions.get(needed)
         if body is None:
             errors.append(f"password_vault.c: missing {needed}")
-        elif "pm_vault_require_unique_ids" not in body:
+        elif "pm_vault_require_integrity" not in body:
             errors.append(
-                f"password_vault.c: {needed} must fail closed on duplicate header IDs"
+                f"password_vault.c: {needed} must fail closed on ambiguous/malformed name keys"
             )
+    setup_body = functions.get("pm_vault_setup")
+    if setup_body is not None and (
+        "PM_KV_ERR_FULL" not in setup_body or "PM_ERR_FULL" not in setup_body
+    ):
+        errors.append("password_vault.c: pm_vault_setup must map PM_KV_ERR_FULL to PM_ERR_FULL")
+    lookup_body = functions.get("pm_vault_manage_lookup")
+    if lookup_body is None or "pm_vault_resolve_name" not in lookup_body:
+        errors.append("password_vault.c: pm_vault_manage_lookup must resolve canonical names")
     add_keyed = functions.get("pm_vault_add_keyed")
-    if add_keyed is None or "pm_vault_presence" not in add_keyed:
+    if add_keyed is None or "pm_vault_name_taken" not in add_keyed:
         errors.append(
-            "password_vault.c: pm_vault_add_keyed must validate unique header IDs"
+            "password_vault.c: pm_vault_add_keyed must reject duplicate canonical names"
         )
     if not re.search(r"if\s*\(\s*old_present\s*>\s*0\s*\)", vault):
         errors.append(
@@ -1056,7 +1140,9 @@ def check_password_backup_invariants(root, errors):
         r"\b(?:pm_vault_unlock|vault_key|unlocked|aes_gcm_encrypt|aes_gcm_decrypt|"
         r"pbkdf2_sha256|kv_write|kv_erase|random_bytes)\b"
     )
-    for func in ("pm_vault_backup_index", "pm_vault_read_raw_meta", "pm_vault_read_raw_record"):
+    for func in ("pm_vault_read_raw_meta", "pm_vault_read_raw_record",
+                 "pm_vault_snapshot_name_list", "pm_vault_name_list_len",
+                 "pm_vault_read_name_list"):
         body = functions.get(func)
         if body is None:
             errors.append(f"password_vault.c: missing {func}")
@@ -1072,12 +1158,16 @@ def check_password_backup_invariants(root, errors):
         manager_hdr = strip_c(manager_hdr_path.read_text(encoding="utf-8"))
         if ".kv_iterate = esp_kv_iterate" not in manager:
             errors.append("password_manager.c: must wire the NVS key iterator")
+        if "ESP_ERR_NVS_NOT_ENOUGH_SPACE" not in manager or "PM_KV_ERR_FULL" not in manager:
+            errors.append("password_manager.c: must map storage-full writes to PM_KV_ERR_FULL")
         if not re.search(r"\bpm_admin_execute\s*\(\s*&s_vault", manager):
             errors.append("password_manager.c: must execute admin frames against s_vault")
         if not re.search(r"\bpassword_manager_admin_command\b", manager_hdr) or not re.search(
             r"\bpassword_manager_admin_result\b", manager_hdr
         ):
             errors.append("password_manager.h: missing admin command/result API")
+        if re.search(r"\bpassword_manager_backup_index\b|\bPM_BACKUP_INDEX", manager + manager_hdr):
+            errors.append("password_manager: legacy backup index API must be removed")
         if not re.search(r"\bs_admin_result\b", manager):
             errors.append("password_manager.c: missing latest admin result storage")
         if "s_vault_mutex" not in manager or "s_admin_mutex" not in manager:
@@ -1088,9 +1178,83 @@ def check_password_backup_invariants(root, errors):
         if re.search(r"\b(?:kv_write|kv_erase|pm_vault_unlock|aes_gcm_decrypt|"
                      r"pbkdf2_sha256|vault_key|unlocked)\b", backup_code):
             errors.append("password_backup.c: backup model must be read-only and crypto-free")
+        if "pm_vault_snapshot_name_list" not in backup_code:
+            errors.append("password_backup.c: kind 1 must use the single-scan snapshot helper")
+        if "pm_vault_read_name_list" in backup_code or "pm_vault_name_list_len" in backup_code:
+            errors.append("password_backup.c: kind 1 must not repeat length+read scans")
+        if "pm_backup_require_meta" in backup_code:
+            errors.append("password_backup.c: SELECT must not add redundant metadata reads")
+        if "malloc" not in backup_code or "free" not in backup_code:
+            errors.append("password_backup.c: snapshots must be dynamically owned/freed")
+        backup_functions = _extract_functions(backup_code)
+        init_body = backup_functions.get("pm_backup_session_init")
+        if init_body is None or "memset" not in init_body or (
+            "free" in init_body or "magic" in init_body or
+            "pm_backup_session_clear" in init_body
+        ):
+            errors.append(
+                "password_backup.c: first-time init must zero without reading/freeing prior bytes"
+            )
+        clear_body = backup_functions.get("pm_backup_session_clear")
+        if clear_body is None or "free" not in clear_body or "memset" not in clear_body:
+            errors.append("password_backup.c: clear must wipe/free owned snapshot and zero")
     else:
         errors.append("missing password_backup.c")
 
+    # GUI/picker contracts: names only, no ID selection or fixed ID allocation.
+    gui_path = root / "components" / "display" / "keyboard_gui_passwords.c"
+    picker_src = root / "components" / "password_manager" / "password_picker_policy.c"
+    picker_hdr = root / "components" / "password_manager" / "include" / "password_picker_policy.h"
+    if not gui_path.is_file():
+        errors.append("missing keyboard_gui_passwords.c")
+    else:
+        gui_raw = gui_path.read_text(encoding="utf-8")
+        gui = strip_c(gui_raw)
+        for forbidden in ("gui->id", "entry->id", "password_gui_parse_id",
+                          "PM_ID_MAX", "PM_ID_MIN", "pm_picker_confirm(&gui->picker, gui->entries, gui->entry_count, &id)"):
+            if forbidden in gui:
+                errors.append(f"keyboard_gui_passwords.c: forbidden numeric ID symbol {forbidden}")
+        for pattern in (r"ID\s*%", r"ID 1-99", r"Saved ID", r"Typing ID", r"Typed ID",
+                        r"Delete ID", r"Deleted ID", r"Password ID", r"ID to delete",
+                        r"ID not found", r"Vault full \(99 ID"):
+            if re.search(pattern, gui_raw):
+                errors.append(f"keyboard_gui_passwords.c: forbidden ID UI string pattern {pattern}")
+        if "password_manager_count" not in gui:
+            errors.append("keyboard_gui_passwords.c: must size the name list dynamically via count")
+        if "PM_ID_MAX" in gui_raw:
+            errors.append("keyboard_gui_passwords.c: fixed PM_ID_MAX allocation must be removed")
+        gui_functions = _extract_functions(gui)
+        unselected_body = gui_functions.get("password_gui_handle_unselected_list")
+        if unselected_body is None or "list_loaded" not in unselected_body:
+            errors.append(
+                "keyboard_gui_passwords.c: Enter on empty/failed list must preserve load errors"
+            )
+        for action_name in ("password_gui_action_input", "password_gui_action_picker",
+                            "password_gui_action_delete"):
+            action_body = gui_functions.get(action_name)
+            if action_body is None or "password_gui_handle_unselected_list" not in action_body:
+                errors.append(
+                    f"keyboard_gui_passwords.c: {action_name} must use the guarded empty-list helper"
+                )
+            elif '"No saved passwords"' in action_body:
+                errors.append(
+                    f"keyboard_gui_passwords.c: {action_name} must not overwrite load errors"
+                )
+        load_body = gui_functions.get("password_gui_load_entries")
+        if load_body is None or "list_loaded = true" not in load_body:
+            errors.append("keyboard_gui_passwords.c: load_entries must record successful loads")
+    if not picker_src.is_file() or not picker_hdr.is_file():
+        errors.append("missing password_picker_policy.c/.h")
+    else:
+        ps = strip_c(picker_src.read_text(encoding="utf-8"))
+        ph = strip_c(picker_hdr.read_text(encoding="utf-8"))
+        for legacy in ("out_id", ".id", "uint8_t id"):
+            if legacy in ps or legacy in ph:
+                errors.append(f"password_picker_policy: legacy ID selector {legacy} must be removed")
+        if "pm_name_canonical_compare" not in ps:
+            errors.append("password_picker_policy.c: must sort by canonical name")
+        if "const pm_entry_t **" not in ph:
+            errors.append("password_picker_policy.h: confirm must return the selected entry")
 
 def main():
     root = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (

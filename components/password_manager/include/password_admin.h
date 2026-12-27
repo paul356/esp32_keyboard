@@ -63,11 +63,12 @@ extern "C" {
  *   4. concurrent admin command (busy)                         -> BUSY
  *   5. active shared lockout                                   -> LOCKED
  *   6. shared PBKDF2 authentication/lockout                    -> BAD_AUTH (or LOCKED)
- *   7. vault integrity check (duplicate header IDs)            -> INTERNAL
+ *   7. vault integrity check (ambiguous names/malformed v3 keys) -> INTERNAL
  *   8. semantic checks (target, duplicate, FULL) and execution -> status
  *
  * The integrity check runs before any scenario mutation or metadata write;
- * duplicate header IDs fail closed without repairing/overwriting/erasing.
+ * ambiguous canonical names or malformed name-key v3 records fail closed
+ * without repairing/overwriting/erasing.
  * Malformed frames and reserved names never invoke PBKDF2 or touch lockout.
  * `busy` is supplied by the firmware facade's non-blocking admin mutex; the
  * pure core still validates the frame and reserved names first.

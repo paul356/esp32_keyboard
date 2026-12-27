@@ -2,8 +2,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
  * Pure, host-testable read-only encrypted vault backup selection helper.
- * Stores a snapshot of one raw NVS blob (metadata or one record) per BLE
- * connection and serves bounded chunks without decrypting or unlocking.
+ * Stores a snapshot of one virtual/raw blob (metadata, sorted name list or
+ * one record) per BLE connection and serves bounded chunks without
+ * decrypting or unlocking.
  */
 
 #pragma once
@@ -18,33 +19,63 @@
 extern "C" {
 #endif
 
-#define PM_BACKUP_SELECT_PAYLOAD_LEN 4u
-#define PM_BACKUP_SELECTOR_META      0u
-#define PM_BACKUP_RESERVED_BYTE      0u
+#define PM_BACKUP_SELECT_PAYLOAD_MAX 19u
+
+#define PM_BACKUP_KIND_META      0u
+#define PM_BACKUP_KIND_NAME_LIST 1u
+#define PM_BACKUP_KIND_RECORD    2u
+
 #define PM_BACKUP_MAX_BLOB_LEN \
     ((PM_RECORD_BLOB_MAX > PM_META_BLOB_LEN) ? PM_RECORD_BLOB_MAX : PM_META_BLOB_LEN)
 
+/* Parsed 0xE102 select frame:
+ * [0]=kind, [1]=offset_lo, [2]=offset_hi, [3]=name_len, [4..]=name bytes.
+ * kind 0 (raw meta) and 1 (name-list) require a 4-byte frame with
+ * name_len=0. kind 2 (raw record) requires a valid trimmed 1..15-byte
+ * non-reserved plaintext name and frame length 4+name_len (<= 19). */
+typedef struct {
+    uint8_t kind;
+    uint16_t offset;
+    uint8_t name_len;
+    char name[PM_NAME_MAX_LEN + 1];
+} pm_backup_select_t;
+
 typedef struct {
     bool valid;
-    uint8_t selector;
+    uint8_t kind;
     uint16_t offset;
-    uint16_t data_len;
-    uint8_t data[PM_BACKUP_MAX_BLOB_LEN];
+    uint8_t *data;
+    size_t data_len;
+    uint64_t magic; /* set only for an allocated snapshot after safe init */
 } pm_backup_session_t;
 
-/* Wipe and clear a backup selection (also used on init/disconnect). */
+/* First-time initializer / safe reset: unconditionally zeroes the struct
+ * without inspecting any prior bytes or freeing anything. Call once before any
+ * other session API on freshly declared or zeroed storage. If the session may
+ * own a snapshot, release it with pm_backup_session_clear() first. */
 void pm_backup_session_init(pm_backup_session_t *session);
 
-/* Parse the 4-byte select payload [selector, offset_lo, offset_hi, 0].
- * Rejects wrong length, non-zero reserved byte and invalid selector. */
-pm_status_t pm_backup_parse_select(const uint8_t *payload, size_t len,
-                                   uint8_t *selector, uint16_t *offset);
+/* Release an initialized/zero-initialized session: wipes and frees its owned
+ * snapshot (if any), then zeroes the struct. Must only be called on storage
+ * previously initialized by pm_backup_session_init() or zero-initialized.
+ * Safe to call repeatedly and on an already-clear session. */
+void pm_backup_session_clear(pm_backup_session_t *session);
 
-/* Fail-closed: clears any previous selection first, then snapshots the raw
- * metadata blob (selector 0) or the raw record blob (selector 1..99).
- * Records require a structurally valid initialized vault metadata blob. */
+/* Parse one 4..19-byte select frame. Rejects wrong length, unknown kind,
+ * name bytes for kind 0/1, invalid/untrimmed/reserved names for kind 2. */
+pm_status_t pm_backup_parse_select(const uint8_t *payload, size_t len,
+                                   pm_backup_select_t *out);
+
+/* Fail-closed: clears any previous selection first (session must have been
+ * initialized with pm_backup_session_init), then snapshots the raw metadata
+ * blob (kind 0), the sorted virtual name-list blob (kind 1, built from one
+ * metadata validation and one NVS scan per SELECT), or the raw v3 record blob
+ * selected by name (kind 2). All kinds require structurally valid initialized
+ * vault metadata. Snapshot ownership stays with the session and is
+ * released by pm_backup_session_clear(), the next select, or an error path. */
 pm_status_t pm_backup_select(pm_vault_t *vault, pm_backup_session_t *session,
-                             uint8_t selector, uint16_t offset);
+                             uint8_t kind, uint16_t offset,
+                             const char *name, size_t name_len);
 
 /* Copy at most max_chunk bytes from the selected offset. Does not mutate
  * the selection and returns fewer bytes at the blob end (0 at/after EOF,

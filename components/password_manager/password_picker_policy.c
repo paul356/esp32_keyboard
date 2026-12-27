@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Pure, host-testable password ID picker selection policy.
+ * Pure, host-testable password name picker selection policy.
  */
 
 #include "password_picker_policy.h"
@@ -14,7 +14,10 @@ void pm_picker_sort_entries(pm_entry_t *entries, size_t count)
     for (size_t i = 1u; i < count; i++) {
         pm_entry_t key = entries[i];
         size_t j = i;
-        while (j > 0u && entries[j - 1u].id > key.id) {
+        while (j > 0u &&
+               pm_name_canonical_compare(entries[j - 1u].name,
+                                         entries[j - 1u].name_len,
+                                         key.name, key.name_len) > 0) {
             entries[j] = entries[j - 1u];
             j--;
         }
@@ -62,15 +65,15 @@ bool pm_picker_move(pm_picker_state_t *state, int direction)
 }
 
 bool pm_picker_confirm(const pm_picker_state_t *state, const pm_entry_t *entries,
-                       size_t entry_count, uint8_t *out_id)
+                       size_t entry_count, const pm_entry_t **out_entry)
 {
-    if (!state || !entries || !out_id || state->count == 0u) {
+    if (!state || !entries || !out_entry || state->count == 0u) {
         return false;
     }
     if (state->selected >= state->count || state->selected >= entry_count) {
         return false;
     }
-    *out_id = entries[state->selected].id;
+    *out_entry = &entries[state->selected];
     return true;
 }
 

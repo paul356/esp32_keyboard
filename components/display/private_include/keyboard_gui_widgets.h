@@ -360,7 +360,7 @@ esp_err_t keyboard_gui_passwords_prepare_picker(struct menu_item *self);
 esp_err_t keyboard_gui_post_passwords(struct menu_item *self);
 
 /**
- * @brief Open the password ID picker directly (function key entry point)
+ * @brief Open the password name picker directly (function key entry point)
  */
 void keyboard_gui_passwords_open_picker(void);
 

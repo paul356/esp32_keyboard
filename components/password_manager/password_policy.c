@@ -34,11 +34,6 @@ bool pm_is_printable_nonspace(uint8_t c)
     return c >= 0x21u && c <= 0x7Eu;
 }
 
-bool pm_id_is_valid(uint8_t id)
-{
-    return id >= PM_ID_MIN && id <= PM_ID_MAX;
-}
-
 void pm_trim_name(const char *name, size_t len,
                   const char **trimmed, size_t *trimmed_len)
 {
@@ -87,6 +82,35 @@ bool pm_name_canonical_equal(const char *a, size_t a_len,
         }
     }
     return true;
+}
+
+int pm_name_canonical_compare(const char *a, size_t a_len,
+                              const char *b, size_t b_len)
+{
+    if (!a || !b) {
+        if (a == b) {
+            return 0;
+        }
+        return a ? 1 : -1;
+    }
+    size_t common = a_len < b_len ? a_len : b_len;
+    for (size_t i = 0; i < common; i++) {
+        unsigned char ca = (unsigned char)pm_ascii_lower(a[i]);
+        unsigned char cb = (unsigned char)pm_ascii_lower(b[i]);
+        if (ca < cb) {
+            return -1;
+        }
+        if (ca > cb) {
+            return 1;
+        }
+    }
+    if (a_len < b_len) {
+        return -1;
+    }
+    if (a_len > b_len) {
+        return 1;
+    }
+    return 0;
 }
 
 bool pm_name_is_reserved(const char *name, size_t len)
@@ -251,20 +275,6 @@ pm_status_t pm_generate_password(char *out, size_t out_size, size_t length,
     return PM_OK;
 }
 
-pm_status_t pm_find_free_id(const uint8_t *presence, size_t presence_len, uint8_t *out_id)
-{
-    if (!presence || !out_id || presence_len < (size_t)PM_ID_MAX + 1u) {
-        return PM_ERR_INVALID_ARG;
-    }
-    for (uint8_t id = PM_ID_MIN; id <= PM_ID_MAX; id++) {
-        if (presence[id] == 0) {
-            *out_id = id;
-            return PM_OK;
-        }
-    }
-    return PM_ERR_FULL;
-}
-
 static void pm_put_u32le(uint8_t *p, uint32_t v)
 {
     p[0] = (uint8_t)(v & 0xFFu);
@@ -338,16 +348,13 @@ pm_status_t pm_meta_parse_blob(const uint8_t *blob, size_t len, pm_meta_fields_t
     return PM_OK;
 }
 
-pm_status_t pm_record_make_aad(uint8_t id, const char *name, size_t name_len,
+pm_status_t pm_record_make_aad(const char *name, size_t name_len,
                                uint8_t out[PM_RECORD_AAD_MAX_LEN], size_t *out_len)
 {
     if (!out || !out_len) {
         return PM_ERR_INVALID_ARG;
     }
     *out_len = 0;
-    if (!pm_id_is_valid(id)) {
-        return PM_ERR_INVALID_ARG;
-    }
     pm_status_t st = pm_validate_name(name, name_len);
     if (st != PM_OK) {
         return st;
@@ -359,15 +366,13 @@ pm_status_t pm_record_make_aad(uint8_t id, const char *name, size_t name_len,
     out[0] = (uint8_t)PM_RECORD_MAGIC_0;
     out[1] = (uint8_t)PM_RECORD_MAGIC_1;
     out[2] = (uint8_t)PM_RECORD_FORMAT_VERSION;
-    out[3] = id;
-    out[4] = (uint8_t)name_len;
+    out[3] = (uint8_t)name_len;
     memcpy(&out[PM_RECORD_NAME_OFFSET], name, name_len);
     *out_len = header_len;
     return PM_OK;
 }
 
-pm_status_t pm_record_build_blob(uint8_t id,
-                                 const char *name, size_t name_len,
+pm_status_t pm_record_build_blob(const char *name, size_t name_len,
                                  const uint8_t nonce[PM_NONCE_LEN],
                                  const uint8_t *ciphertext, size_t ciphertext_len,
                                  const uint8_t tag[PM_TAG_LEN],
@@ -382,7 +387,7 @@ pm_status_t pm_record_build_blob(uint8_t id,
     }
     uint8_t aad[PM_RECORD_AAD_MAX_LEN];
     size_t header_len = 0;
-    pm_status_t st = pm_record_make_aad(id, name, name_len, aad, &header_len);
+    pm_status_t st = pm_record_make_aad(name, name_len, aad, &header_len);
     if (st != PM_OK) {
         return st;
     }
@@ -400,7 +405,7 @@ pm_status_t pm_record_build_blob(uint8_t id,
     return PM_OK;
 }
 
-pm_status_t pm_record_parse_blob(const uint8_t *blob, size_t len, uint8_t expected_id,
+pm_status_t pm_record_parse_blob(const uint8_t *blob, size_t len,
                                  pm_record_info_t *out)
 {
     if (!blob || !out) {
@@ -414,14 +419,7 @@ pm_status_t pm_record_parse_blob(const uint8_t *blob, size_t len, uint8_t expect
         blob[2] != (uint8_t)PM_RECORD_FORMAT_VERSION) {
         return PM_ERR_CORRUPT;
     }
-    uint8_t id = blob[3];
-    if (!pm_id_is_valid(id)) {
-        return PM_ERR_CORRUPT;
-    }
-    if (expected_id != 0 && id != expected_id) {
-        return PM_ERR_CORRUPT;
-    }
-    size_t name_len = blob[4];
+    size_t name_len = blob[3];
     if (name_len < PM_NAME_MIN_LEN || name_len > PM_NAME_MAX_LEN) {
         return PM_ERR_CORRUPT;
     }
@@ -441,7 +439,6 @@ pm_status_t pm_record_parse_blob(const uint8_t *blob, size_t len, uint8_t expect
         return PM_ERR_CORRUPT;
     }
     memset(out, 0, sizeof(*out));
-    out->id = id;
     memcpy(out->name, name, name_len);
     out->name[name_len] = '\0';
     out->name_len = name_len;

@@ -59,6 +59,7 @@ typedef struct {
     bool fail_decrypt;
     int fail_decrypt_call_at;
     bool fail_write;
+    bool fail_full;
     bool fail_read;
     bool fail_erase;
     bool fail_erase_removes_key;
@@ -290,6 +291,9 @@ static int fake_kv_read(void *ctx, const char *key, uint8_t *out, size_t cap, si
 static int fake_kv_write(void *ctx, const char *key, const uint8_t *data, size_t len)
 {
     admin_env_t *env = (admin_env_t *)ctx;
+    if (env->fail_full) {
+        return PM_KV_ERR_FULL;
+    }
     if (env->fail_write) {
         return -1;
     }
@@ -571,8 +575,9 @@ static void do_setup(admin_env_t *env, pm_vault_t *vault,
     (void)env;
 }
 
-static bool decrypt_via_vault(pm_vault_t *vault, const char *local, uint8_t id,
-                              char *out, size_t cap, size_t *out_len)
+static bool decrypt_via_vault(pm_vault_t *vault, const char *local,
+                              const char *name, char *out, size_t cap,
+                              size_t *out_len)
 {
     if (pm_vault_is_unlocked(vault)) {
         pm_vault_lock(vault);
@@ -580,7 +585,7 @@ static bool decrypt_via_vault(pm_vault_t *vault, const char *local, uint8_t id,
     if (pm_vault_unlock(vault, local, strlen(local)) != PM_OK) {
         return false;
     }
-    pm_status_t st = pm_vault_decrypt(vault, id, out, cap, out_len);
+    pm_status_t st = pm_vault_decrypt(vault, name, strlen(name), out, cap, out_len);
     pm_vault_lock(vault);
     return st == PM_OK;
 }
@@ -619,9 +624,52 @@ static bool password_matches_mask(const char *pw, size_t len, uint8_t mask)
     return true;
 }
 
-static uint8_t blob_header_id(const fake_kv_entry_t *entry)
+static bool blob_is_v3_named(const fake_kv_entry_t *entry, const char *name)
 {
-    return (entry && entry->len >= PM_RECORD_HEADER_FIXED_LEN) ? entry->data[3] : 0;
+    if (!entry || !name || entry->len < PM_RECORD_HEADER_FIXED_LEN) {
+        return false;
+    }
+    size_t len = strlen(name);
+    return entry->data[0] == 'P' &&
+           entry->data[1] == 'R' &&
+           entry->data[2] == PM_RECORD_FORMAT_VERSION &&
+           entry->data[3] == len &&
+           len <= PM_NAME_MAX_LEN &&
+           entry->len >= PM_RECORD_NAME_OFFSET + len &&
+           memcmp(&entry->data[PM_RECORD_NAME_OFFSET], name, len) == 0;
+}
+
+static bool vault_name_list_has(pm_vault_t *vault, const char *name)
+{
+    uint8_t buf[2048];
+    size_t len = 0;
+    if (pm_vault_read_name_list(vault, buf, sizeof(buf), &len) != PM_OK) {
+        return false;
+    }
+    size_t nlen = strlen(name);
+    if (nlen > PM_NAME_MAX_LEN) {
+        return false;
+    }
+    uint8_t needle[PM_NAME_MAX_LEN + 1];
+    needle[0] = (uint8_t)nlen;
+    memcpy(&needle[1], name, nlen);
+    return bytes_contain(buf, len, needle, 1u + nlen);
+}
+
+static bool raw_record_matches(admin_env_t *env, pm_vault_t *vault,
+                               const char *name, const char *key)
+{
+    const fake_kv_entry_t *entry = kv_get(env, key);
+    if (!entry) {
+        return false;
+    }
+    uint8_t raw[PM_RECORD_BLOB_MAX];
+    size_t raw_len = 0;
+    if (pm_vault_read_raw_record(vault, name, strlen(name),
+                                 raw, sizeof(raw), &raw_len) != PM_OK) {
+        return false;
+    }
+    return raw_len == entry->len && memcmp(raw, entry->data, raw_len) == 0;
 }
 
 static void blob_nonce(const fake_kv_entry_t *entry, uint8_t out[PM_NONCE_LEN])
@@ -631,7 +679,7 @@ static void blob_nonce(const fake_kv_entry_t *entry, uint8_t out[PM_NONCE_LEN])
         memset(out, 0, PM_NONCE_LEN);
         return;
     }
-    size_t name_len = entry->data[4];
+    size_t name_len = entry->data[3];
     if (PM_RECORD_NONCE_OFFSET(name_len) + PM_NONCE_LEN > entry->len) {
         memset(out, 0, PM_NONCE_LEN);
         return;
@@ -639,26 +687,46 @@ static void blob_nonce(const fake_kv_entry_t *entry, uint8_t out[PM_NONCE_LEN])
     memcpy(out, &entry->data[PM_RECORD_NONCE_OFFSET(name_len)], PM_NONCE_LEN);
 }
 
-static size_t craft_valid_record(uint8_t id, const char *name,
+static size_t craft_valid_record(const char *name,
                                  uint8_t *blob, size_t cap)
 {
     uint8_t nonce[PM_NONCE_LEN];
     uint8_t ciphertext[PM_RECORD_PASSWORD_MAX];
     uint8_t tag[PM_TAG_LEN];
     for (size_t i = 0; i < sizeof(nonce); i++) {
-        nonce[i] = (uint8_t)(id * 13u + i + 1u);
+        nonce[i] = (uint8_t)(i * 13u + 1u);
     }
     for (size_t i = 0; i < sizeof(ciphertext); i++) {
-        ciphertext[i] = (uint8_t)(id * 7u + i + 3u);
+        ciphertext[i] = (uint8_t)(i * 7u + 3u);
     }
     for (size_t i = 0; i < sizeof(tag); i++) {
-        tag[i] = (uint8_t)(id * 3u + i + 0x40u);
+        tag[i] = (uint8_t)(i + 0x40u);
     }
     size_t blob_len = 0;
-    CHECK(pm_record_build_blob(id, name, strlen(name), nonce,
+    CHECK(pm_record_build_blob(name, strlen(name), nonce,
                                ciphertext, 10, tag,
                                blob, cap, &blob_len) == PM_OK);
     return blob_len;
+}
+
+static size_t craft_v2_record(const char *name, uint8_t id,
+                              uint8_t *blob, size_t cap)
+{
+    size_t nlen = strlen(name);
+    size_t total = 5u + nlen + PM_NONCE_LEN + 10u + PM_TAG_LEN;
+    if (!blob || total > cap) {
+        return 0;
+    }
+    blob[0] = 'P';
+    blob[1] = 'R';
+    blob[2] = 2u;
+    blob[3] = id;
+    blob[4] = (uint8_t)nlen;
+    memcpy(&blob[5], name, nlen);
+    for (size_t i = 5u + nlen; i < total; i++) {
+        blob[i] = (uint8_t)(i + 0x23u);
+    }
+    return total;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -672,7 +740,6 @@ static void test_setup_add_names_and_nvs_keys(void)
     uint8_t result[PM_ADMIN_RESULT_LEN];
     uint8_t frame[PM_ADMIN_FRAME_MAX_LEN];
 
-    /* Pin the wire constants/status values from the issue contract. */
     CHECK(PM_ADMIN_VERSION == 1u);
     CHECK(PM_ADMIN_FRAME_HEADER_LEN == 10u);
     CHECK(PM_ADMIN_FRAME_MAX_LEN == 168u);
@@ -718,9 +785,8 @@ static void test_setup_add_names_and_nvs_keys(void)
     CHECK(work != NULL);
     CHECK(kv_get(&env, " Work ") == NULL);
     CHECK(kv_get(&env, "r01") == NULL);
-    CHECK(work && work->data[0] == 'P' && work->data[1] == 'R' &&
-          work->data[2] == PM_RECORD_FORMAT_VERSION);
-    CHECK(work && work->data[3] == 1 && work->data[4] == 4);
+    CHECK(work && blob_is_v3_named(work, "Work"));
+    CHECK(work && work->data[2] == 3u && work->data[3] == 4u);
     CHECK(work && memcmp(&work->data[PM_RECORD_NAME_OFFSET], "Work", 4) == 0);
     CHECK(!kv_contains_text(&env, pw1));
     CHECK(!bytes_contain_str(result, sizeof(result), pw1));
@@ -732,11 +798,12 @@ static void test_setup_add_names_and_nvs_keys(void)
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_OK);
     fake_kv_entry_t *mypass = kv_get(&env, "My Pass");
-    CHECK(mypass != NULL && blob_header_id(mypass) == 2);
+    CHECK(mypass != NULL && blob_is_v3_named(mypass, "My Pass"));
     char decrypted[PM_PASSWORD_MAX_LEN + 1];
     size_t dec_len = 0;
     memset(decrypted, 0, sizeof(decrypted));
-    CHECK(decrypt_via_vault(&vault, local, 2, decrypted, sizeof(decrypted), &dec_len));
+    CHECK(decrypt_via_vault(&vault, local, "My Pass",
+                            decrypted, sizeof(decrypted), &dec_len));
     CHECK(dec_len == PM_GEN_DEFAULT_LEN && strlen(decrypted) == PM_GEN_DEFAULT_LEN);
     CHECK(password_matches_mask(decrypted, dec_len, PM_CHARSET_ALL));
     CHECK(!kv_contains_text(&env, decrypted));
@@ -749,7 +816,7 @@ static void test_setup_add_names_and_nvs_keys(void)
                      local, NULL, "Alice", "AlicePass1!");
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_OK);
-    CHECK(kv_get(&env, "Alice") != NULL && blob_header_id(kv_get(&env, "Alice")) == 3);
+    CHECK(kv_get(&env, "Alice") != NULL && blob_is_v3_named(kv_get(&env, "Alice"), "Alice"));
     CHECK(kv_get(&env, "alice") == NULL);
 
     int writes_before = env.write_calls;
@@ -760,7 +827,6 @@ static void test_setup_add_names_and_nvs_keys(void)
     check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_DUPLICATE_NAME);
     CHECK(env.write_calls == writes_before);
 
-    /* Reserved meta names are rejected before auth/PBKDF2. */
     const char *reserved_names[] = { "meta", "Meta", " meta ", "META" };
     for (size_t i = 0; i < sizeof(reserved_names) / sizeof(reserved_names[0]); i++) {
         int kdf_before = env.pbkdf2_calls;
@@ -775,7 +841,6 @@ static void test_setup_add_names_and_nvs_keys(void)
     }
     CHECK(kv_get(&env, "Meta") == NULL);
 
-    /* Name boundary 15 accepted, 16/empty/space-only/non-ASCII/control rejected. */
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_ADD,
                      0, PM_ADMIN_MODE_MANUAL, 0, 0,
                      local, NULL, "ABCDEFGHIJKLMNO", "Fifteen1!");
@@ -806,7 +871,6 @@ static void test_setup_add_names_and_nvs_keys(void)
         CHECK(env.write_calls == writes_before);
     }
 
-    /* Internal spaces are significant; legitimate rNN-looking name is a key. */
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_ADD,
                      0, PM_ADMIN_MODE_MANUAL, 0, 0,
                      local, NULL, "my site", "MyPass12!");
@@ -821,19 +885,23 @@ static void test_setup_add_names_and_nvs_keys(void)
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_OK);
     fake_kv_entry_t *legit = kv_get(&env, "r42");
-    CHECK(legit != NULL && legit->data[4] == 3);
-    CHECK(legit && memcmp(&legit->data[PM_RECORD_NAME_OFFSET], "r42", 3) == 0);
+    CHECK(legit != NULL && blob_is_v3_named(legit, "r42"));
     CHECK(kv_get(&env, "r01") == NULL && kv_get(&env, "r02") == NULL);
 
-    /* Backup index sees the header IDs of name-keyed records only. */
-    uint8_t mask[PM_BACKUP_INDEX_LEN];
-    memset(mask, 0, sizeof(mask));
-    CHECK(pm_vault_backup_index(&vault, mask) == PM_OK);
-    CHECK(mask[0] == 0x3Fu); /* ids 1..6 */
-    CHECK(mask[1] == 0x00u);
+    /* Backup name-list and raw-by-name views contain all valid names/bytes. */
+    const char *expected_names[] = {
+        "Work", "My Pass", "Alice", "ABCDEFGHIJKLMNO", "my site", "r42",
+    };
+    for (size_t i = 0; i < sizeof(expected_names) / sizeof(expected_names[0]); i++) {
+        CHECK(vault_name_list_has(&vault, expected_names[i]));
+    }
+    CHECK(!vault_name_list_has(&vault, "Work "));
+    CHECK(!vault_name_list_has(&vault, "r01"));
+    CHECK(raw_record_matches(&env, &vault, "Work", "Work"));
+    CHECK(raw_record_matches(&env, &vault, "r42", "r42"));
 
     pm_secure_zero(frame, sizeof(frame));
-    printf("PASS admin SETUP/ADD name keys, trimming, duplicates, reserved and bounds\n");
+    printf("PASS admin SETUP/ADD name keys, v3 bytes, trimming, duplicates and bounds\n");
 }
 
 static void expect_invalid(pm_vault_t *vault, admin_env_t *env,
@@ -1067,7 +1135,6 @@ static void test_generation_and_manual_passwords(void)
     do_setup(&env, &vault, local, result);
 
     const size_t lengths[] = { 8, 16, 23, 37, 64 };
-    uint8_t id = 0;
     for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
         char name[PM_NAME_MAX_LEN + 1];
         snprintf(name, sizeof(name), "Gen %zu", i);
@@ -1076,13 +1143,12 @@ static void test_generation_and_manual_passwords(void)
                                 (uint8_t)lengths[i], local, NULL, name, NULL);
         run_admin(&vault, frame, len, false, result);
         check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_OK);
-        id++;
         fake_kv_entry_t *entry = kv_get(&env, name);
-        CHECK(entry != NULL && blob_header_id(entry) == id);
+        CHECK(entry != NULL && blob_is_v3_named(entry, name));
         char pw[PM_PASSWORD_MAX_LEN + 1];
         size_t pw_len = 0;
         memset(pw, 0, sizeof(pw));
-        CHECK(decrypt_via_vault(&vault, local, id, pw, sizeof(pw), &pw_len));
+        CHECK(decrypt_via_vault(&vault, local, name, pw, sizeof(pw), &pw_len));
         CHECK(pw_len == lengths[i]);
         CHECK(password_matches_mask(pw, pw_len, PM_CHARSET_ALL));
         CHECK(!kv_contains_text(&env, pw));
@@ -1090,7 +1156,6 @@ static void test_generation_and_manual_passwords(void)
         pm_secure_zero(pw, sizeof(pw));
     }
 
-    /* Every non-empty charset subset at length 16 and a mid length. */
     for (uint8_t mask = 1; mask < 16; mask++) {
         char name[PM_NAME_MAX_LEN + 1];
         snprintf(name, sizeof(name), "Mask %u", (unsigned)mask);
@@ -1100,26 +1165,23 @@ static void test_generation_and_manual_passwords(void)
                                 (uint8_t)gen_len, local, NULL, name, NULL);
         run_admin(&vault, frame, len, false, result);
         check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_OK);
-        id++;
         fake_kv_entry_t *entry = kv_get(&env, name);
-        CHECK(entry != NULL && blob_header_id(entry) == id);
+        CHECK(entry != NULL && blob_is_v3_named(entry, name));
         char pw[PM_PASSWORD_MAX_LEN + 1];
         size_t pw_len = 0;
         memset(pw, 0, sizeof(pw));
-        CHECK(decrypt_via_vault(&vault, local, id, pw, sizeof(pw), &pw_len));
+        CHECK(decrypt_via_vault(&vault, local, name, pw, sizeof(pw), &pw_len));
         CHECK(pw_len == gen_len);
         CHECK(password_matches_mask(pw, pw_len, mask));
         pm_secure_zero(pw, sizeof(pw));
     }
 
-    /* Fresh nonce for consecutive writes. */
     uint8_t nonce_a[PM_NONCE_LEN];
     uint8_t nonce_b[PM_NONCE_LEN];
     blob_nonce(kv_get(&env, "Gen 0"), nonce_a);
     blob_nonce(kv_get(&env, "Gen 1"), nonce_b);
     CHECK(memcmp(nonce_a, nonce_b, PM_NONCE_LEN) != 0);
 
-    /* Manual password lengths 8 and 64 accepted and stored/decrypted exactly. */
     const char *manual8 = "Manual1!";
     char manual64[65];
     memset(manual64, 'M', 64);
@@ -1133,11 +1195,10 @@ static void test_generation_and_manual_passwords(void)
                                 local, NULL, names[i], passwords[i]);
         run_admin(&vault, frame, len, false, result);
         check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_OK);
-        id++;
         char pw[PM_PASSWORD_MAX_LEN + 1];
         size_t pw_len = 0;
         memset(pw, 0, sizeof(pw));
-        CHECK(decrypt_via_vault(&vault, local, id, pw, sizeof(pw), &pw_len));
+        CHECK(decrypt_via_vault(&vault, local, names[i], pw, sizeof(pw), &pw_len));
         CHECK(pw_len == pw_lens[i] && memcmp(pw, passwords[i], pw_len) == 0);
         CHECK(!kv_contains_text(&env, passwords[i]));
         pm_secure_zero(pw, sizeof(pw));
@@ -1147,7 +1208,7 @@ static void test_generation_and_manual_passwords(void)
     printf("PASS admin generated lengths/masks and manual password rules\n");
 }
 
-static void test_update_delete_rollback_and_ids(void)
+static void test_update_delete_rollback_and_names(void)
 {
     admin_env_t env;
     pm_vault_t vault;
@@ -1167,11 +1228,8 @@ static void test_update_delete_rollback_and_ids(void)
     check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_OK);
 
     fake_kv_entry_t *work = kv_get(&env, "Work");
-    CHECK(work != NULL && blob_header_id(work) == 1);
-    CHECK(pm_vault_backup_index(&vault, (uint8_t[PM_BACKUP_INDEX_LEN]){0}) == PM_OK);
-    uint8_t mask[PM_BACKUP_INDEX_LEN];
-    memset(mask, 0, sizeof(mask));
-    CHECK(pm_vault_backup_index(&vault, mask) == PM_OK && mask[0] == 0x01u);
+    CHECK(work != NULL && blob_is_v3_named(work, "Work"));
+    CHECK(vault_name_list_has(&vault, "Work"));
     uint8_t old_blob[FAKE_KV_DATA_MAX];
     size_t old_blob_len = work ? work->len : 0;
     uint8_t old_nonce[PM_NONCE_LEN];
@@ -1180,7 +1238,7 @@ static void test_update_delete_rollback_and_ids(void)
         blob_nonce(work, old_nonce);
     }
 
-    /* Rename-only Work -> Home with fresh nonce, same ID/password. */
+    /* Rename-only Work -> Home with fresh nonce, same password. */
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_UPDATE,
                      PM_ADMIN_FLAG_CHANGE_NAME, 0, 0, 0,
                      local, "Work", "Home", NULL);
@@ -1189,8 +1247,8 @@ static void test_update_delete_rollback_and_ids(void)
     CHECK(!pm_vault_is_unlocked(&vault));
     CHECK(kv_get(&env, "Work") == NULL);
     fake_kv_entry_t *home = kv_get(&env, "Home");
-    CHECK(home != NULL && blob_header_id(home) == 1);
-    CHECK(home && home->data[4] == 4 &&
+    CHECK(home != NULL && blob_is_v3_named(home, "Home"));
+    CHECK(home && home->data[3] == 4u &&
           memcmp(&home->data[PM_RECORD_NAME_OFFSET], "Home", 4) == 0);
     uint8_t home_nonce[PM_NONCE_LEN];
     blob_nonce(home, home_nonce);
@@ -1198,17 +1256,16 @@ static void test_update_delete_rollback_and_ids(void)
     char decrypted[PM_PASSWORD_MAX_LEN + 1];
     size_t dec_len = 0;
     memset(decrypted, 0, sizeof(decrypted));
-    CHECK(decrypt_via_vault(&vault, local, 1, decrypted, sizeof(decrypted), &dec_len));
+    CHECK(decrypt_via_vault(&vault, local, "Home", decrypted, sizeof(decrypted), &dec_len));
     CHECK(dec_len == strlen(pw1) && strcmp(decrypted, pw1) == 0);
     CHECK(!kv_contains_text(&env, pw1));
     CHECK(!bytes_contain_str(result, sizeof(result), pw1));
-    memset(mask, 0, sizeof(mask));
-    CHECK(pm_vault_backup_index(&vault, mask) == PM_OK && mask[0] == 0x01u);
+    CHECK(vault_name_list_has(&vault, "Home") && !vault_name_list_has(&vault, "Work"));
 
-    /* Backup selector maps header ID 1 to the renamed name-key blob bytes. */
+    /* Backup kind 2 by name returns the renamed name-keyed v3 blob bytes. */
     pm_backup_session_t session;
     pm_backup_session_init(&session);
-    CHECK(pm_backup_select(&vault, &session, 1, 0) == PM_OK);
+    CHECK(pm_backup_select(&vault, &session, PM_BACKUP_KIND_RECORD, 0, "Home", 4) == PM_OK);
     uint8_t backup_buf[PM_BACKUP_MAX_BLOB_LEN];
     size_t backup_len = 0;
     CHECK(pm_backup_read_chunk(&session, sizeof(backup_buf), backup_buf,
@@ -1216,8 +1273,10 @@ static void test_update_delete_rollback_and_ids(void)
     CHECK(home && backup_len == home->len &&
           memcmp(backup_buf, home->data, backup_len) == 0);
     pm_secure_zero(backup_buf, sizeof(backup_buf));
+    pm_backup_session_clear(&session);
+    CHECK(!session.valid && session.data == NULL && session.data_len == 0);
 
-    /* Password-only Home -> pw2 with fresh nonce, same key/ID. */
+    /* Password-only Home -> pw2 with fresh nonce, same key. */
     uint8_t nonce_before[PM_NONCE_LEN];
     blob_nonce(home, nonce_before);
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_UPDATE,
@@ -1226,12 +1285,12 @@ static void test_update_delete_rollback_and_ids(void)
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_UPDATE, PM_ADMIN_STATUS_OK);
     home = kv_get(&env, "Home");
-    CHECK(home != NULL && blob_header_id(home) == 1);
+    CHECK(home != NULL && blob_is_v3_named(home, "Home"));
     uint8_t nonce_after[PM_NONCE_LEN];
     blob_nonce(home, nonce_after);
     CHECK(memcmp(nonce_before, nonce_after, PM_NONCE_LEN) != 0);
     memset(decrypted, 0, sizeof(decrypted));
-    CHECK(decrypt_via_vault(&vault, local, 1, decrypted, sizeof(decrypted), &dec_len));
+    CHECK(decrypt_via_vault(&vault, local, "Home", decrypted, sizeof(decrypted), &dec_len));
     CHECK(strcmp(decrypted, pw2) == 0);
 
     /* Both rename + generate: Home -> Garden (20 chars lower+digits). */
@@ -1243,11 +1302,11 @@ static void test_update_delete_rollback_and_ids(void)
     check_result(result, PM_ADMIN_OPCODE_UPDATE, PM_ADMIN_STATUS_OK);
     CHECK(kv_get(&env, "Home") == NULL);
     fake_kv_entry_t *garden = kv_get(&env, "Garden");
-    CHECK(garden != NULL && blob_header_id(garden) == 1);
+    CHECK(garden != NULL && blob_is_v3_named(garden, "Garden"));
     char garden_pw[PM_PASSWORD_MAX_LEN + 1];
     size_t garden_len = 0;
     memset(garden_pw, 0, sizeof(garden_pw));
-    CHECK(decrypt_via_vault(&vault, local, 1, garden_pw, sizeof(garden_pw), &garden_len));
+    CHECK(decrypt_via_vault(&vault, local, "Garden", garden_pw, sizeof(garden_pw), &garden_len));
     CHECK(garden_len == 20);
     CHECK(password_matches_mask(garden_pw, garden_len,
                                 PM_CHARSET_LOWER | PM_CHARSET_DIGITS));
@@ -1260,11 +1319,11 @@ static void test_update_delete_rollback_and_ids(void)
     check_result(result, PM_ADMIN_OPCODE_UPDATE, PM_ADMIN_STATUS_OK);
     CHECK(kv_get(&env, "Garden") == NULL);
     fake_kv_entry_t *upper = kv_get(&env, "GARDEN");
-    CHECK(upper != NULL && blob_header_id(upper) == 1);
+    CHECK(upper != NULL && blob_is_v3_named(upper, "GARDEN"));
     char upper_pw[PM_PASSWORD_MAX_LEN + 1];
     size_t upper_len = 0;
     memset(upper_pw, 0, sizeof(upper_pw));
-    CHECK(decrypt_via_vault(&vault, local, 1, upper_pw, sizeof(upper_pw), &upper_len));
+    CHECK(decrypt_via_vault(&vault, local, "GARDEN", upper_pw, sizeof(upper_pw), &upper_len));
     CHECK(upper_len == garden_len && memcmp(upper_pw, garden_pw, garden_len) == 0);
     uint8_t upper_nonce_before[PM_NONCE_LEN];
     blob_nonce(upper, upper_nonce_before);
@@ -1275,13 +1334,12 @@ static void test_update_delete_rollback_and_ids(void)
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_UPDATE, PM_ADMIN_STATUS_OK);
     upper = kv_get(&env, "GARDEN");
-    CHECK(upper != NULL && blob_header_id(upper) == 1);
+    CHECK(upper != NULL && blob_is_v3_named(upper, "GARDEN"));
     CHECK(env.erase_calls == erases_before);
     uint8_t upper_nonce_after[PM_NONCE_LEN];
     blob_nonce(upper, upper_nonce_after);
     CHECK(memcmp(upper_nonce_before, upper_nonce_after, PM_NONCE_LEN) != 0);
 
-    /* Save current state for rollback tests. */
     uint8_t keep_blob[FAKE_KV_DATA_MAX];
     size_t keep_len = upper ? upper->len : 0;
     if (upper) {
@@ -1327,7 +1385,7 @@ static void test_update_delete_rollback_and_ids(void)
     CHECK(old_after && memcmp(old_after->data, keep_blob, keep_len) == 0);
     CHECK(kv_get(&env, "Farm") == NULL);
     memset(decrypted, 0, sizeof(decrypted));
-    CHECK(decrypt_via_vault(&vault, local, 1, decrypted, sizeof(decrypted), &dec_len));
+    CHECK(decrypt_via_vault(&vault, local, "GARDEN", decrypted, sizeof(decrypted), &dec_len));
     CHECK(dec_len == garden_len && memcmp(decrypted, garden_pw, garden_len) == 0);
 
     /* Both rename+replace write failure leaves old record/password intact. */
@@ -1344,7 +1402,7 @@ static void test_update_delete_rollback_and_ids(void)
     CHECK(old_after && memcmp(old_after->data, keep_blob, keep_len) == 0);
     CHECK(kv_get(&env, "Farm") == NULL);
     memset(decrypted, 0, sizeof(decrypted));
-    CHECK(decrypt_via_vault(&vault, local, 1, decrypted, sizeof(decrypted), &dec_len));
+    CHECK(decrypt_via_vault(&vault, local, "GARDEN", decrypted, sizeof(decrypted), &dec_len));
     CHECK(dec_len == garden_len && memcmp(decrypted, garden_pw, garden_len) == 0);
 
     /* Password-only same-key write failure keeps the previous blob. */
@@ -1365,7 +1423,7 @@ static void test_update_delete_rollback_and_ids(void)
                      local, NULL, "Other", pw2);
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_OK);
-    CHECK(kv_get(&env, "Other") != NULL && blob_header_id(kv_get(&env, "Other")) == 2);
+    CHECK(kv_get(&env, "Other") != NULL && blob_is_v3_named(kv_get(&env, "Other"), "Other"));
 
     int kdf_before = env.pbkdf2_calls;
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_UPDATE,
@@ -1373,7 +1431,7 @@ static void test_update_delete_rollback_and_ids(void)
                      local, "GARDEN", " other ", NULL);
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_UPDATE, PM_ADMIN_STATUS_DUPLICATE_NAME);
-    CHECK(env.pbkdf2_calls == kdf_before + 1); /* auth ran; duplicate after auth */
+    CHECK(env.pbkdf2_calls == kdf_before + 1);
     CHECK(kv_get(&env, "GARDEN") != NULL && kv_get(&env, "Other") != NULL);
     CHECK(kv_get(&env, "other") == NULL && kv_get(&env, " other ") == NULL);
 
@@ -1409,36 +1467,37 @@ static void test_update_delete_rollback_and_ids(void)
     check_result(result, PM_ADMIN_OPCODE_DELETE, PM_ADMIN_STATUS_OK);
     CHECK(kv_get(&env, "Other") == NULL);
     CHECK(!pm_vault_is_unlocked(&vault));
-    memset(mask, 0, sizeof(mask));
-    CHECK(pm_vault_backup_index(&vault, mask) == PM_OK && mask[0] == 0x01u);
-    CHECK(pm_vault_read_raw_record(&vault, 2, keep_blob, sizeof(keep_blob), &keep_len) ==
+    CHECK(!vault_name_list_has(&vault, "Other"));
+    CHECK(pm_vault_read_raw_record(&vault, "Other", 5, keep_blob, sizeof(keep_blob), &keep_len) ==
           PM_ERR_NOT_FOUND);
     pm_backup_session_init(&session);
-    CHECK(pm_backup_select(&vault, &session, 2, 0) == PM_ERR_NOT_FOUND);
+    CHECK(pm_backup_select(&vault, &session, PM_BACKUP_KIND_RECORD, 0, "Other", 5) ==
+          PM_ERR_NOT_FOUND);
+    pm_backup_session_clear(&session);
+    CHECK(!session.valid && session.data == NULL && session.data_len == 0);
 
-    /* ID reuse: delete id1 then ADD gets smallest free ID 1. */
+    /* Deleting the last record leaves an empty name-list; add reuses names. */
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_DELETE,
                      0, 0, 0, 0, local, "garden", NULL, NULL);
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_DELETE, PM_ADMIN_STATUS_OK);
     CHECK(kv_get(&env, "GARDEN") == NULL);
-    memset(mask, 0, sizeof(mask));
-    CHECK(pm_vault_backup_index(&vault, mask) == PM_OK && mask[0] == 0);
+    size_t list_len = 99;
+    CHECK(pm_vault_name_list_len(&vault, &list_len) == PM_OK && list_len == 0);
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_ADD,
                      0, PM_ADMIN_MODE_MANUAL, 0, 0,
                      local, NULL, "Reused", "Reused1!");
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_OK);
     fake_kv_entry_t *reused = kv_get(&env, "Reused");
-    CHECK(reused != NULL && blob_header_id(reused) == 1);
-    memset(mask, 0, sizeof(mask));
-    CHECK(pm_vault_backup_index(&vault, mask) == PM_OK && mask[0] == 0x01u);
+    CHECK(reused != NULL && blob_is_v3_named(reused, "Reused"));
+    CHECK(vault_name_list_has(&vault, "Reused"));
 
     pm_secure_zero(garden_pw, sizeof(garden_pw));
     pm_secure_zero(upper_pw, sizeof(upper_pw));
     pm_secure_zero(decrypted, sizeof(decrypted));
     pm_secure_zero(frame, sizeof(frame));
-    printf("PASS admin UPDATE rename/password/both, fresh nonce/AAD and rollback\n");
+    printf("PASS admin UPDATE rename/password/both, v3 name AAD and rollback\n");
 }
 
 static void test_rename_rollback_kv_exists_edges(void)
@@ -1473,14 +1532,10 @@ static void test_rename_rollback_kv_exists_edges(void)
     env.fail_erase_removes_key = false;
     CHECK(kv_get(&env, "Old") == NULL);
     fake_kv_entry_t *new_key = kv_get(&env, "New");
-    CHECK(new_key != NULL && blob_header_id(new_key) == 1);
-    CHECK(new_key && new_key->data[4] == 3 &&
-          memcmp(&new_key->data[PM_RECORD_NAME_OFFSET], "New", 3) == 0);
-    uint8_t mask[PM_BACKUP_INDEX_LEN];
-    memset(mask, 0, sizeof(mask));
-    CHECK(pm_vault_backup_index(&vault, mask) == PM_OK && mask[0] == 0x01u);
+    CHECK(new_key != NULL && blob_is_v3_named(new_key, "New"));
+    CHECK(vault_name_list_has(&vault, "New") && !vault_name_list_has(&vault, "Old"));
     memset(decrypted, 0, sizeof(decrypted));
-    CHECK(decrypt_via_vault(&vault, local, 1, decrypted, sizeof(decrypted), &dec_len));
+    CHECK(decrypt_via_vault(&vault, local, "New", decrypted, sizeof(decrypted), &dec_len));
     CHECK(dec_len == strlen(pw) && strcmp(decrypted, pw) == 0);
 
     /* old erase fails while old remains, and kv_exists() errors (< 0): keep
@@ -1514,16 +1569,11 @@ static void test_rename_rollback_kv_exists_edges(void)
     CHECK(old_entry != NULL && old_entry->len == old_len &&
           memcmp(old_entry->data, old_blob, old_len) == 0);
     fake_kv_entry_t *new2 = kv_get(&env2, "New");
-    CHECK(new2 != NULL && blob_header_id(new2) == 1);
-    CHECK(new2 && new2->data[4] == 3 &&
-          memcmp(&new2->data[PM_RECORD_NAME_OFFSET], "New", 3) == 0);
-    /* Old still exists after failed erase; removing it proves the kept new
-     * record decrypts under ID 1 (old behavior for present=1 is covered in
-     * test_update_delete_rollback_and_ids). */
+    CHECK(new2 != NULL && blob_is_v3_named(new2, "New"));
     kv_remove(&env2, "Old");
     memset(decrypted, 0, sizeof(decrypted));
     dec_len = 0;
-    CHECK(decrypt_via_vault(&vault2, local, 1, decrypted, sizeof(decrypted), &dec_len));
+    CHECK(decrypt_via_vault(&vault2, local, "New", decrypted, sizeof(decrypted), &dec_len));
     CHECK(dec_len == strlen(pw) && strcmp(decrypted, pw) == 0);
 
     pm_secure_zero(old_blob, sizeof(old_blob));
@@ -1532,7 +1582,7 @@ static void test_rename_rollback_kv_exists_edges(void)
     printf("PASS admin rename rollback keeps verified new key on kv_exists 0/<0\n");
 }
 
-static void test_corrupt_duplicate_ids_fail_closed(void)
+static void test_corrupt_duplicate_names_fail_closed(void)
 {
     admin_env_t env;
     pm_vault_t vault;
@@ -1555,14 +1605,14 @@ static void test_corrupt_duplicate_ids_fail_closed(void)
                      local, NULL, "Beta", pw2);
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_OK);
-    CHECK(blob_header_id(kv_get(&env, "Alpha")) == 1);
-    CHECK(blob_header_id(kv_get(&env, "Beta")) == 2);
+    CHECK(blob_is_v3_named(kv_get(&env, "Alpha"), "Alpha"));
+    CHECK(blob_is_v3_named(kv_get(&env, "Beta"), "Beta"));
 
-    /* Valid-looking name-key record with header ID 1 duplicates Alpha's ID. */
+    /* Canonical collision: distinct keys "Alpha" and "alpha" both hold valid
+     * v3 blobs whose stored names match their keys. */
     uint8_t duplicate[PM_RECORD_BLOB_MAX];
-    size_t duplicate_len = craft_valid_record(1, "Duplicate", duplicate,
-                                               sizeof(duplicate));
-    kv_put_raw(&env, "Duplicate", duplicate, duplicate_len);
+    size_t duplicate_len = craft_valid_record("alpha", duplicate, sizeof(duplicate));
+    kv_put_raw(&env, "alpha", duplicate, duplicate_len);
     fake_kv_entry_t snapshot[FAKE_KV_MAX_ENTRIES];
     memcpy(snapshot, env.entries, sizeof(snapshot));
 
@@ -1572,8 +1622,6 @@ static void test_corrupt_duplicate_ids_fail_closed(void)
     int encrypts_before = env.encrypt_calls;
     int decrypts_before = env.decrypt_calls;
 
-    /* Auth runs, then duplicate header IDs fail closed as INTERNAL before
-     * target lookup, decrypt/encrypt, write or erase. */
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_UPDATE,
                      PM_ADMIN_FLAG_CHANGE_NAME, 0, 0, 0,
                      local, "Beta", "Renamed", NULL);
@@ -1582,11 +1630,9 @@ static void test_corrupt_duplicate_ids_fail_closed(void)
     CHECK(env.pbkdf2_calls == kdf_before + 1);
     CHECK(env.write_calls == writes_before && env.erase_calls == erases_before);
     CHECK(env.encrypt_calls == encrypts_before);
-    CHECK(env.decrypt_calls == decrypts_before + 1); /* meta auth only */
+    CHECK(env.decrypt_calls == decrypts_before + 1);
     CHECK(kv_entries_unchanged(&env, snapshot));
 
-    /* DELETE of a non-duplicate-ID target and of a duplicate-ID target both
-     * fail closed with no erase/repair. */
     kdf_before = env.pbkdf2_calls;
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_DELETE,
                      0, 0, 0, 0, local, "Beta", NULL, NULL);
@@ -1604,7 +1650,6 @@ static void test_corrupt_duplicate_ids_fail_closed(void)
     CHECK(env.write_calls == writes_before && env.erase_calls == erases_before);
     CHECK(kv_entries_unchanged(&env, snapshot));
 
-    /* ADD (unique or duplicate name) fails closed before any encrypt/write. */
     kdf_before = env.pbkdf2_calls;
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_ADD,
                      0, PM_ADMIN_MODE_MANUAL, 0, 0,
@@ -1625,7 +1670,6 @@ static void test_corrupt_duplicate_ids_fail_closed(void)
     CHECK(env.write_calls == writes_before && env.erase_calls == erases_before);
     CHECK(kv_entries_unchanged(&env, snapshot));
 
-    /* Malformed/reserved frames still precede corruption and never run PBKDF2. */
     kdf_before = env.pbkdf2_calls;
     uint8_t malformed[PM_ADMIN_FRAME_MAX_LEN];
     size_t malformed_len = make_frame(malformed, sizeof(malformed),
@@ -1644,7 +1688,6 @@ static void test_corrupt_duplicate_ids_fail_closed(void)
     CHECK(env.pbkdf2_calls == kdf_before);
     CHECK(kv_entries_unchanged(&env, snapshot));
 
-    /* Wrong auth precedes corruption: BAD_AUTH and shared lockout failure. */
     kdf_before = env.pbkdf2_calls;
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_UPDATE,
                      PM_ADMIN_FLAG_CHANGE_NAME, 0, 0, 0,
@@ -1656,7 +1699,6 @@ static void test_corrupt_duplicate_ids_fail_closed(void)
     CHECK(env.write_calls == writes_before && env.erase_calls == erases_before);
     CHECK(kv_entries_unchanged(&env, snapshot));
 
-    /* Correct auth succeeds (resets failure count) then fails closed. */
     kdf_before = env.pbkdf2_calls;
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_UPDATE,
                      PM_ADMIN_FLAG_CHANGE_NAME, 0, 0, 0,
@@ -1667,7 +1709,6 @@ static void test_corrupt_duplicate_ids_fail_closed(void)
     CHECK(vault.lockout.consecutive_failures == 0);
     CHECK(kv_entries_unchanged(&env, snapshot));
 
-    /* BUSY precedes lockout/auth/corruption. */
     kdf_before = env.pbkdf2_calls;
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_DELETE,
                      0, 0, 0, 0, local, "Beta", NULL, NULL);
@@ -1676,7 +1717,6 @@ static void test_corrupt_duplicate_ids_fail_closed(void)
     CHECK(env.pbkdf2_calls == kdf_before);
     CHECK(kv_entries_unchanged(&env, snapshot));
 
-    /* LOCKED still precedes corruption/auth and does not run PBKDF2. */
     env.now_ms = 10000;
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_UPDATE,
                      PM_ADMIN_FLAG_CHANGE_NAME, 0, 0, 0,
@@ -1696,10 +1736,10 @@ static void test_corrupt_duplicate_ids_fail_closed(void)
     CHECK(env.write_calls == writes_before && env.erase_calls == erases_before);
     CHECK(kv_entries_unchanged(&env, snapshot));
 
-    /* After corruption is removed and lockout expires, normal operations work. */
+    /* After corruption is removed and lockout expires, operations work. */
     env.now_ms += 61000u;
     CHECK(pm_vault_lockout_remaining_s(&vault) == 0u);
-    kv_remove(&env, "Duplicate");
+    kv_remove(&env, "alpha");
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_UPDATE,
                      PM_ADMIN_FLAG_CHANGE_NAME, 0, 0, 0,
                      local, "Beta", "Gamma", NULL);
@@ -1707,24 +1747,34 @@ static void test_corrupt_duplicate_ids_fail_closed(void)
     check_result(result, PM_ADMIN_OPCODE_UPDATE, PM_ADMIN_STATUS_OK);
     CHECK(kv_get(&env, "Beta") == NULL);
     fake_kv_entry_t *gamma = kv_get(&env, "Gamma");
-    CHECK(gamma != NULL && blob_header_id(gamma) == 2);
+    CHECK(gamma != NULL && blob_is_v3_named(gamma, "Gamma"));
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_DELETE,
                      0, 0, 0, 0, local, "Gamma", NULL, NULL);
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_DELETE, PM_ADMIN_STATUS_OK);
     CHECK(kv_get(&env, "Gamma") == NULL);
 
-    /* SETUP on an uninitialized vault with duplicate orphan header IDs fails
-     * closed before writing metadata or invoking crypto/PBKDF2. */
+    /* Malformed key binding: valid v3 blob whose stored name != key. */
+    uint8_t mismatch[PM_RECORD_BLOB_MAX];
+    size_t mismatch_len = craft_valid_record("Stored", mismatch, sizeof(mismatch));
+    kv_put_raw(&env, "OtherKey", mismatch, mismatch_len);
+    len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_DELETE,
+                     0, 0, 0, 0, local, "Alpha", NULL, NULL);
+    run_admin(&vault, frame, len, false, result);
+    check_result(result, PM_ADMIN_OPCODE_DELETE, PM_ADMIN_STATUS_INTERNAL);
+    kv_remove(&env, "OtherKey");
+
+    /* SETUP on an uninitialized vault with duplicate canonical orphan records
+     * or malformed key bindings fails closed before metadata/crypto writes. */
     admin_env_t env_u;
     pm_vault_t vault_u;
     init_vault(&env_u, &vault_u, 0x7201u);
     uint8_t one[PM_RECORD_BLOB_MAX];
-    uint8_t two[PM_RECORD_BLOB_MAX];
-    size_t one_len = craft_valid_record(1, "One", one, sizeof(one));
-    size_t two_len = craft_valid_record(1, "Two", two, sizeof(two));
+    uint8_t one_lower[PM_RECORD_BLOB_MAX];
+    size_t one_len = craft_valid_record("One", one, sizeof(one));
+    size_t one_lower_len = craft_valid_record("one", one_lower, sizeof(one_lower));
     kv_put_raw(&env_u, "One", one, one_len);
-    kv_put_raw(&env_u, "Two", two, two_len);
+    kv_put_raw(&env_u, "one", one_lower, one_lower_len);
     fake_kv_entry_t snapshot_u[FAKE_KV_MAX_ENTRIES];
     memcpy(snapshot_u, env_u.entries, sizeof(snapshot_u));
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_SETUP,
@@ -1737,10 +1787,21 @@ static void test_corrupt_duplicate_ids_fail_closed(void)
     CHECK(kv_entries_unchanged(&env_u, snapshot_u));
     CHECK(kv_get(&env_u, PM_META_NVS_KEY) == NULL);
 
+    kv_remove(&env_u, "one");
+    kv_remove(&env_u, "One");
+    uint8_t bad_bind[PM_RECORD_BLOB_MAX];
+    size_t bad_bind_len = craft_valid_record("Stored", bad_bind, sizeof(bad_bind));
+    kv_put_raw(&env_u, "Different", bad_bind, bad_bind_len);
+    run_admin(&vault_u, frame, len, false, result);
+    check_result(result, PM_ADMIN_OPCODE_SETUP, PM_ADMIN_STATUS_INTERNAL);
+    CHECK(env_u.pbkdf2_calls == 0 && env_u.write_calls == 0 &&
+          env_u.erase_calls == 0 && env_u.encrypt_calls == 0);
+    CHECK(kv_get(&env_u, PM_META_NVS_KEY) == NULL);
+
     pm_secure_zero(duplicate, sizeof(duplicate));
     pm_secure_zero(malformed, sizeof(malformed));
     pm_secure_zero(frame, sizeof(frame));
-    printf("PASS duplicate header IDs fail closed for admin mutations and SETUP\n");
+    printf("PASS duplicate canonical/malformed names fail closed for admin mutations and SETUP\n");
 }
 
 static void test_full_capacity_and_delete_by_name(void)
@@ -1754,30 +1815,63 @@ static void test_full_capacity_and_delete_by_name(void)
     do_setup(&env, &vault, local, result);
 
     CHECK(pm_vault_unlock(&vault, local, strlen(local)) == PM_OK);
-    for (uint32_t i = 1; i <= PM_ID_MAX; i++) {
+    for (uint32_t i = 0; i < 120u; i++) {
         char name[PM_NAME_MAX_LEN + 1];
-        snprintf(name, sizeof(name), "Rec %02u", (unsigned)i);
-        uint8_t id = 0;
-        CHECK(pm_vault_add(&vault, name, strlen(name), "Password1!", 10, &id) == PM_OK);
-        CHECK(id == (uint8_t)i);
+        snprintf(name, sizeof(name), "Rec %03u", (unsigned)i);
+        CHECK(pm_vault_add(&vault, name, strlen(name), "Password1!", 10) == PM_OK);
     }
     pm_vault_lock(&vault);
     CHECK(kv_get(&env, "r99") == NULL);
-    CHECK(kv_get(&env, "Rec 99") != NULL);
+    CHECK(kv_get(&env, "Rec 119") != NULL);
+    CHECK(vault_name_list_has(&vault, "Rec 000"));
+    CHECK(vault_name_list_has(&vault, "Rec 119"));
 
+    /* Storage-capacity full maps to FULL; no partial write/old data loss. */
     int writes_before = env.write_calls;
+    env.fail_full = true;
     size_t len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_ADD,
                             0, PM_ADMIN_MODE_MANUAL, 0, 0,
                             local, NULL, "Overflow", "Overflow1!");
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_FULL);
     CHECK(env.write_calls == writes_before);
+    CHECK(kv_get(&env, "Overflow") == NULL);
+
+    fake_kv_entry_t *rec119 = kv_get(&env, "Rec 119");
+    uint8_t rec119_blob[FAKE_KV_DATA_MAX];
+    size_t rec119_len = rec119 ? rec119->len : 0;
+    if (rec119) {
+        memcpy(rec119_blob, rec119->data, rec119_len);
+    }
+    len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_UPDATE,
+                     PM_ADMIN_FLAG_CHANGE_NAME, 0, 0, 0,
+                     local, "Rec 119", "FullName", NULL);
+    run_admin(&vault, frame, len, false, result);
+    check_result(result, PM_ADMIN_OPCODE_UPDATE, PM_ADMIN_STATUS_FULL);
+    CHECK(kv_get(&env, "Rec 119") != NULL);
+    CHECK(kv_get(&env, "Rec 119")->len == rec119_len &&
+          memcmp(kv_get(&env, "Rec 119")->data, rec119_blob, rec119_len) == 0);
+    CHECK(kv_get(&env, "FullName") == NULL);
+    env.fail_full = false;
+
+    /* Update/delete/add still work with >99 records, keyed only by name. */
+    len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_UPDATE,
+                     PM_ADMIN_FLAG_CHANGE_NAME, 0, 0, 0,
+                     local, "Rec 099", "Rec 99X", NULL);
+    run_admin(&vault, frame, len, false, result);
+    check_result(result, PM_ADMIN_OPCODE_UPDATE, PM_ADMIN_STATUS_OK);
+    CHECK(kv_get(&env, "Rec 099") == NULL);
+    CHECK(kv_get(&env, "Rec 99X") != NULL &&
+          blob_is_v3_named(kv_get(&env, "Rec 99X"), "Rec 99X"));
+    CHECK(vault_name_list_has(&vault, "Rec 99X") &&
+          !vault_name_list_has(&vault, "Rec 099"));
 
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_DELETE,
-                     0, 0, 0, 0, local, "rec 37", NULL, NULL);
+                     0, 0, 0, 0, local, "rec 037", NULL, NULL);
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_DELETE, PM_ADMIN_STATUS_OK);
-    CHECK(kv_get(&env, "Rec 37") == NULL);
+    CHECK(kv_get(&env, "Rec 037") == NULL);
+    CHECK(!vault_name_list_has(&vault, "Rec 037"));
 
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_ADD,
                      0, PM_ADMIN_MODE_MANUAL, 0, 0,
@@ -1785,16 +1879,11 @@ static void test_full_capacity_and_delete_by_name(void)
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_OK);
     fake_kv_entry_t *reused = kv_get(&env, "Reused");
-    CHECK(reused != NULL && blob_header_id(reused) == 37);
-
-    /* Backup selector maps header ID 37 back to the name-keyed record. */
-    uint8_t raw[PM_RECORD_BLOB_MAX];
-    size_t raw_len = 0;
-    CHECK(pm_vault_read_raw_record(&vault, 37, raw, sizeof(raw), &raw_len) == PM_OK);
-    CHECK(raw_len == reused->len && memcmp(raw, reused->data, raw_len) == 0);
+    CHECK(reused != NULL && blob_is_v3_named(reused, "Reused"));
+    CHECK(raw_record_matches(&env, &vault, "Reused", "Reused"));
 
     pm_secure_zero(frame, sizeof(frame));
-    printf("PASS admin FULL capacity, delete by canonical name and ID reuse\n");
+    printf("PASS admin >99 records, FULL storage-only and delete/update by name\n");
 }
 
 static void test_status_precedence_lockout_and_busy(void)
@@ -2073,16 +2162,26 @@ static void test_admin_lockout_shared_and_reset(void)
     env.fail_decrypt_call_at = 0;
     CHECK(kv_get(&env, "One") != NULL && kv_get(&env, "Two") == NULL);
 
-    /* Setup failure maps to INTERNAL without leaving initialized state. */
+    /* Setup maps storage-full to FULL (metadata absent) and other write
+     * failures to INTERNAL, both without leaving initialized state. */
     admin_env_t env2;
     pm_vault_t vault2;
     init_vault(&env2, &vault2, 0x5201u);
-    env2.fail_write = true;
+    int setup_writes = env2.write_calls;
+    env2.fail_full = true;
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_SETUP,
                      0, 0, 0, 0, local, NULL, NULL, NULL);
     run_admin(&vault2, frame, len, false, result);
+    check_result(result, PM_ADMIN_OPCODE_SETUP, PM_ADMIN_STATUS_FULL);
+    CHECK(kv_get(&env2, PM_META_NVS_KEY) == NULL);
+    CHECK(env2.write_calls == setup_writes);
+
+    env2.fail_full = false;
+    env2.fail_write = true;
+    run_admin(&vault2, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_SETUP, PM_ADMIN_STATUS_INTERNAL);
     CHECK(kv_get(&env2, PM_META_NVS_KEY) == NULL);
+    CHECK(env2.write_calls == setup_writes);
     env2.fail_write = false;
 
     printf("PASS admin/on-device shared lockout, reset and INTERNAL mapping\n");
@@ -2104,34 +2203,24 @@ static void test_legacy_rnn_ignored_and_backup_mapping(void)
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_OK);
 
-    /* Legacy rNN blob whose stored name differs from the NVS key. */
+    /* Old rNN keys holding v2 blobs are ignored by all paths. */
     uint8_t legacy[PM_RECORD_BLOB_MAX];
-    size_t legacy_len = craft_valid_record(7, "Legacy", legacy, sizeof(legacy));
+    size_t legacy_len = craft_v2_record("Legacy", 7, legacy, sizeof(legacy));
     kv_put_raw(&env, "r07", legacy, legacy_len);
-    /* Copy of a valid blob under a legacy key also mismatches its name. */
-    fake_kv_entry_t *real = kv_get(&env, "Real");
-    CHECK(real != NULL);
-    if (real) {
-        kv_put_raw(&env, "r02", real->data, real->len);
-    }
+    uint8_t legacy_copy[PM_RECORD_BLOB_MAX];
+    size_t legacy_copy_len = craft_v2_record("Real", 2, legacy_copy, sizeof(legacy_copy));
+    kv_put_raw(&env, "r02", legacy_copy, legacy_copy_len);
 
-    uint8_t mask[PM_BACKUP_INDEX_LEN];
-    memset(mask, 0xAA, sizeof(mask));
-    CHECK(pm_vault_backup_index(&vault, mask) == PM_OK);
-    CHECK(mask[0] == 0x01u);
-    for (size_t i = 1; i < sizeof(mask); i++) {
-        CHECK(mask[i] == 0);
-    }
+    CHECK(vault_name_list_has(&vault, "Real"));
+    CHECK(!vault_name_list_has(&vault, "Legacy"));
     uint8_t raw[PM_RECORD_BLOB_MAX];
     size_t raw_len = 0;
-    CHECK(pm_vault_read_raw_record(&vault, 7, raw, sizeof(raw), &raw_len) ==
+    CHECK(pm_vault_read_raw_record(&vault, "Legacy", 6, raw, sizeof(raw), &raw_len) ==
           PM_ERR_NOT_FOUND);
-    CHECK(pm_vault_read_raw_record(&vault, 2, raw, sizeof(raw), &raw_len) ==
+    CHECK(pm_vault_read_raw_record(&vault, "r07", 3, raw, sizeof(raw), &raw_len) ==
           PM_ERR_NOT_FOUND);
-    CHECK(pm_vault_read_raw_record(&vault, 1, raw, sizeof(raw), &raw_len) == PM_OK);
-    CHECK(real && raw_len == real->len && memcmp(raw, real->data, raw_len) == 0);
+    CHECK(raw_record_matches(&env, &vault, "Real", "Real"));
 
-    /* Admin target resolution never sees/counts/deletes legacy entries. */
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_UPDATE,
                      PM_ADMIN_FLAG_CHANGE_NAME, 0, 0, 0,
                      local, "Legacy", "Moved", NULL);
@@ -2151,7 +2240,18 @@ static void test_legacy_rnn_ignored_and_backup_mapping(void)
     check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_DUPLICATE_NAME);
     CHECK(kv_get(&env, "r07") && kv_get(&env, "r07")->len == legacy_len);
 
-    /* A legitimate name like "r07" works in a clean namespace. */
+    /* A valid v3 blob stored under a mismatched legacy key is malformed and
+     * fails closed (never silently converted or cleaned). */
+    uint8_t v3_copy[PM_RECORD_BLOB_MAX];
+    size_t v3_copy_len = craft_valid_record("Real", v3_copy, sizeof(v3_copy));
+    kv_put_raw(&env, "r02", v3_copy, v3_copy_len);
+    len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_DELETE,
+                     0, 0, 0, 0, local, "Real", NULL, NULL);
+    run_admin(&vault, frame, len, false, result);
+    check_result(result, PM_ADMIN_OPCODE_DELETE, PM_ADMIN_STATUS_INTERNAL);
+    CHECK(kv_get(&env, "r02") != NULL && kv_get(&env, "Real") != NULL);
+    kv_remove(&env, "r02");
+
     admin_env_t env2;
     pm_vault_t vault2;
     init_vault(&env2, &vault2, 0x6101u);
@@ -2162,11 +2262,9 @@ static void test_legacy_rnn_ignored_and_backup_mapping(void)
     run_admin(&vault2, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_OK);
     fake_kv_entry_t *legit = kv_get(&env2, "r07");
-    CHECK(legit != NULL && blob_header_id(legit) == 1);
-    memset(mask, 0xAA, sizeof(mask));
-    CHECK(pm_vault_backup_index(&vault2, mask) == PM_OK && mask[0] == 0x01u);
-    CHECK(pm_vault_read_raw_record(&vault2, 1, raw, sizeof(raw), &raw_len) == PM_OK);
-    CHECK(legit && raw_len == legit->len && memcmp(raw, legit->data, raw_len) == 0);
+    CHECK(legit != NULL && blob_is_v3_named(legit, "r07"));
+    CHECK(vault_name_list_has(&vault2, "r07"));
+    CHECK(raw_record_matches(&env2, &vault2, "r07", "r07"));
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_DELETE,
                      0, 0, 0, 0, local, "R07", NULL, NULL);
     run_admin(&vault2, frame, len, false, result);
@@ -2174,7 +2272,7 @@ static void test_legacy_rnn_ignored_and_backup_mapping(void)
     CHECK(kv_get(&env2, "r07") == NULL);
 
     pm_secure_zero(frame, sizeof(frame));
-    printf("PASS legacy rNN exclusion and name-key backup selector mapping\n");
+    printf("PASS legacy rNN/v2 exclusion, malformed key fail-closed and name-key backup\n");
 }
 
 int main(void)
@@ -2182,9 +2280,9 @@ int main(void)
     test_setup_add_names_and_nvs_keys();
     test_frame_validation();
     test_generation_and_manual_passwords();
-    test_update_delete_rollback_and_ids();
+    test_update_delete_rollback_and_names();
     test_rename_rollback_kv_exists_edges();
-    test_corrupt_duplicate_ids_fail_closed();
+    test_corrupt_duplicate_names_fail_closed();
     test_full_capacity_and_delete_by_name();
     test_status_precedence_lockout_and_busy();
     test_admin_lockout_shared_and_reset();
