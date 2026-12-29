@@ -191,6 +191,17 @@ static bool lv_obj_is_visible(const struct _lv_obj_t *obj)
     return true;
 }
 
+static size_t test_count_objects_with_flag(lv_obj_flag_t flag)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (s_lv_pool[i].in_use && (s_lv_pool[i].flags & (uint32_t)flag) != 0u) {
+            count++;
+        }
+    }
+    return count;
+}
+
 static bool test_visible_text_contains(const char *needle)
 {
     for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
@@ -467,26 +478,23 @@ void lv_obj_set_style_text_align(lv_obj_t *obj, lv_text_align_t align,
     }
 }
 
-void lv_obj_set_hidden(lv_obj_t *obj, bool en)
+void lv_obj_add_flag(lv_obj_t *obj, lv_obj_flag_t flag)
 {
     if (obj) {
-        if (en) {
-            obj->flags |= LV_OBJ_FLAG_HIDDEN;
-        } else {
-            obj->flags &= ~LV_OBJ_FLAG_HIDDEN;
-        }
+        obj->flags |= (uint32_t)flag;
     }
 }
 
-void lv_obj_set_scrollable(lv_obj_t *obj, bool en)
+void lv_obj_remove_flag(lv_obj_t *obj, lv_obj_flag_t flag)
 {
     if (obj) {
-        if (en) {
-            obj->flags |= LV_OBJ_FLAG_SCROLLABLE;
-        } else {
-            obj->flags &= ~LV_OBJ_FLAG_SCROLLABLE;
-        }
+        obj->flags &= ~(uint32_t)flag;
     }
+}
+
+void lv_obj_clear_flag(lv_obj_t *obj, lv_obj_flag_t flag)
+{
+    lv_obj_remove_flag(obj, flag);
 }
 
 void lv_obj_set_flex_flow(lv_obj_t *obj, lv_flex_flow_t flow)
@@ -1606,6 +1614,8 @@ static void test_password_gui_lifecycle_repeated_cycles(void)
         CHECK(keyboard_gui_prepare_passwords_add(item) == ESP_OK);
         CHECK(item->user_ctx != NULL);
         CHECK(lv_test_live_count() > 0);
+        CHECK(test_count_objects_with_flag(LV_OBJ_FLAG_SCROLLABLE) == 0u);
+        CHECK(test_count_objects_with_flag(LV_OBJ_FLAG_HIDDEN) > 0u);
         if (cycle == 0) {
             widget_count = lv_test_live_count();
         } else {
