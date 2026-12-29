@@ -72,6 +72,24 @@ bool menu_state_process_event(input_event_e event, unsigned char ch);
 void menu_state_touch_activity(void);
 
 /**
+ * @brief Suspend menu inactivity timeout (e.g. while display updates are off)
+ */
+void menu_state_suspend_timeout(void);
+
+/**
+ * @brief Resume menu inactivity timeout with a fresh full timeout window
+ */
+void menu_state_resume_timeout(void);
+
+/**
+ * @brief Update timeout state after the display update period changes
+ *
+ * 0 -> nonzero resumes with a fresh timeout window; nonzero -> 0 suspends;
+ * unchanged zero/nonzero transitions leave timeout state and timestamp alone.
+ */
+void menu_state_update_rate_changed(uint32_t old_period_ms, uint32_t new_period_ms);
+
+/**
  * @brief Get current timeout in ms
  */
 uint32_t menu_state_get_timeout_ms(void);

@@ -365,10 +365,13 @@ esp_err_t keyboard_gui_set_update_rate(uint32_t period_ms)
         return ret;
     }
 
+    uint32_t old_period_ms = s_current_update_period_ms;
+
     // If period is 0, keep timer stopped (suspend updates)
     if (period_ms == 0) {
         ESP_LOGI(TAG, "LVGL updates suspended");
         s_current_update_period_ms = 0;
+        menu_state_update_rate_changed(old_period_ms, 0);
         return ESP_OK;
     }
 
@@ -380,6 +383,7 @@ esp_err_t keyboard_gui_set_update_rate(uint32_t period_ms)
     }
 
     s_current_update_period_ms = period_ms;
+    menu_state_update_rate_changed(old_period_ms, period_ms);
     ESP_LOGI(TAG, "LVGL update rate set to %lu ms (%lu Hz)",
              (unsigned long)period_ms, (unsigned long)(1000 / period_ms));
 

@@ -41,6 +41,7 @@ typedef struct {
     uint32_t last_activity_time;        // Last activity timestamp
     uint32_t timeout_ms;                // Timeout in milliseconds
     bool menu_active;                   // Flag indicating if menu is active
+    bool timeout_suspended;             // True while inactivity timeout is paused
 } menu_context_t;
 
 static menu_context_t s_menu_context = {0};
@@ -199,6 +200,10 @@ bool menu_state_process_event(input_event_e event, unsigned char ch)
         break;
     }
 
+    /* Refresh again after the event handler completes so slow actions or
+     * renders measure the inactivity window from completion, not the event. */
+    menu_state_touch_activity();
+
     return event_consumed;
 }
 
@@ -210,6 +215,29 @@ struct menu_item* menu_state_get_current_menu(void)
 void menu_state_touch_activity(void)
 {
     s_menu_context.last_activity_time = esp_timer_get_time() / 1000;
+}
+
+void menu_state_suspend_timeout(void)
+{
+    s_menu_context.timeout_suspended = true;
+}
+
+void menu_state_resume_timeout(void)
+{
+    s_menu_context.timeout_suspended = false;
+    menu_state_touch_activity();
+}
+
+void menu_state_update_rate_changed(uint32_t old_period_ms, uint32_t new_period_ms)
+{
+    if (old_period_ms == 0 && new_period_ms == 0) {
+        return;
+    }
+    if (new_period_ms == 0) {
+        menu_state_suspend_timeout();
+    } else if (old_period_ms == 0) {
+        menu_state_resume_timeout();
+    }
 }
 
 uint32_t menu_state_get_timeout_ms(void)
@@ -224,8 +252,9 @@ void menu_state_set_timeout_ms(uint32_t timeout_ms)
 
 void menu_state_update_timeout(void)
 {
-    // Only apply timeout when not in keyboard mode
-    if (s_menu_context.current_menu == s_menu_context.keyboard_info || s_menu_context.timeout_ms == 0) {
+    // Only apply timeout when not in keyboard mode and not suspended
+    if (s_menu_context.current_menu == s_menu_context.keyboard_info ||
+        s_menu_context.timeout_ms == 0 || s_menu_context.timeout_suspended) {
         return;
     }
 
@@ -257,6 +286,7 @@ static void menu_focus_next_child(struct menu_item *parent)
     if (parent->prepare_gui_func) {
         parent->prepare_gui_func(parent);
     }
+    menu_state_touch_activity();
 
     ESP_LOGD(TAG, "Next child focused: %s", parent->focused_child ? parent->focused_child->text : "NULL");
 }
@@ -282,6 +312,7 @@ static void menu_focus_prev_child(struct menu_item *parent)
     if (parent->prepare_gui_func) {
         parent->prepare_gui_func(parent);
     }
+    menu_state_touch_activity();
 
     ESP_LOGD(TAG, "Previous child focused: %s", parent->focused_child ? parent->focused_child->text : "NULL");
 }
@@ -441,6 +472,9 @@ void menu_navigate_to(struct menu_item *target)
     } else {
         s_menu_context.menu_active = true;
     }
+    /* Start the inactivity window only after the new screen is fully
+     * prepared/rendered. */
+    menu_state_touch_activity();
     ESP_LOGI(TAG, "Navigated to menu item: %s", target->text);
 }
 
