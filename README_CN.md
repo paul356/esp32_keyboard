@@ -106,25 +106,25 @@ Android App 通过 BLE 连接键盘（启动 App 前，需在 Android 蓝牙设�
 **密码（Passwords）** 菜单在键盘本机加密保存网站密码，并在本地认证通过后将其发送到当前主机。名称是明文非机密元数据（类似 `gopass list`），无需本地密码即可在列表中查看；密码保持加密且永不显示。只有在显式解锁并选择记录后才会向主机发送内容。记录仅按明文名称选择，不存在数字记录标识符。
 
 #### 菜单流程
-- **Add Password** — 首次使用时设置本地密码（8–64 个可打印 ASCII 字符，不含空格）并输入两次，两次均以 `*` 掩码显示。之后的添加先输入本地密码。然后输入名称（1–15 个可打印 ASCII 字符；首尾空格会被去除，`meta` 为保留名称）并按 Enter。在创建界面用 Left/Right（或 Tab）选择 **Generate**（默认）或 **Manual**；Enter 执行当前聚焦操作。
-  - Generate 模式显示四个类似复选框的字符集选项，每次新的 Add Password 会话默认全部勾选：`[x] Uppercase (A-Z)`、`[x] Lowercase (a-z)`、`[x] Digits (0-9)`、`[x] Symbols (!@#$...)`。
-  - Up/Down（或旋转编码器，顺时针向下、逆时针向上）在字符集复选框和 `Continue: Generate` 操作之间移动 `>` 焦点。Enter 切换当前聚焦选项，或在 `Continue: Generate` 上生成密码。尝试取消最后一个已选字符集时会被拒绝并显示 `Keep at least one set`，同时至少保留一个字符集。
-  - Generate 使用 ESP32 CSPRNG（`esp_fill_random`）生成 16 位密码，只使用已勾选的字符集，保证每个已勾选字符集至少出现一个字符，其余字符从这些字符集的并集中填充后再打乱。
-  - Manual 隐藏字符集选项（忽略它们），接受 8–64 个不含空格的可打印 ASCII 字符，按 Enter 进入手动密码输入。
-  - 字符集选项只作用于当前新建的密码：不会写入 NVS，再次打开 Add Password 时恢复为全部勾选，也没有单独的 Character Sets 设置菜单项。
-  - 记录直接以去除首尾空格后的明文名称作为键保存（不分配数字标识符）；确认界面显示 `Saved` 和 `Name: <name>`。NVS 存储容量耗尽时显示 `Vault storage full`。
-- **List Passwords** — 无需本地密码。键盘枚举合法的按名称键保存的 NVS 记录，读取明文名称并显示可滚动列表（284x76 面板可显示三行及标题/页脚；Up/Down 或 Left/Right 滚动）。密码不会解密或显示。退出菜单或超时会从 RAM 清除名称。合法记录必须是结构有效的 v3 数据块且其存储名称与 NVS 键完全一致；旧的 v2/遗留 `rNN` 键、截断或其他结构无效的数据块会被忽略。有效 v3 数据块绑定到不同键，或两个不同键的名称在大小写不敏感比较下冲突时，会失败关闭并显示 `Vault data corrupt`，而不是任意选取列表。
-- **Input Password** — 先在屏幕上从已保存名称列表中选择（Up/Down 或编码器移动高亮，Enter 确认）。列表为空时显示 `No saved passwords`，不提示本地密码也不输出任何内容。然后输入本地密码（掩码显示）。本地密码错误会显示错误并执行锁定策略，不输出任何内容。成功后按所选名称解密并校验密码；记录不存在显示 `Password not found`，保险库损坏或有歧义显示 `Vault data corrupt`；输入前还会检查当前 HID Report Target 是否就绪，未就绪显示 `Target not ready` 而非 “Typed”。打字在独立输出工作任务中执行，驱动循环继续处理 BLE/Broadcast 报告事件；屏幕显示 `Typing <name> to host...`，忽略菜单按键，只有工作任务成功完成后才显示成功确认。密码被复制到工作任务自有内存，仅发送到当前活动 HID Report Target（USB、BLE 或 Broadcast，不切换 Report Target），随后从 RAM 清除；失败或打字中断开显示 `Typing <name> failed`。接受任务前及输出开始/结束时检查的就绪条件与实际路由一致：USB 目标或 Broadcast 需要 USB 栈就绪（BLE 禁用时保留旧 USB 回退）；BLE 目标需要 BLE 已启用、栈就绪且存在活动连接的主机（BLE 启用但无连接主机时不会回退到 USB）。输出工作任务中 USB 端点等待/重试每次报告最多 100ms；USB 丢失或超时中止任务、清除密码、显示失败并释放单飞输出任务，使下一次 Input 可用。普通键盘报告保持原有等待行为。
-- **Delete Password** — 先输入本地密码，再从屏幕列表选择已保存名称，然后按 Enter 确认（`Yes`）或按 Backspace 取消（`No`）。只删除该去除首尾空格后的名称键对应的记录；成功后显示 `Deleted <name>`。
-- **Esc** 取消当前界面并清除敏感数据；正常的 5 秒菜单超时也会返回输入信息界面并清除敏感数据。菜单激活时，键盘输入由菜单消费，绝不转发给主机；密码与本地密码字段始终显示为 `*`。
+- **Add Password** — 所有密码界面均使用结构化 LVGL 控件（标题栏、内容卡片/行、单行底部状态），不再是纯文本拼接。首次使用时，本地密码设置在同一屏显示两个掩码字段：`Local password` 与 `Confirm password`。当前活动字段带高亮边框和光标；Tab/Up/Down/Left/Right 切换字段，可打印字符追加，Backspace 删除。在 `Local password` 按 Enter 校验 8–64 个不含空格的可打印 ASCII 字符并进入 `Confirm password`；在 `Confirm password` 按 Enter 校验匹配（内联显示 `Match`/`Mismatch`；不匹配时显示 `Passwords do not match` 并保留两个掩码字段以便修正），匹配后创建保险库。之后的添加在同一掩码字段输入本地密码并按 Enter。
+  - 解锁/设置后，Add Password 用一个紧凑表单展示 `Name` 字段、Generate/Manual 分段选择、Generate 模式下的四个字符集复选框和 `Length` 长度控制（8–64，默认 16），或 Manual 模式下的掩码 `Password` 字段，以及 `Add password` 操作行。
+  - 名称规则：去除首尾空格后为 1–15 个可打印 ASCII 字节（允许内部空格）；`meta` 保留；唯一性按去空格后 ASCII 大小写不敏感比较。非法、保留或重复名称会内联显示 `Name 1-15 printable`、`Name meta is reserved`、`Name already exists`。名称合法时按 Enter 将焦点移到模式选择。
+  - Generate 模式显示四个复选框，每次新建 Add Password 会话默认全部勾选：`[x] Upper`、`[x] Lower`、`[x] Digit`、`[x] Symbol`。尝试取消最后一个已选字符集时会被拒绝并显示 `Keep at least one set`。在 `Length` 行按 Left/Right 在 8–64 间调整生成长度（默认 16）；在模式行按 Left/Right 切换 Generate/Manual。Up/Down（或旋转编码器，顺时针向下、逆时针向上）和 Tab 在当前可见控件间移动焦点。
+  - Generate 使用 ESP32 CSPRNG（`esp_fill_random`）按所选长度和已勾选字符集生成密码，保证每个已勾选字符集至少出现一个字符，其余字符从并集中填充后再打乱。Manual 隐藏字符集/长度控件，在掩码字段中接受 8–64 个不含空格的可打印 ASCII 字符；切回 Generate 时保留之前设置。
+  - 字符集/长度/模式选项只作用于当前新建的密码：不会写入 NVS，再次打开 Add Password 时恢复为全部勾选 / Generate / 长度 16，也没有单独的 Character Sets 设置菜单项。
+  - 记录直接以去除首尾空格后的明文名称作为键保存（不分配数字标识符）；完成界面显示 `Saved: <name>` 与 `Enter: new  Esc: exit`。NVS 存储容量耗尽时显示 `Vault storage full`。
+- **List Passwords** — 无需本地密码。键盘枚举合法的按名称键保存的 NVS 记录，读取明文名称并显示三行图形列表（高亮当前行、标题栏和单行页脚）。Up/Down/Left/Right（或编码器）移动高亮并滚动可见窗口；Enter 刷新列表。空列表显示 `No saved passwords`；加载失败显示 `Load failed` 并在页脚显示错误状态。密码不会解密或显示。退出菜单或超时会从 RAM 清除名称。合法记录必须是结构有效的 v3 数据块且其存储名称与 NVS 键完全一致；旧的 v2/遗留 `rNN` 键、截断或其他结构无效的数据块会被忽略。有效 v3 数据块绑定到不同键，或两个不同键的名称在大小写不敏感比较下冲突时，会失败关闭并显示 `Vault data corrupt`，而不是任意选取列表。
+- **Input Password** — 先在带高亮的三行列表中选择已保存名称（Up/Down/Left/Right 或编码器移动高亮，Enter 确认）。空列表显示 `No saved passwords`（加载失败保留错误状态），不提示本地密码也不输出任何内容。本地密码步骤在同一紧凑界面显示所选名称卡片和掩码 `Local password` 字段；本地密码错误会内联显示错误并执行锁定策略，不输出任何内容。成功后按所选名称解密并校验密码；记录不存在显示 `Password not found`，保险库损坏或有歧义显示 `Vault data corrupt`；输入前还会检查当前 HID Report Target 是否就绪，未就绪显示 `Target not ready` 而非 “Typed”。打字在独立输出工作任务中执行，驱动循环继续处理 BLE/Broadcast 报告事件；屏幕显示 `Typing <name> to host...`，打字期间忽略菜单输入，完成后显示 `Typed <name> to host` 或 `Typing <name> failed`。Enter 打开新的选择列表，Esc 退出；明文缓冲在入队后、出错/锁定/取消时以及退出界面时清除。
+- **Delete Password** — 在掩码字段输入本地密码，从高亮列表选择已保存名称，然后在内联确认卡片（`Delete <name>?`，含 `Delete` 与 `Cancel` 按钮）确认删除。Enter 执行当前聚焦按钮，Left/Right/Up/Down/Tab 切换按钮，Backspace 取消并返回列表且不删除。只删除该去除首尾空格后的名称键对应的记录。删除成功后刷新选择列表、**保持解锁**、安全重置选择并在页脚显示 `Deleted <name>`，因此可连续删除多条记录而无需再次输入本地密码。删除最后一条记录时显示 `No saved passwords` 及删除状态。删除失败会内联显示；Esc 或菜单超时会退出并锁定保险库。
+- **Esc** 取消当前界面、清除敏感数据并锁定保险库；正常的 5 秒菜单超时也会返回输入信息界面、清除敏感数据并锁定保险库。菜单激活时，键盘输入由菜单消费，绝不转发给主机；密码与本地密码字段始终以 `*` 掩码显示。
 
 #### 直接输入功能键（`FT input_password`）
 
 内置 `input_password` 功能键可在正常打字状态下直接启动密码输出流程，无需打开菜单或使用旋转编码器。默认键位中，Layer 2 第 0 行第 0–2、4 列（即 `Esc`、`1`、`2`、`4` 键位，通过空格右侧的 **Fn(2)** = `MO(2)` 激活）分别为 `FT intro`、`FT info`、`FT hotspot` 和 `FT input_password`。其中 **Fn(2)+4** 触发 `input_password`。与其他功能键一样，`FT input_password` 是可重映射的普通键码，存在于布局 JSON 和键位编辑器中。修改默认映射只影响新建/默认布局：已保存到 NVS 的布局不会被覆盖，因此现有布局可重映射 `FT input_password` 或通过 **Restore** / `nvs_reset_layouts()` 恢复默认值。
 
 - **触发：** 按下 `FT input_password` 会被固件消费，不向主机发送字符或 HID 报告；即使菜单未激活，也会在 LCD 上打开密码选择界面。
-- **选择器：** 已保存记录按明文名称以规范升序显示（ASCII 大小写不敏感比较并保留原始大小写；284x76 面板可显示三行，超过时带页码/选择页脚）。Up/Down（或编码器）循环移动高亮；Enter 选择高亮名称；Esc 取消并返回正常打字，同时清除敏感数据。选择器按键事件会刷新菜单不活动计时器，正常 5 秒不活动超时也会返回键盘模式并清除敏感数据。若没有已保存记录，屏幕显示明确的空状态；按 Esc 或超时退出，不提示本地密码，也不输出任何内容。
-- **本地密码：** 确认名称后直接使用所选名称，并显示掩码本地密码提示（`<name> local password` + 每个字符一个 `*`）；不需要再次输入名称。校验、错误提示、仅 RAM 的 60 秒起倍增锁定策略以及 `Locked Ns` 显示与菜单流程一致。按 Esc 取消并清除敏感 RAM。
+- **选择器：** 已保存记录按明文名称以规范升序显示（ASCII 大小写不敏感比较并保留原始大小写；284x76 面板可显示三行，超过时带页码/选择页脚）。Up/Down/Left/Right（或编码器）循环移动高亮；Enter 选择高亮名称；Esc 取消并返回正常打字，同时清除敏感数据。选择器按键事件会刷新菜单不活动计时器，正常 5 秒不活动超时也会返回键盘模式并清除敏感数据。若没有已保存记录，屏幕显示明确的空状态；按 Esc 或超时退出，不提示本地密码，也不输出任何内容。
+- **本地密码：** 确认名称后，在同一紧凑界面显示所选名称卡片和掩码 `Local password` 字段；不需要再次输入名称。校验、错误提示、仅 RAM 的 60 秒起倍增锁定策略以及 `Locked Ns` 显示与菜单流程一致。按 Esc 取消并清除敏感 RAM。
 - **输出：** 校验成功后沿用现有 Report Target 就绪检查与异步输出工作任务：解密后的密码只发送到当前 Report Target（不会自动切换），屏幕显示 `Typing <name> to host...`，打字期间忽略菜单按键，完成后显示 `Typed <name> to host` 或 `Typing <name> failed`。明文缓冲在入队后、出错/锁定/取消时以及退出界面时清除。完成后按 Enter 打开新的选择器，按 Esc 返回正常打字。
 - **无需编码器：** 整个选择流程只使用普通键盘导航键（`Up`/`Down`、`Enter`、`Esc` 以及本地密码字符键）即可完成；旋转编码器仍可用于兼容，但并非必需。
 - **与菜单 `Input Password` 的关系：** 两个入口使用相同的明文名称列表和本地密码流程。`Passwords -> Input Password` 通过 LCD 菜单进入；`FT input_password` 从正常打字直接打开同一选择器。二者共享相同的校验、锁定与输出路径。
@@ -174,8 +174,8 @@ Android App 通过 BLE 连接键盘（启动 App 前，需在 Android 蓝牙设�
 - 本功能**不**启用 flash 加密、NVS 加密或 eFuse 安全配置。名称是明文元数据，会从 NVS 转储中泄露站点/凭据标签；只有密码密文受保险库加密保护。拥有物理访问权限的攻击者可以复制 NVS 内容并对本地密码发起离线猜测（PBKDF2 20,000 次并非硬件绑定）。
 - 锁定计数/时间仅存于 RAM，因为设备没有可靠的掉电保持时钟；重启会清除锁定。
 - 遗忘本地密码无法恢复：封装保险库密钥被有意设计为不可恢复。v1 没有重置 UI；仅擦除 `pwvault` NVS 命名空间可移除保险库而不影响无关 NVS 数据。
-- 本机菜单只提供 Add、List、Input 和 Delete；BLE 管理增加首次初始化、添加、编辑（重命名/替换密码）和按名称删除，并支持可配置生成密码长度 8–64（默认 16）。修改本地密码、恢复/导入、查看已有明文密码、App 触发打字/Input Password、自动切换 Report Target 以及迁移/清理旧 `rNN`/v2 记录仍不在范围内。
-- 限制：名称在去首尾空格后为 1–15 个可打印 ASCII 字节（允许内部空格，`meta` 保留）；密码和本地密码为 8–64 个不带空格的可打印 ASCII 字符（0x21–0x7E）。手动输入可键入键盘菜单美式键位可达到的可打印 ASCII 字符。本机生成密码为 16 位；BLE 管理生成接受 8–64 长度（默认 16）及 #49 字符集掩码，始终保证每个启用集合至少出现一个字符；每次请求的字符集/长度不作为全局设置持久化。记录数量只受 NVS 容量限制（没有固定条数上限）；NVS `ESP_ERR_NVS_NOT_ENOUGH_SPACE` 在元数据初始化及记录添加/更新时表现为 `FULL`（其他 NVS 写入失败仍为 `STORAGE`/`INTERNAL`）。
+- 本机菜单只提供 Add、List、Input 和 Delete（Add 支持选择 8–64 的生成长度，默认 16）；BLE 管理增加首次初始化、添加、编辑（重命名/替换密码）和按名称删除，同样支持可配置生成密码长度 8–64（默认 16）。修改本地密码、恢复/导入、查看已有明文密码、App 触发打字/Input Password、自动切换 Report Target 以及迁移/清理旧 `rNN`/v2 记录仍不在范围内。
+- 限制：名称在去首尾空格后为 1–15 个可打印 ASCII 字节（允许内部空格，`meta` 保留）；密码和本地密码为 8–64 个不带空格的可打印 ASCII 字符（0x21–0x7E）。手动输入可键入键盘菜单美式键位可达到的可打印 ASCII 字符。本机与 BLE 管理生成均接受 8–64 长度（默认 16）及 #49 字符集掩码，始终保证每个启用集合至少出现一个字符；每次请求的字符集/长度不作为全局设置持久化。记录数量只受 NVS 容量限制（没有固定条数上限）；NVS `ESP_ERR_NVS_NOT_ENOUGH_SPACE` 在元数据初始化及记录添加/更新时表现为 `FULL`（其他 NVS 写入失败仍为 `STORAGE`/`INTERNAL`）。
 - BLE 管理安全模型：加密链路权限保护传输，本地密码认证使用现有 PBKDF2/共享锁定，仅暴露原始元数据/记录、排序名称列表或 8 字节状态。名称仍为明文元数据；配套 App 可以重命名/删除/修改密码，但不能读回已有存储密码或触发打字。不存在旧 `rNN`/v2 记录的迁移或清理，因此旧记录原样保留在 NVS 中（对所有新路径不可见）。
 - 打字沿用现有 HID 报告路径和当前选择的 Report Target；主机键盘布局必须与输入的字符匹配。只有本地密码认证和记录解密成功后才输出。就绪判断与实际路由一致：USB 目标或 Broadcast 需要 `tud_ready()`（BLE 禁用时保留旧 USB 回退）；BLE 目标需要 BLE 已启用、`is_ble_ready()` 且存在活动连接的 HID 主机（`ble_hid_host_connected()`，基于 `esp_hidd_dev_connected()`）。BLE 启用但目标未连接时即使 USB 就绪也不就绪。异步输出工作任务中，USB 端点等待/重试每次报告最多 100ms，并在 USB 丢失/超时时中止；普通键盘报告等待保持不变。打字中断开由有界中止或事后检查捕获；没有逐报告确认，已经接受的报告不会撤回。
 

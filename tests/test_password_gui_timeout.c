@@ -1,8 +1,9 @@
 /*
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Host tests for password GUI internal transitions refreshing the menu
- * inactivity timeout after the new prompt is rendered.
+ * Host tests for the graphical password GUI: timeout refresh on rendered
+ * screens, one-screen local password setup, combined Add form, continuous
+ * delete, list states and password-input polling.
  */
 
 #include <stdint.h>
@@ -18,6 +19,7 @@
 #include "menu_icons.h"
 #include "menu_state_machine.h"
 #include "password_manager.h"
+#include "password_policy.h"
 
 static int failures;
 
@@ -63,28 +65,227 @@ void heap_caps_free(void *ptr)
     free(ptr);
 }
 
-/* Minimal LVGL model: labels keep their last text and the last two label
- * assignments are remembered so tests can inspect rendered title/body. */
+/* Minimal LVGL object model. Labels keep their text, objects keep enough
+ * style state to check focus/highlight colors, and visibility walks parent
+ * containers. Objects are recursively deleted through lv_obj_delete() and
+ * the model tracks live/allocation/deletion counts for lifecycle tests. */
+#define TEST_LV_MAX_OBJS 256
+#define TEST_LV_TEXT_LEN 128
+
 struct _lv_obj_t {
-    char text[512];
+    bool in_use;
+    char text[TEST_LV_TEXT_LEN];
+    struct _lv_obj_t *parent;
+    struct _lv_obj_t *first_child;
+    struct _lv_obj_t *next_sibling;
+    uint32_t flags;
+    lv_color_t bg_color;
+    lv_color_t border_color;
+    lv_color_t text_color;
+    lv_opa_t bg_opa;
+    int32_t border_width;
+    int32_t radius;
+    int32_t pad_all;
+    int32_t pad_row;
+    int32_t pad_column;
+    int32_t width;
+    int32_t height;
+    int32_t x;
+    int32_t y;
+    const lv_font_t *font;
+    lv_flex_flow_t flex_flow;
+    lv_flex_align_t flex_align_main;
+    lv_flex_align_t flex_align_cross;
+    lv_text_align_t text_align;
+    lv_label_long_mode_t long_mode;
 };
 
+static struct _lv_obj_t s_lv_pool[TEST_LV_MAX_OBJS];
 static struct _lv_obj_t s_screen;
-static char s_prev_label_text[512];
-static char s_last_label_text[512];
+static size_t s_lv_live;
+static size_t s_lv_total_allocations;
+static size_t s_lv_total_deletions;
+static size_t s_lv_alloc_attempts;
+static size_t s_lv_fail_at;
 
 const lv_font_t lv_font_montserrat_10 = {0};
 const lv_font_t lv_font_montserrat_12 = {0};
 
+static size_t lv_test_live_count(void)
+{
+    return s_lv_live;
+}
+
+static size_t lv_test_total_allocations(void)
+{
+    return s_lv_total_allocations;
+}
+
+static size_t lv_test_total_deletions(void)
+{
+    return s_lv_total_deletions;
+}
+
+static void lv_test_fail_allocation_at(size_t nth)
+{
+    s_lv_alloc_attempts = 0;
+    s_lv_fail_at = nth;
+}
+
+static void lv_test_clear_allocation_failure(void)
+{
+    s_lv_fail_at = 0;
+    s_lv_alloc_attempts = 0;
+}
+
+static struct _lv_obj_t *lv_test_alloc(lv_obj_t *parent)
+{
+    s_lv_alloc_attempts++;
+    if (s_lv_fail_at != 0 && s_lv_alloc_attempts == s_lv_fail_at) {
+        return NULL;
+    }
+    if (!parent) {
+        parent = &s_screen;
+    }
+    struct _lv_obj_t *obj = NULL;
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (!s_lv_pool[i].in_use) {
+            obj = &s_lv_pool[i];
+            break;
+        }
+    }
+    if (!obj) {
+        fprintf(stderr, "FAIL test LVGL object pool exhausted\n");
+        abort();
+    }
+    memset(obj, 0, sizeof(*obj));
+    obj->in_use = true;
+    obj->parent = parent;
+    obj->next_sibling = parent->first_child;
+    parent->first_child = obj;
+    s_lv_live++;
+    s_lv_total_allocations++;
+    return obj;
+}
+
+static void lv_test_reset(void)
+{
+    memset(s_lv_pool, 0, sizeof(s_lv_pool));
+    memset(&s_screen, 0, sizeof(s_screen));
+    s_screen.in_use = true;
+    s_lv_live = 0;
+    s_lv_total_allocations = 0;
+    s_lv_total_deletions = 0;
+    s_lv_alloc_attempts = 0;
+    s_lv_fail_at = 0;
+}
+
+static bool lv_obj_is_visible(const struct _lv_obj_t *obj)
+{
+    while (obj) {
+        if ((obj->flags & LV_OBJ_FLAG_HIDDEN) != 0u) {
+            return false;
+        }
+        obj = obj->parent;
+    }
+    return true;
+}
+
+static bool test_visible_text_contains(const char *needle)
+{
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (s_lv_pool[i].in_use && s_lv_pool[i].text[0] != '\0' &&
+            lv_obj_is_visible(&s_lv_pool[i]) &&
+            strstr(s_lv_pool[i].text, needle) != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool test_visible_text_exact(const char *text)
+{
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (s_lv_pool[i].in_use &&
+            strcmp(s_lv_pool[i].text, text) == 0 &&
+            lv_obj_is_visible(&s_lv_pool[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int test_count_visible_text_contains(const char *needle)
+{
+    int count = 0;
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (s_lv_pool[i].in_use && s_lv_pool[i].text[0] != '\0' &&
+            lv_obj_is_visible(&s_lv_pool[i]) &&
+            strstr(s_lv_pool[i].text, needle) != NULL) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static bool test_any_text_contains(const char *needle)
+{
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (s_lv_pool[i].in_use && s_lv_pool[i].text[0] != '\0' &&
+            strstr(s_lv_pool[i].text, needle) != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool test_visible_text_parent_bg(const char *text, uint32_t expected)
+{
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (s_lv_pool[i].in_use &&
+            strcmp(s_lv_pool[i].text, text) == 0 &&
+            lv_obj_is_visible(&s_lv_pool[i]) && s_lv_pool[i].parent) {
+            const struct _lv_obj_t *row = s_lv_pool[i].parent;
+            if (row->bg_opa == LV_OPA_COVER &&
+                row->bg_color.value == expected) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool test_visible_text_parent_border(const char *text, uint32_t expected)
+{
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (s_lv_pool[i].in_use &&
+            strcmp(s_lv_pool[i].text, text) == 0 &&
+            lv_obj_is_visible(&s_lv_pool[i]) && s_lv_pool[i].parent) {
+            const struct _lv_obj_t *row = s_lv_pool[i].parent;
+            if (row->border_width > 0 &&
+                row->border_color.value == expected) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 lv_color_t lv_color_black(void)
 {
-    lv_color_t color = {0};
+    lv_color_t color = {0x000000u};
     return color;
 }
 
 lv_color_t lv_color_white(void)
 {
-    lv_color_t color = {1};
+    lv_color_t color = {0xFFFFFFu};
+    return color;
+}
+
+lv_color_t lv_color_hex(uint32_t hex)
+{
+    lv_color_t color = {hex};
     return color;
 }
 
@@ -95,129 +296,222 @@ lv_obj_t *lv_screen_active(void)
 
 lv_obj_t *lv_obj_create(lv_obj_t *parent)
 {
-    (void)parent;
-    return calloc(1, sizeof(lv_obj_t));
+    return lv_test_alloc(parent);
 }
 
 lv_obj_t *lv_label_create(lv_obj_t *parent)
 {
-    (void)parent;
-    return calloc(1, sizeof(lv_obj_t));
+    return lv_test_alloc(parent);
 }
 
-void lv_obj_set_size(lv_obj_t *obj, int w, int h)
+void lv_obj_delete(lv_obj_t *obj)
 {
-    (void)obj;
-    (void)w;
-    (void)h;
+    if (!obj || !obj->in_use) {
+        return;
+    }
+    while (obj->first_child) {
+        lv_obj_delete(obj->first_child);
+    }
+    if (obj->parent) {
+        struct _lv_obj_t **link = &obj->parent->first_child;
+        while (*link && *link != obj) {
+            link = &(*link)->next_sibling;
+        }
+        if (*link == obj) {
+            *link = obj->next_sibling;
+        }
+    }
+    obj->in_use = false;
+    obj->parent = NULL;
+    obj->first_child = NULL;
+    obj->next_sibling = NULL;
+    obj->text[0] = '\0';
+    s_lv_live--;
+    s_lv_total_deletions++;
 }
 
-void lv_obj_set_pos(lv_obj_t *obj, int x, int y)
+void lv_obj_set_size(lv_obj_t *obj, int32_t w, int32_t h)
 {
-    (void)obj;
-    (void)x;
-    (void)y;
+    if (obj) {
+        obj->width = w;
+        obj->height = h;
+    }
 }
 
-void lv_obj_set_width(lv_obj_t *obj, int w)
+void lv_obj_set_pos(lv_obj_t *obj, int32_t x, int32_t y)
 {
-    (void)obj;
-    (void)w;
+    if (obj) {
+        obj->x = x;
+        obj->y = y;
+    }
 }
 
-void lv_obj_set_style_bg_color(lv_obj_t *obj, lv_color_t color, int selector)
+void lv_obj_set_width(lv_obj_t *obj, int32_t w)
 {
-    (void)obj;
-    (void)color;
+    if (obj) {
+        obj->width = w;
+    }
+}
+
+void lv_obj_set_height(lv_obj_t *obj, int32_t h)
+{
+    if (obj) {
+        obj->height = h;
+    }
+}
+
+void lv_obj_set_style_bg_color(lv_obj_t *obj, lv_color_t color,
+                               lv_style_selector_t selector)
+{
     (void)selector;
+    if (obj) {
+        obj->bg_color = color;
+    }
 }
 
-void lv_obj_set_style_border_width(lv_obj_t *obj, int width, int selector)
+void lv_obj_set_style_bg_opa(lv_obj_t *obj, lv_opa_t opa,
+                             lv_style_selector_t selector)
 {
-    (void)obj;
-    (void)width;
     (void)selector;
+    if (obj) {
+        obj->bg_opa = opa;
+    }
 }
 
-void lv_obj_set_style_pad_all(lv_obj_t *obj, int pad, int selector)
+void lv_obj_set_style_border_width(lv_obj_t *obj, int32_t width,
+                                   lv_style_selector_t selector)
 {
-    (void)obj;
-    (void)pad;
     (void)selector;
+    if (obj) {
+        obj->border_width = width;
+    }
 }
 
-void lv_obj_set_style_pad_row(lv_obj_t *obj, int pad, int selector)
+void lv_obj_set_style_border_color(lv_obj_t *obj, lv_color_t color,
+                                   lv_style_selector_t selector)
 {
-    (void)obj;
-    (void)pad;
     (void)selector;
+    if (obj) {
+        obj->border_color = color;
+    }
 }
 
-void lv_obj_set_style_pad_column(lv_obj_t *obj, int pad, int selector)
+void lv_obj_set_style_radius(lv_obj_t *obj, int32_t radius,
+                             lv_style_selector_t selector)
 {
-    (void)obj;
-    (void)pad;
     (void)selector;
+    if (obj) {
+        obj->radius = radius;
+    }
 }
 
-void lv_obj_set_style_text_color(lv_obj_t *obj, lv_color_t color, int selector)
+void lv_obj_set_style_pad_all(lv_obj_t *obj, int32_t pad,
+                              lv_style_selector_t selector)
 {
-    (void)obj;
-    (void)color;
     (void)selector;
+    if (obj) {
+        obj->pad_all = pad;
+    }
 }
 
-void lv_obj_set_style_text_font(lv_obj_t *obj, const lv_font_t *font, int selector)
+void lv_obj_set_style_pad_row(lv_obj_t *obj, int32_t pad,
+                              lv_style_selector_t selector)
 {
-    (void)obj;
-    (void)font;
     (void)selector;
+    if (obj) {
+        obj->pad_row = pad;
+    }
 }
 
-void lv_obj_set_style_text_line_space(lv_obj_t *obj, int space, int selector)
+void lv_obj_set_style_pad_column(lv_obj_t *obj, int32_t pad,
+                                 lv_style_selector_t selector)
+{
+    (void)selector;
+    if (obj) {
+        obj->pad_column = pad;
+    }
+}
+
+void lv_obj_set_style_text_color(lv_obj_t *obj, lv_color_t color,
+                                 lv_style_selector_t selector)
+{
+    (void)selector;
+    if (obj) {
+        obj->text_color = color;
+    }
+}
+
+void lv_obj_set_style_text_font(lv_obj_t *obj, const lv_font_t *font,
+                                lv_style_selector_t selector)
+{
+    (void)selector;
+    if (obj) {
+        obj->font = font;
+    }
+}
+
+void lv_obj_set_style_text_line_space(lv_obj_t *obj, int32_t space,
+                                      lv_style_selector_t selector)
 {
     (void)obj;
     (void)space;
     (void)selector;
 }
 
-void lv_obj_add_flag(lv_obj_t *obj, uint32_t flag)
+void lv_obj_set_style_text_align(lv_obj_t *obj, lv_text_align_t align,
+                                 lv_style_selector_t selector)
 {
-    (void)obj;
-    (void)flag;
+    (void)selector;
+    if (obj) {
+        obj->text_align = align;
+    }
 }
 
-void lv_obj_remove_flag(lv_obj_t *obj, uint32_t flag)
+void lv_obj_set_hidden(lv_obj_t *obj, bool en)
 {
-    (void)obj;
-    (void)flag;
+    if (obj) {
+        if (en) {
+            obj->flags |= LV_OBJ_FLAG_HIDDEN;
+        } else {
+            obj->flags &= ~LV_OBJ_FLAG_HIDDEN;
+        }
+    }
 }
 
-void lv_obj_clear_flag(lv_obj_t *obj, uint32_t flag)
+void lv_obj_set_scrollable(lv_obj_t *obj, bool en)
 {
-    (void)obj;
-    (void)flag;
+    if (obj) {
+        if (en) {
+            obj->flags |= LV_OBJ_FLAG_SCROLLABLE;
+        } else {
+            obj->flags &= ~LV_OBJ_FLAG_SCROLLABLE;
+        }
+    }
 }
 
-void lv_obj_set_flex_flow(lv_obj_t *obj, int flow)
+void lv_obj_set_flex_flow(lv_obj_t *obj, lv_flex_flow_t flow)
 {
-    (void)obj;
-    (void)flow;
+    if (obj) {
+        obj->flex_flow = flow;
+    }
 }
 
-void lv_obj_set_flex_align(lv_obj_t *obj, int main_place, int cross_place,
-                           int track_cross_place)
+void lv_obj_set_flex_align(lv_obj_t *obj, lv_flex_align_t main_place,
+                           lv_flex_align_t cross_place,
+                           lv_flex_align_t track_cross_place)
 {
-    (void)obj;
-    (void)main_place;
-    (void)cross_place;
     (void)track_cross_place;
+    if (obj) {
+        obj->flex_align_main = main_place;
+        obj->flex_align_cross = cross_place;
+    }
 }
 
-void lv_label_set_long_mode(lv_obj_t *obj, int mode)
+void lv_label_set_long_mode(lv_obj_t *obj, lv_label_long_mode_t mode)
 {
-    (void)obj;
-    (void)mode;
+    if (obj) {
+        obj->long_mode = mode;
+    }
 }
 
 void lv_label_set_text(lv_obj_t *obj, const char *text)
@@ -226,30 +520,105 @@ void lv_label_set_text(lv_obj_t *obj, const char *text)
         return;
     }
     snprintf(obj->text, sizeof(obj->text), "%s", text ? text : "");
-    snprintf(s_prev_label_text, sizeof(s_prev_label_text), "%s", s_last_label_text);
-    snprintf(s_last_label_text, sizeof(s_last_label_text), "%s", obj->text);
 }
 
 /* Password manager facade stubs for host tests. */
+#define TEST_MAX_ENTRIES 16
+
 static bool s_vault_initialized = true;
+static pm_status_t s_probe_status = PM_OK;
 static uint32_t s_unlock_delay_ms;
 static uint32_t s_unlock_calls;
 static uint32_t s_lock_calls;
+static uint32_t s_setup_calls;
+static uint32_t s_add_calls;
+static uint32_t s_delete_calls;
+static uint32_t s_type_calls;
+static pm_status_t s_unlock_status = PM_OK;
+static pm_status_t s_setup_status = PM_OK;
+static pm_status_t s_add_status = PM_OK;
+static pm_status_t s_delete_status = PM_OK;
+static pm_status_t s_exists_status = PM_OK;
+static pm_status_t s_count_status = PM_OK;
+static pm_status_t s_list_status = PM_OK;
+static pm_status_t s_type_status = PM_OK;
+static uint32_t s_lockout_remaining;
+static bool s_unlocked;
+static pm_entry_t s_list_entries[TEST_MAX_ENTRIES];
 static size_t s_list_count;
-static pm_entry_t s_list_entries[4];
+static char s_last_setup_local[PM_LOCAL_MAX_LEN + 1];
+static size_t s_last_setup_local_len;
+static char s_last_add_name[PM_NAME_MAX_LEN + 1];
+static char s_last_add_password[PM_PASSWORD_MAX_LEN + 1];
+static size_t s_last_add_password_len;
+static size_t s_last_gen_length;
+static uint8_t s_last_gen_mask;
 static const char *s_stored_password = "secret12";
 static pm_output_state_t s_output_state = PM_OUTPUT_IDLE;
 
 static void reset_pm_stubs(void)
 {
     s_vault_initialized = true;
+    s_probe_status = PM_OK;
     s_unlock_delay_ms = 0;
     s_unlock_calls = 0;
     s_lock_calls = 0;
-    s_list_count = 0;
+    s_setup_calls = 0;
+    s_add_calls = 0;
+    s_delete_calls = 0;
+    s_type_calls = 0;
+    s_unlock_status = PM_OK;
+    s_setup_status = PM_OK;
+    s_add_status = PM_OK;
+    s_delete_status = PM_OK;
+    s_exists_status = PM_OK;
+    s_count_status = PM_OK;
+    s_list_status = PM_OK;
+    s_type_status = PM_OK;
+    s_lockout_remaining = 0;
+    s_unlocked = false;
     memset(s_list_entries, 0, sizeof(s_list_entries));
+    s_list_count = 0;
+    memset(s_last_setup_local, 0, sizeof(s_last_setup_local));
+    s_last_setup_local_len = 0;
+    memset(s_last_add_name, 0, sizeof(s_last_add_name));
+    memset(s_last_add_password, 0, sizeof(s_last_add_password));
+    s_last_add_password_len = 0;
+    s_last_gen_length = 0;
+    s_last_gen_mask = 0;
     s_stored_password = "secret12";
     s_output_state = PM_OUTPUT_IDLE;
+}
+
+static void set_list_entries(const char *const *names, size_t count)
+{
+    memset(s_list_entries, 0, sizeof(s_list_entries));
+    s_list_count = count <= TEST_MAX_ENTRIES ? count : TEST_MAX_ENTRIES;
+    for (size_t i = 0; i < s_list_count; i++) {
+        snprintf(s_list_entries[i].name, sizeof(s_list_entries[i].name),
+                 "%s", names[i]);
+        s_list_entries[i].name_len = strlen(s_list_entries[i].name);
+    }
+}
+
+static pm_status_t stub_exists(const char *name, size_t name_len, bool *exists)
+{
+    if (s_exists_status != PM_OK) {
+        return s_exists_status;
+    }
+    const char *trimmed = NULL;
+    size_t trimmed_len = 0;
+    pm_trim_name(name, name_len, &trimmed, &trimmed_len);
+    *exists = false;
+    for (size_t i = 0; i < s_list_count; i++) {
+        if (pm_name_canonical_equal(s_list_entries[i].name,
+                                    s_list_entries[i].name_len,
+                                    trimmed, trimmed_len)) {
+            *exists = true;
+            break;
+        }
+    }
+    return PM_OK;
 }
 
 void password_manager_init(void)
@@ -275,6 +644,9 @@ bool password_manager_has_output_callback(void)
 
 pm_status_t password_manager_vault_probe(bool *initialized)
 {
+    if (s_probe_status != PM_OK) {
+        return s_probe_status;
+    }
     if (initialized) {
         *initialized = s_vault_initialized;
     }
@@ -283,9 +655,16 @@ pm_status_t password_manager_vault_probe(bool *initialized)
 
 pm_status_t password_manager_setup_local(const char *local_password, size_t local_len)
 {
-    (void)local_password;
-    (void)local_len;
-    return PM_OK;
+    s_setup_calls++;
+    memset(s_last_setup_local, 0, sizeof(s_last_setup_local));
+    size_t copy_len = local_len < PM_LOCAL_MAX_LEN ? local_len : PM_LOCAL_MAX_LEN;
+    memcpy(s_last_setup_local, local_password, copy_len);
+    s_last_setup_local[copy_len] = '\0';
+    s_last_setup_local_len = local_len;
+    if (s_setup_status == PM_OK) {
+        s_vault_initialized = true;
+    }
+    return s_setup_status;
 }
 
 pm_status_t password_manager_unlock(const char *local_password, size_t local_len)
@@ -296,46 +675,95 @@ pm_status_t password_manager_unlock(const char *local_password, size_t local_len
     if (s_unlock_delay_ms > 0) {
         advance_ms(s_unlock_delay_ms);
     }
-    return PM_OK;
+    if (s_unlock_status == PM_OK) {
+        s_unlocked = true;
+    }
+    return s_unlock_status;
 }
 
 void password_manager_lock(void)
 {
     s_lock_calls++;
+    s_unlocked = false;
 }
 
 bool password_manager_is_unlocked(void)
 {
-    return false;
+    return s_unlocked;
 }
 
 uint32_t password_manager_lockout_remaining_s(void)
 {
-    return 0;
+    return s_lockout_remaining;
 }
 
 pm_status_t password_manager_exists(const char *name, size_t name_len, bool *exists)
 {
-    (void)name;
-    (void)name_len;
-    if (exists) {
-        *exists = false;
+    if (!s_vault_initialized) {
+        if (exists) {
+            *exists = false;
+        }
+        return PM_ERR_NOT_INITIALIZED;
     }
-    return PM_OK;
+    if (!exists) {
+        return PM_ERR_INVALID_ARG;
+    }
+    return stub_exists(name, name_len, exists);
 }
 
 pm_status_t password_manager_add(const char *name, size_t name_len,
                                  const char *password, size_t password_len)
 {
-    (void)name;
-    (void)name_len;
-    (void)password;
-    (void)password_len;
+    s_add_calls++;
+    memset(s_last_add_name, 0, sizeof(s_last_add_name));
+    memset(s_last_add_password, 0, sizeof(s_last_add_password));
+    size_t name_copy = name_len < PM_NAME_MAX_LEN ? name_len : PM_NAME_MAX_LEN;
+    memcpy(s_last_add_name, name, name_copy);
+    s_last_add_name[name_copy] = '\0';
+    size_t pass_copy = password_len < PM_PASSWORD_MAX_LEN
+                           ? password_len
+                           : PM_PASSWORD_MAX_LEN;
+    memcpy(s_last_add_password, password, pass_copy);
+    s_last_add_password[pass_copy] = '\0';
+    s_last_add_password_len = password_len;
+
+    if (s_add_status != PM_OK) {
+        return s_add_status;
+    }
+    if (pm_validate_name(name, name_len) != PM_OK) {
+        return PM_ERR_NAME;
+    }
+    if (pm_name_is_reserved(name, name_len)) {
+        return PM_ERR_RESERVED_NAME;
+    }
+    bool exists = false;
+    pm_status_t st = stub_exists(name, name_len, &exists);
+    if (st != PM_OK) {
+        return st;
+    }
+    if (exists) {
+        return PM_ERR_DUPLICATE_NAME;
+    }
+    if (pm_validate_password(password, password_len) != PM_OK) {
+        return PM_ERR_PASSWORD;
+    }
+    if (s_list_count >= TEST_MAX_ENTRIES) {
+        return PM_ERR_FULL;
+    }
+    pm_entry_t *entry = &s_list_entries[s_list_count++];
+    memset(entry, 0, sizeof(*entry));
+    size_t stored_len = name_len <= PM_NAME_MAX_LEN ? name_len : PM_NAME_MAX_LEN;
+    memcpy(entry->name, name, stored_len);
+    entry->name[stored_len] = '\0';
+    entry->name_len = stored_len;
     return PM_OK;
 }
 
 pm_status_t password_manager_list(pm_entry_t *entries, size_t max_entries, size_t *count_out)
 {
+    if (s_list_status != PM_OK) {
+        return s_list_status;
+    }
     if (max_entries < s_list_count) {
         return PM_ERR_BUFFER_TOO_SMALL;
     }
@@ -350,6 +778,9 @@ pm_status_t password_manager_list(pm_entry_t *entries, size_t max_entries, size_
 
 pm_status_t password_manager_count(size_t *count_out)
 {
+    if (s_count_status != PM_OK) {
+        return s_count_status;
+    }
     if (count_out) {
         *count_out = s_list_count;
     }
@@ -361,6 +792,9 @@ pm_status_t password_manager_get_password(const char *name, size_t name_len,
 {
     (void)name;
     (void)name_len;
+    if (!s_unlocked) {
+        return PM_ERR_NOT_UNLOCKED;
+    }
     size_t len = strlen(s_stored_password);
     if (len + 1u > out_cap) {
         return PM_ERR_BUFFER_TOO_SMALL;
@@ -374,9 +808,26 @@ pm_status_t password_manager_get_password(const char *name, size_t name_len,
 
 pm_status_t password_manager_delete(const char *name, size_t name_len)
 {
-    (void)name;
-    (void)name_len;
-    return PM_OK;
+    s_delete_calls++;
+    if (s_delete_status != PM_OK) {
+        return s_delete_status;
+    }
+    if (!s_unlocked) {
+        return PM_ERR_NOT_UNLOCKED;
+    }
+    for (size_t i = 0; i < s_list_count; i++) {
+        if (s_list_entries[i].name_len == name_len &&
+            memcmp(s_list_entries[i].name, name, name_len) == 0) {
+            for (size_t j = i; j + 1u < s_list_count; j++) {
+                s_list_entries[j] = s_list_entries[j + 1u];
+            }
+            s_list_count--;
+            memset(&s_list_entries[s_list_count], 0,
+                   sizeof(s_list_entries[s_list_count]));
+            return PM_OK;
+        }
+    }
+    return PM_ERR_NOT_FOUND;
 }
 
 pm_status_t password_manager_backup_select(pm_backup_session_t *session,
@@ -424,8 +875,14 @@ void password_manager_admin_result(uint8_t result[PM_ADMIN_RESULT_LEN])
 bool password_manager_generate_password(char *out, size_t out_size, size_t length,
                                         uint8_t enabled_mask)
 {
-    (void)enabled_mask;
-    if (!out || length + 1u > out_size) {
+    s_last_gen_length = length;
+    s_last_gen_mask = enabled_mask;
+    if (!out || out_size <= length) {
+        return false;
+    }
+    if (length < PM_GEN_MIN_LEN || length > PM_GEN_MAX_LEN ||
+        enabled_mask == 0u ||
+        (enabled_mask & (uint8_t)~PM_CHARSET_ALL) != 0u) {
         return false;
     }
     memset(out, 'a', length);
@@ -437,7 +894,8 @@ pm_status_t password_manager_type_password_async(const char *password, size_t pa
 {
     (void)password;
     (void)password_len;
-    return PM_OK;
+    s_type_calls++;
+    return s_type_status;
 }
 
 pm_output_state_t password_manager_output_state(pm_status_t *result_out)
@@ -612,22 +1070,60 @@ static void check_timeout_after(uint32_t event_ms, const char *expected_menu)
     CHECK(!menu_state_accept_keys());
 }
 
+static struct menu_item *current_pw_item(void)
+{
+    struct menu_item *item = menu_state_get_current_menu();
+    CHECK(item && item->user_ctx);
+    return item;
+}
+
+static void type_string(void *ctx, const char *text)
+{
+    while (*text) {
+        CHECK(keyboard_gui_passwords_handle_input(ctx, INPUT_EVENT_KEYCODE, *text));
+        text++;
+    }
+}
+
+static void press_backspace_n(void *ctx, int count)
+{
+    for (int i = 0; i < count; i++) {
+        CHECK(keyboard_gui_passwords_handle_input(ctx, INPUT_EVENT_BACKSPACE, 0));
+    }
+}
+
+static void press_enter(void *ctx)
+{
+    CHECK(keyboard_gui_passwords_action(ctx) == ESP_OK);
+}
+
+static void press_event(void *ctx, input_event_e event)
+{
+    CHECK(keyboard_gui_passwords_handle_input(ctx, event, 0));
+}
+
+static void unlock_add_form(void)
+{
+    struct menu_item *item = current_pw_item();
+    type_string(item->user_ctx, "aaaaaaaa");
+    press_enter(item->user_ctx);
+    CHECK(s_unlock_calls == 1);
+    CHECK(test_visible_text_contains("Name:"));
+}
+
 static void test_add_unlock_render_refreshes_after_slow_action(void)
 {
     reset_pm_stubs();
+    lv_test_reset();
     menu_state_init();
     menu_return_to_keyboard_mode();
     goto_password_screen("Add Password");
-    CHECK(strstr(s_last_label_text, "Enter local password") != NULL);
+    CHECK(test_visible_text_contains("Local password"));
+    CHECK(test_visible_text_contains("Enter: unlock"));
 
-    struct menu_item *item = menu_state_get_current_menu();
-    CHECK(item && item->user_ctx);
-
-    for (int i = 0; i < 8; i++) {
-        CHECK(keyboard_gui_passwords_handle_input(item->user_ctx,
-                                                  INPUT_EVENT_KEYCODE, 'a'));
-    }
-    CHECK(strstr(s_last_label_text, "> ********") != NULL);
+    struct menu_item *item = current_pw_item();
+    type_string(item->user_ctx, "aaaaaaaa");
+    CHECK(test_visible_text_contains("********|"));
 
     /* Invoke the action directly (no event completion touch) with a slow
      * PBKDF2-like unlock to prove the render completion refreshes activity. */
@@ -636,7 +1132,8 @@ static void test_add_unlock_render_refreshes_after_slow_action(void)
     CHECK(keyboard_gui_passwords_action(item->user_ctx) == ESP_OK);
     CHECK(s_unlock_calls == 1);
     CHECK(s_now_us / 1000 == 104900);
-    CHECK(strstr(s_last_label_text, "Name (1-15 printable)") != NULL);
+    CHECK(test_visible_text_contains("Name: |"));
+    CHECK(test_visible_text_contains("Length 16"));
     check_timeout_after(104900, "Add Password");
     CHECK(s_lock_calls >= 1);
 }
@@ -644,81 +1141,73 @@ static void test_add_unlock_render_refreshes_after_slow_action(void)
 static void test_input_select_to_local_render_refresh(void)
 {
     reset_pm_stubs();
-    s_list_count = 1;
-    snprintf(s_list_entries[0].name, sizeof(s_list_entries[0].name), "beta");
-    s_list_entries[0].name_len = strlen("beta");
-
+    const char *names[] = {"beta"};
+    set_list_entries(names, 1);
+    lv_test_reset();
     menu_state_init();
     menu_return_to_keyboard_mode();
     goto_password_screen("Input Password");
-    CHECK(strstr(s_last_label_text, "beta") != NULL);
+    CHECK(test_visible_text_contains("beta"));
 
-    struct menu_item *item = menu_state_get_current_menu();
-    CHECK(item && item->user_ctx);
-
+    struct menu_item *item = current_pw_item();
     set_now_ms(200000);
     CHECK(keyboard_gui_passwords_action(item->user_ctx) == ESP_OK);
-    CHECK(strstr(s_last_label_text, "beta local password") != NULL);
+    CHECK(test_visible_text_contains("Name: beta"));
+    CHECK(test_visible_text_contains("Local password"));
     check_timeout_after(200000, "Input Password");
 }
 
 static void test_delete_select_to_confirm_render_refresh(void)
 {
     reset_pm_stubs();
-    s_list_count = 1;
-    snprintf(s_list_entries[0].name, sizeof(s_list_entries[0].name), "alpha");
-    s_list_entries[0].name_len = strlen("alpha");
-
+    const char *names[] = {"alpha"};
+    set_list_entries(names, 1);
+    lv_test_reset();
     menu_state_init();
     menu_return_to_keyboard_mode();
     goto_password_screen("Delete Password");
-    CHECK(strstr(s_last_label_text, "Enter local password") != NULL);
+    CHECK(test_visible_text_contains("Local password"));
 
-    struct menu_item *item = menu_state_get_current_menu();
-    CHECK(item && item->user_ctx);
-
-    for (int i = 0; i < 8; i++) {
-        CHECK(keyboard_gui_passwords_handle_input(item->user_ctx,
-                                                  INPUT_EVENT_KEYCODE, 'a'));
-    }
+    struct menu_item *item = current_pw_item();
+    type_string(item->user_ctx, "aaaaaaaa");
     set_now_ms(300000);
     CHECK(keyboard_gui_passwords_action(item->user_ctx) == ESP_OK);
-    CHECK(strstr(s_last_label_text, "alpha") != NULL);
+    CHECK(test_visible_text_contains("alpha"));
+    CHECK(s_unlock_calls == 1);
+    CHECK(s_lock_calls == 0);
 
     set_now_ms(400000);
     CHECK(keyboard_gui_passwords_action(item->user_ctx) == ESP_OK);
-    CHECK(strstr(s_last_label_text, "Delete alpha?") != NULL);
+    CHECK(test_visible_text_contains("Delete alpha?"));
+    CHECK(test_visible_text_contains("Delete"));
+    CHECK(test_visible_text_contains("Cancel"));
     check_timeout_after(400000, "Delete Password");
+    CHECK(s_lock_calls >= 1);
 }
 
 static void test_typing_pause_and_poll_completion_refresh(void)
 {
     reset_pm_stubs();
-    s_list_count = 1;
-    snprintf(s_list_entries[0].name, sizeof(s_list_entries[0].name), "beta");
-    s_list_entries[0].name_len = strlen("beta");
-
+    const char *names[] = {"beta"};
+    set_list_entries(names, 1);
+    lv_test_reset();
     menu_state_init();
     menu_return_to_keyboard_mode();
     goto_password_screen("Input Password");
 
-    struct menu_item *item = menu_state_get_current_menu();
-    CHECK(item && item->user_ctx);
+    struct menu_item *item = current_pw_item();
 
     /* Select entry -> local password prompt. */
     set_now_ms(500000);
     CHECK(keyboard_gui_passwords_action(item->user_ctx) == ESP_OK);
-    for (int i = 0; i < 8; i++) {
-        CHECK(keyboard_gui_passwords_handle_input(item->user_ctx,
-                                                  INPUT_EVENT_KEYCODE, 'a'));
-    }
+    type_string(item->user_ctx, "aaaaaaaa");
 
     /* Enter -> unlock/get/queue typing job. */
     set_now_ms(510000);
     s_output_state = PM_OUTPUT_TYPING;
     CHECK(keyboard_gui_passwords_action(item->user_ctx) == ESP_OK);
     CHECK(keyboard_gui_passwords_is_typing());
-    CHECK(strstr(s_last_label_text, "Typing beta to host...") != NULL);
+    CHECK(test_visible_text_contains("Typing beta to host..."));
 
     /* While typing, no completion poll yet. */
     set_now_ms(520000);
@@ -730,8 +1219,561 @@ static void test_typing_pause_and_poll_completion_refresh(void)
     set_now_ms(530000);
     keyboard_gui_passwords_poll();
     CHECK(!keyboard_gui_passwords_is_typing());
-    CHECK(strstr(s_last_label_text, "Typed beta to host") != NULL);
+    CHECK(test_visible_text_contains("Typed beta to host"));
     check_timeout_after(530000, "Input Password");
+}
+
+static void test_local_setup_two_fields_inline_mismatch_and_success(void)
+{
+    reset_pm_stubs();
+    s_vault_initialized = false;
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Add Password");
+
+    CHECK(test_visible_text_contains("Local password"));
+    CHECK(test_visible_text_contains("Confirm password"));
+    CHECK(!test_visible_text_contains("Name:"));
+    CHECK(test_visible_text_parent_border("Local password", 0x00AAFF));
+    CHECK(test_visible_text_parent_border("Confirm password", 0x404040));
+
+    struct menu_item *item = current_pw_item();
+
+    /* Tab/arrow switches the active field between the two same-screen rows. */
+    press_event(item->user_ctx, INPUT_EVENT_TAB);
+    CHECK(test_visible_text_parent_border("Local password", 0x404040));
+    CHECK(test_visible_text_parent_border("Confirm password", 0x00AAFF));
+    press_event(item->user_ctx, INPUT_EVENT_TAB);
+    CHECK(test_visible_text_parent_border("Local password", 0x00AAFF));
+    CHECK(test_visible_text_parent_border("Confirm password", 0x404040));
+
+    /* Too-short local password is rejected inline without setup. */
+    type_string(item->user_ctx, "short");
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("Use 8-64 chars, no spaces"));
+    CHECK(s_setup_calls == 0);
+    CHECK(test_visible_text_contains("Local password"));
+    CHECK(test_visible_text_contains("Confirm password"));
+
+    press_backspace_n(item->user_ctx, 5);
+    type_string(item->user_ctx, "secret12");
+    CHECK(test_visible_text_contains("********"));
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_parent_border("Confirm password", 0x00AAFF));
+
+    type_string(item->user_ctx, "secret13");
+    CHECK(test_visible_text_contains("Mismatch"));
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("Passwords do not match"));
+    CHECK(s_setup_calls == 0);
+    /* Both fields keep their masked contents for correction. */
+    CHECK(test_visible_text_contains("Local password"));
+    CHECK(test_visible_text_contains("Confirm password"));
+    CHECK(test_count_visible_text_contains("********") >= 2);
+
+    press_backspace_n(item->user_ctx, 1);
+    type_string(item->user_ctx, "2");
+    CHECK(test_visible_text_contains("Match"));
+    press_enter(item->user_ctx);
+    CHECK(s_setup_calls == 1);
+    CHECK(strcmp(s_last_setup_local, "secret12") == 0);
+    CHECK(s_last_setup_local_len == 8);
+    CHECK(test_visible_text_contains("Name: |"));
+    CHECK(test_visible_text_contains("Length 16"));
+    CHECK(!test_visible_text_contains("Local password"));
+    CHECK(!test_visible_text_contains("Confirm password"));
+    CHECK(!test_any_text_contains("secret12"));
+}
+
+static void test_add_form_generate_length_and_charset(void)
+{
+    reset_pm_stubs();
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Add Password");
+    unlock_add_form();
+
+    CHECK(test_visible_text_contains("Name: |"));
+    CHECK(test_visible_text_contains("Generate"));
+    CHECK(test_visible_text_contains("Manual"));
+    CHECK(test_visible_text_contains("[x] Upper"));
+    CHECK(test_visible_text_contains("[x] Lower"));
+    CHECK(test_visible_text_contains("[x] Digit"));
+    CHECK(test_visible_text_contains("[x] Symbol"));
+    CHECK(test_visible_text_contains("Length 16"));
+    CHECK(test_visible_text_contains("Add password"));
+
+    struct menu_item *item = current_pw_item();
+    type_string(item->user_ctx, "site");
+    CHECK(test_visible_text_contains("Name: site|"));
+    press_enter(item->user_ctx); /* Name -> Mode */
+
+    /* Focus on Mode is drawn on the selected segment itself, distinct from
+     * the segment's selected accent background. */
+    CHECK(test_visible_text_parent_border("Generate", 0xFFFFFF));
+    CHECK(test_visible_text_parent_bg("Generate", 0x00AAFF));
+    CHECK(!test_visible_text_parent_border("Manual", 0xFFFFFF));
+    CHECK(test_visible_text_parent_bg("Manual", 0x333333));
+
+    /* Enter on Mode toggles Generate/Manual while preserving state. */
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("Password"));
+    CHECK(!test_visible_text_contains("[x] Upper"));
+    CHECK(!test_visible_text_contains("Length 16"));
+    CHECK(test_visible_text_parent_border("Manual", 0xFFFFFF));
+    CHECK(test_visible_text_parent_bg("Manual", 0x00AAFF));
+    CHECK(!test_visible_text_parent_border("Generate", 0xFFFFFF));
+    CHECK(test_visible_text_parent_bg("Generate", 0x333333));
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("[x] Upper"));
+    CHECK(test_visible_text_contains("Length 16"));
+    CHECK(test_visible_text_parent_border("Generate", 0xFFFFFF));
+    CHECK(!test_visible_text_parent_border("Manual", 0xFFFFFF));
+
+    /* Move from Mode through the four checkboxes. Selection stays accent but
+     * the focus border leaves the Generate segment. */
+    press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Upper */
+    CHECK(test_visible_text_parent_bg("Generate", 0x00AAFF));
+    CHECK(!test_visible_text_parent_border("Generate", 0xFFFFFF));
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("[ ] Upper"));
+    CHECK(test_visible_text_parent_bg("[ ] Upper", 0x0080FF));
+
+    press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Lower */
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("[ ] Lower"));
+
+    press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Digits */
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("[ ] Digit"));
+    CHECK(!test_visible_text_contains("[x] Digit"));
+
+    press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Symbols */
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("Keep at least one set"));
+    CHECK(test_visible_text_contains("[x] Symbol"));
+
+    /* Length selector: Left/Right changes 8..64 (clamped in policy). */
+    press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Length */
+    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
+    CHECK(test_visible_text_contains("Length 17"));
+    press_event(item->user_ctx, INPUT_EVENT_LEFT_ARROW);
+    CHECK(test_visible_text_contains("Length 16"));
+    for (int i = 0; i < 4; i++) {
+        press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
+    }
+    CHECK(test_visible_text_contains("Length 20"));
+
+    /* Add row uses Generate with the chosen length and charset mask. */
+    press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Add */
+    press_enter(item->user_ctx);
+    CHECK(s_last_gen_length == 20);
+    CHECK(s_last_gen_mask == PM_CHARSET_SYMBOLS);
+    CHECK(s_add_calls == 1);
+    CHECK(strcmp(s_last_add_name, "site") == 0);
+    CHECK(s_last_add_password_len == 20);
+    CHECK(s_lock_calls == 1);
+    CHECK(test_visible_text_contains("Saved: site"));
+    CHECK(!test_any_text_contains("aaaaaaaa"));
+
+    /* Done -> fresh Add setup (vault initialized, so unlock). */
+    press_enter(item->user_ctx);
+    CHECK(s_lock_calls == 2);
+    CHECK(test_visible_text_contains("Local password"));
+    CHECK(test_visible_text_contains("Enter: unlock"));
+}
+
+static void test_add_form_manual_and_name_validation(void)
+{
+    reset_pm_stubs();
+    const char *names[] = {"Beta"};
+    set_list_entries(names, 1);
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Add Password");
+    unlock_add_form();
+
+    struct menu_item *item = current_pw_item();
+
+    /* Name validation inline. */
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("Name 1-15 printable"));
+    type_string(item->user_ctx, "  meta  ");
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("Name meta is reserved"));
+    CHECK(s_add_calls == 0);
+
+    press_backspace_n(item->user_ctx, 8);
+    type_string(item->user_ctx, "beta");
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("Name already exists"));
+    CHECK(s_add_calls == 0);
+
+    press_backspace_n(item->user_ctx, 4);
+    type_string(item->user_ctx, "ok");
+    press_enter(item->user_ctx);
+    CHECK(!test_visible_text_contains("Name already exists"));
+
+    /* Mode is focused after a valid name: Enter toggles to Manual. */
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("Password"));
+    CHECK(!test_visible_text_contains("[x] Upper"));
+    press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Manual field */
+    CHECK(test_visible_text_parent_bg("Password", 0x0080FF));
+
+    type_string(item->user_ctx, "short");
+    CHECK(test_visible_text_contains("*****|"));
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("Password 8-64 no spaces"));
+    CHECK(s_add_calls == 0);
+
+    type_string(item->user_ctx, "123");
+    CHECK(test_visible_text_contains("********|"));
+    press_enter(item->user_ctx); /* Manual password valid -> Add row */
+    CHECK(test_visible_text_parent_bg("Add password", 0x0080FF));
+    press_enter(item->user_ctx);
+    CHECK(s_add_calls == 1);
+    CHECK(strcmp(s_last_add_name, "ok") == 0);
+    CHECK(strcmp(s_last_add_password, "short123") == 0);
+    CHECK(s_last_add_password_len == 8);
+    CHECK(s_lock_calls == 1);
+    CHECK(test_visible_text_contains("Saved: ok"));
+    CHECK(!test_any_text_contains("short123"));
+}
+
+static void test_continuous_delete_flow(void)
+{
+    reset_pm_stubs();
+    const char *names[] = {"alpha", "beta"};
+    set_list_entries(names, 2);
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Delete Password");
+    CHECK(test_visible_text_contains("Local password"));
+
+    struct menu_item *item = current_pw_item();
+    type_string(item->user_ctx, "aaaaaaaa");
+    press_enter(item->user_ctx);
+    CHECK(s_unlock_calls == 1);
+    CHECK(s_lock_calls == 0);
+    CHECK(test_visible_text_exact("alpha"));
+    CHECK(test_visible_text_exact("beta"));
+    CHECK(test_visible_text_parent_bg("alpha", 0x0080FF));
+
+    /* Select alpha -> confirm panel. */
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("Delete alpha?"));
+    CHECK(test_visible_text_parent_bg("Delete", 0x0080FF));
+    CHECK(!test_visible_text_parent_bg("Cancel", 0x0080FF));
+
+    /* Backspace cancels the confirmation without deleting or locking. */
+    press_event(item->user_ctx, INPUT_EVENT_BACKSPACE);
+    CHECK(s_delete_calls == 0);
+    CHECK(s_unlock_calls == 1);
+    CHECK(s_lock_calls == 0);
+    CHECK(test_visible_text_exact("alpha"));
+    CHECK(test_visible_text_parent_bg("alpha", 0x0080FF));
+
+    /* Select alpha, move to Cancel and confirm Cancel with Enter. */
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("Delete alpha?"));
+    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
+    CHECK(test_visible_text_parent_bg("Cancel", 0x0080FF));
+    CHECK(!test_visible_text_parent_bg("Delete", 0x0080FF));
+    press_enter(item->user_ctx);
+    CHECK(s_delete_calls == 0);
+    CHECK(s_unlock_calls == 1);
+    CHECK(s_lock_calls == 0);
+    CHECK(test_visible_text_exact("alpha"));
+
+    /* Delete failure stays inline in the confirmation and keeps the vault
+     * unlocked. */
+    press_enter(item->user_ctx);
+    s_delete_status = PM_ERR_STORAGE;
+    press_enter(item->user_ctx);
+    CHECK(s_delete_calls == 1);
+    CHECK(test_visible_text_contains("Delete alpha?"));
+    CHECK(test_visible_text_contains("Storage error"));
+    CHECK(s_unlock_calls == 1);
+    CHECK(s_lock_calls == 0);
+    s_delete_status = PM_OK;
+
+    /* Delete alpha -> refreshed list, still unlocked, status shown. */
+    press_enter(item->user_ctx);
+    CHECK(s_delete_calls == 2);
+    CHECK(s_unlock_calls == 1);
+    CHECK(s_lock_calls == 0);
+    CHECK(s_list_count == 1);
+    CHECK(!test_visible_text_exact("alpha"));
+    CHECK(test_visible_text_exact("beta"));
+    CHECK(test_visible_text_contains("Deleted alpha"));
+    CHECK(test_visible_text_parent_bg("beta", 0x0080FF));
+
+    /* Delete beta without re-entering the local password -> empty state. */
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("Delete beta?"));
+    press_enter(item->user_ctx);
+    CHECK(s_delete_calls == 3);
+    CHECK(s_unlock_calls == 1);
+    CHECK(s_lock_calls == 0);
+    CHECK(s_list_count == 0);
+    CHECK(test_visible_text_contains("No saved passwords"));
+    CHECK(test_visible_text_contains("Deleted beta"));
+
+    /* Enter on the empty list preserves the deletion status. */
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("Deleted beta"));
+    CHECK(s_delete_calls == 3);
+
+    /* Esc exits Delete and locks the vault via post. */
+    CHECK(menu_state_process_event(INPUT_EVENT_ESC, 0));
+    CHECK(current_menu_is("Passwords"));
+    CHECK(s_lock_calls == 1);
+    CHECK(s_unlock_calls == 1);
+    CHECK(!test_visible_text_exact("Local password"));
+}
+
+static void test_list_empty_error_and_paging(void)
+{
+    reset_pm_stubs();
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("List Passwords");
+    CHECK(test_visible_text_contains("No saved passwords"));
+    CHECK(test_visible_text_contains("Esc: exit"));
+
+    reset_pm_stubs();
+    s_count_status = PM_ERR_STORAGE;
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("List Passwords");
+    CHECK(test_visible_text_contains("Load failed"));
+    CHECK(test_visible_text_contains("Storage error"));
+
+    reset_pm_stubs();
+    const char *names[] = {"zeta", "alpha", "gamma", "beta"};
+    set_list_entries(names, 4);
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("List Passwords");
+    CHECK(test_visible_text_exact("alpha"));
+    CHECK(test_visible_text_exact("beta"));
+    CHECK(test_visible_text_exact("gamma"));
+    CHECK(!test_visible_text_exact("zeta"));
+    CHECK(test_visible_text_parent_bg("alpha", 0x0080FF));
+
+    struct menu_item *item = current_pw_item();
+    press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW);
+    press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW);
+    CHECK(test_visible_text_parent_bg("gamma", 0x0080FF));
+    press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW);
+    CHECK(!test_visible_text_exact("alpha"));
+    CHECK(test_visible_text_exact("beta"));
+    CHECK(test_visible_text_exact("gamma"));
+    CHECK(test_visible_text_exact("zeta"));
+    CHECK(test_visible_text_parent_bg("zeta", 0x0080FF));
+    CHECK(test_visible_text_contains("2-4/4"));
+}
+
+static struct menu_item *create_test_pw_item(esp_err_t (*prepare)(struct menu_item *))
+{
+    return menu_item_create("PW Lifecycle Test", NULL, prepare,
+                            keyboard_gui_post_passwords,
+                            keyboard_gui_passwords_handle_input,
+                            keyboard_gui_passwords_action);
+}
+
+static void test_password_gui_lifecycle_repeated_cycles(void)
+{
+    reset_pm_stubs();
+    lv_test_reset();
+    struct menu_item *item = create_test_pw_item(keyboard_gui_prepare_passwords_add);
+    CHECK(item != NULL);
+    if (!item) {
+        return;
+    }
+
+    size_t widget_count = 0;
+    for (int cycle = 0; cycle < 4; cycle++) {
+        lv_test_clear_allocation_failure();
+        CHECK(keyboard_gui_prepare_passwords_add(item) == ESP_OK);
+        CHECK(item->user_ctx != NULL);
+        CHECK(lv_test_live_count() > 0);
+        if (cycle == 0) {
+            widget_count = lv_test_live_count();
+        } else {
+            CHECK(lv_test_live_count() == widget_count);
+        }
+        CHECK(lv_test_total_allocations() - lv_test_total_deletions() ==
+              lv_test_live_count());
+
+        CHECK(keyboard_gui_post_passwords(item) == ESP_OK);
+        CHECK(item->user_ctx == NULL);
+        CHECK(lv_test_live_count() == 0);
+        CHECK(lv_test_total_allocations() == lv_test_total_deletions());
+        CHECK(!keyboard_gui_passwords_is_typing());
+        keyboard_gui_passwords_poll();
+        /* Reentrant/double post must be a safe no-op. */
+        CHECK(keyboard_gui_post_passwords(item) == ESP_OK);
+        CHECK(item->user_ctx == NULL);
+        CHECK(lv_test_live_count() == 0);
+        CHECK(lv_test_total_allocations() == lv_test_total_deletions());
+    }
+    CHECK(widget_count > 0);
+    printf("Password GUI lifecycle: %zu LVGL objects per active context; "
+           "4 prepare/post cycles leave 0 live objects\n",
+           widget_count);
+    menu_item_destroy(item);
+}
+
+static void test_password_gui_single_active_context_across_modes(void)
+{
+    reset_pm_stubs();
+    lv_test_reset();
+    struct menu_item *add_item =
+        create_test_pw_item(keyboard_gui_prepare_passwords_add);
+    struct menu_item *list_item =
+        create_test_pw_item(keyboard_gui_prepare_passwords_list);
+    struct menu_item *input_item =
+        create_test_pw_item(keyboard_gui_prepare_passwords_input);
+    struct menu_item *delete_item =
+        create_test_pw_item(keyboard_gui_prepare_passwords_delete);
+    struct menu_item *picker_item =
+        create_test_pw_item(keyboard_gui_passwords_prepare_picker);
+    CHECK(add_item && list_item && input_item && delete_item && picker_item);
+    if (!add_item || !list_item || !input_item || !delete_item || !picker_item) {
+        return;
+    }
+
+    CHECK(keyboard_gui_prepare_passwords_add(add_item) == ESP_OK);
+    CHECK(add_item->user_ctx != NULL);
+    size_t widget_count = lv_test_live_count();
+    CHECK(widget_count > 0);
+
+    /* Opening another password mode without post must still leave only one
+     * tree alive (defensive cleanup of the stale context). */
+    CHECK(keyboard_gui_prepare_passwords_delete(delete_item) == ESP_OK);
+    CHECK(add_item->user_ctx == NULL);
+    CHECK(delete_item->user_ctx != NULL);
+    CHECK(lv_test_live_count() == widget_count);
+    CHECK(lv_test_total_allocations() - lv_test_total_deletions() == widget_count);
+    CHECK(keyboard_gui_post_passwords(delete_item) == ESP_OK);
+    CHECK(delete_item->user_ctx == NULL);
+    CHECK(lv_test_live_count() == 0);
+
+    struct {
+        struct menu_item *item;
+        esp_err_t (*prepare)(struct menu_item *);
+    } modes[] = {
+        { add_item, keyboard_gui_prepare_passwords_add },
+        { list_item, keyboard_gui_prepare_passwords_list },
+        { input_item, keyboard_gui_prepare_passwords_input },
+        { delete_item, keyboard_gui_prepare_passwords_delete },
+        { picker_item, keyboard_gui_passwords_prepare_picker },
+    };
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        CHECK(modes[i].prepare(modes[i].item) == ESP_OK);
+        CHECK(modes[i].item->user_ctx != NULL);
+        CHECK(lv_test_live_count() == widget_count);
+        CHECK(lv_test_total_allocations() - lv_test_total_deletions() ==
+              widget_count);
+        CHECK(keyboard_gui_post_passwords(modes[i].item) == ESP_OK);
+        CHECK(modes[i].item->user_ctx == NULL);
+        CHECK(lv_test_live_count() == 0);
+        CHECK(lv_test_total_allocations() == lv_test_total_deletions());
+        CHECK(!keyboard_gui_passwords_is_typing());
+    }
+
+    menu_item_destroy(add_item);
+    menu_item_destroy(list_item);
+    menu_item_destroy(input_item);
+    menu_item_destroy(delete_item);
+    menu_item_destroy(picker_item);
+    printf("Password GUI device lifecycle: all five modes keep one tree of "
+           "%zu objects and return to 0 live objects after post\n",
+           widget_count);
+}
+
+static void test_password_gui_allocation_failure_cleanup(void)
+{
+    reset_pm_stubs();
+    lv_test_reset();
+    struct menu_item *item = create_test_pw_item(keyboard_gui_prepare_passwords_add);
+    CHECK(item != NULL);
+    if (!item) {
+        return;
+    }
+
+    CHECK(keyboard_gui_prepare_passwords_add(item) == ESP_OK);
+    size_t widget_count = lv_test_live_count();
+    CHECK(widget_count > 0);
+    CHECK(keyboard_gui_post_passwords(item) == ESP_OK);
+    CHECK(item->user_ctx == NULL);
+    CHECK(lv_test_live_count() == 0);
+
+    for (size_t fail_at = 1; fail_at <= widget_count; fail_at++) {
+        lv_test_reset();
+        item->user_ctx = NULL;
+        lv_test_fail_allocation_at(fail_at);
+        esp_err_t result = keyboard_gui_prepare_passwords_add(item);
+        lv_test_clear_allocation_failure();
+        CHECK(result == ESP_ERR_NO_MEM);
+        CHECK(item->user_ctx == NULL);
+        CHECK(lv_test_live_count() == 0);
+        CHECK(lv_test_total_allocations() == lv_test_total_deletions());
+        CHECK(!keyboard_gui_passwords_is_typing());
+        CHECK(keyboard_gui_passwords_action(item->user_ctx) == ESP_ERR_INVALID_ARG);
+        CHECK(keyboard_gui_passwords_handle_input(item->user_ctx,
+                                                  INPUT_EVENT_ENTER, 0) == false);
+    }
+
+    lv_test_reset();
+    item->user_ctx = NULL;
+    lv_test_fail_allocation_at(widget_count + 1);
+    CHECK(keyboard_gui_prepare_passwords_add(item) == ESP_OK);
+    lv_test_clear_allocation_failure();
+    CHECK(item->user_ctx != NULL);
+    CHECK(lv_test_live_count() == widget_count);
+    CHECK(keyboard_gui_post_passwords(item) == ESP_OK);
+    CHECK(item->user_ctx == NULL);
+    CHECK(lv_test_live_count() == 0);
+
+    menu_item_destroy(item);
+    printf("Password GUI allocation failure: all %zu LVGL allocation fail "
+           "points clean up to 0 live objects\n",
+           widget_count);
+}
+
+static void test_unlock_error_and_lockout_display(void)
+{
+    reset_pm_stubs();
+    s_unlock_status = PM_ERR_AUTH;
+    s_lockout_remaining = 60;
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Add Password");
+
+    struct menu_item *item = current_pw_item();
+    type_string(item->user_ctx, "short");
+    press_enter(item->user_ctx);
+    CHECK(test_visible_text_contains("Use 8-64 chars, no spaces"));
+    CHECK(s_unlock_calls == 0);
+
+    press_backspace_n(item->user_ctx, 5);
+    type_string(item->user_ctx, "aaaaaaaa");
+    press_enter(item->user_ctx);
+    CHECK(s_unlock_calls == 1);
+    CHECK(test_visible_text_contains("Wrong password"));
+    CHECK(test_visible_text_contains("Locked 60s"));
+    CHECK(!test_visible_text_contains("********"));
 }
 
 int main(void)
@@ -740,11 +1782,20 @@ int main(void)
     test_input_select_to_local_render_refresh();
     test_delete_select_to_confirm_render_refresh();
     test_typing_pause_and_poll_completion_refresh();
+    test_local_setup_two_fields_inline_mismatch_and_success();
+    test_add_form_generate_length_and_charset();
+    test_add_form_manual_and_name_validation();
+    test_continuous_delete_flow();
+    test_list_empty_error_and_paging();
+    test_unlock_error_and_lockout_display();
+    test_password_gui_lifecycle_repeated_cycles();
+    test_password_gui_single_active_context_across_modes();
+    test_password_gui_allocation_failure_cleanup();
 
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
     }
-    printf("All password GUI timeout refresh tests passed\n");
+    printf("All password GUI timeout and behavior tests passed\n");
     return 0;
 }

@@ -1825,13 +1825,68 @@ def check_menu_timeout_invariants(root, errors):
     if render_body is None:
         errors.append("keyboard_gui_passwords.c: missing password_gui_render")
     else:
-        label_pos = render_body.find("lv_label_set_text(gui->body_label")
+        title_pos = render_body.find("lv_label_set_text(gui->title_label")
+        label_pos = render_body.find("lv_label_set_text(gui->footer_label")
         touch_pos = render_body.rfind("menu_state_touch_activity")
-        if label_pos < 0 or touch_pos < label_pos:
+        if min(title_pos, label_pos) < 0 or touch_pos < title_pos or touch_pos < label_pos:
             errors.append(
                 "keyboard_gui_passwords.c: password_gui_render must refresh activity "
-                "after updating LVGL labels"
+                "after updating LVGL header/footer labels"
             )
+    gui_raw_pw = pw_path.read_text(encoding="utf-8")
+    if "PW_BODY_BUF_SIZE" in gui_raw_pw:
+        errors.append("keyboard_gui_passwords.c: text-blob body renderer must stay removed")
+    if "lv_obj_clear_flag" in pw_code or "lv_obj_add_flag" in pw_code or \
+            "lv_obj_remove_flag" in pw_code:
+        errors.append(
+            "keyboard_gui_passwords.c: use lv_obj_set_hidden/set_scrollable, "
+            "not deprecated flag APIs"
+        )
+    if "LV_LABEL_LONG_CLIP" in pw_code:
+        errors.append("keyboard_gui_passwords.c: use LV_LABEL_LONG_MODE_CLIP for LVGL 9.x")
+    for widget_call in ("lv_obj_create", "lv_label_create", "lv_obj_set_flex_flow"):
+        if widget_call not in pw_code:
+            errors.append(
+                f"keyboard_gui_passwords.c: graphical screens must use {widget_call}"
+            )
+    prepare_body = _c_function_body(pw_code, "password_gui_prepare")
+    if prepare_body is None:
+        errors.append("keyboard_gui_passwords.c: missing password_gui_prepare")
+    else:
+        if "password_gui_create()" not in prepare_body or \
+                "if (!created)" not in prepare_body or \
+                "self->user_ctx = NULL" not in prepare_body or \
+                "return ESP_ERR_NO_MEM" not in prepare_body:
+            errors.append(
+                "keyboard_gui_passwords.c: prepare must reject failed context creation "
+                "without storing a partial user_ctx"
+            )
+        if re.search(r"self->user_ctx\s*=\s*password_gui_create", prepare_body):
+            errors.append(
+                "keyboard_gui_passwords.c: prepare must not assign user_ctx before create succeeds"
+            )
+    post_body = _c_function_body(pw_code, "password_gui_post")
+    if post_body is None:
+        errors.append("keyboard_gui_passwords.c: missing password_gui_post")
+    else:
+        if "self->user_ctx = NULL" not in post_body or \
+                "lv_obj_delete(gui->container)" not in post_body or \
+                "free(gui)" not in post_body:
+            errors.append(
+                "keyboard_gui_passwords.c: post must clear user_ctx, delete the LVGL tree "
+                "and free the context"
+            )
+        if "s_active_input_gui = NULL" not in post_body:
+            errors.append(
+                "keyboard_gui_passwords.c: post must clear the active input context before free"
+            )
+    create_body = _c_function_body(pw_code, "password_gui_create")
+    if create_body is None or "fail:" not in create_body or \
+            "lv_obj_delete(gui->container)" not in create_body or \
+            "free(gui)" not in create_body:
+        errors.append(
+            "keyboard_gui_passwords.c: create must destroy its partial tree on allocation failure"
+        )
     poll_body = _c_function_body(pw_code, "keyboard_gui_passwords_poll")
     if poll_body is None or "menu_state_touch_activity" not in poll_body or \
             "password_gui_render" not in poll_body:
