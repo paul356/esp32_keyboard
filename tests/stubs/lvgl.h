@@ -84,8 +84,9 @@ void lv_obj_set_style_text_color(lv_obj_t *obj, lv_color_t color, lv_style_selec
 void lv_obj_set_style_text_font(lv_obj_t *obj, const lv_font_t *font, lv_style_selector_t selector);
 void lv_obj_set_style_text_line_space(lv_obj_t *obj, int32_t space, lv_style_selector_t selector);
 void lv_obj_set_style_text_align(lv_obj_t *obj, lv_text_align_t align, lv_style_selector_t selector);
-void lv_obj_set_hidden(lv_obj_t *obj, bool en);
-void lv_obj_set_scrollable(lv_obj_t *obj, bool en);
+void lv_obj_add_flag(lv_obj_t *obj, lv_obj_flag_t flag);
+void lv_obj_remove_flag(lv_obj_t *obj, lv_obj_flag_t flag);
+void lv_obj_clear_flag(lv_obj_t *obj, lv_obj_flag_t flag);
 void lv_obj_set_flex_flow(lv_obj_t *obj, lv_flex_flow_t flow);
 void lv_obj_set_flex_align(lv_obj_t *obj, lv_flex_align_t main_place,
                            lv_flex_align_t cross_place,

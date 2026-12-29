@@ -207,12 +207,19 @@ static unsigned long long password_gui_elapsed_ms(int64_t start_us)
     return (unsigned long long)(elapsed > 0 ? elapsed / 1000 : 0);
 }
 
+/* Visibility and scroll locking use LVGL 9 object flags consistently:
+ * lv_obj_add_flag/lv_obj_remove_flag with LV_OBJ_FLAG_HIDDEN and
+ * LV_OBJ_FLAG_SCROLLABLE. */
 static void password_gui_set_hidden(lv_obj_t *obj, bool hidden)
 {
     if (!obj) {
         return;
     }
-    lv_obj_set_hidden(obj, hidden);
+    if (hidden) {
+        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 static void password_gui_row_fill(lv_obj_t *row, uint32_t base_rgb, bool focused)
@@ -297,7 +304,7 @@ static lv_obj_t *password_gui_make_box(lv_obj_t *parent, int width, int height,
     lv_obj_set_style_pad_all(obj, pad, 0);
     lv_obj_set_style_pad_row(obj, pad_row, 0);
     lv_obj_set_style_pad_column(obj, pad_column, 0);
-    lv_obj_set_scrollable(obj, false);
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(obj, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
                           LV_FLEX_ALIGN_START);
@@ -417,8 +424,8 @@ static password_gui_t *password_gui_create(void)
     lv_obj_set_style_pad_all(gui->container, PW_SCREEN_PAD_PX, 0);
     lv_obj_set_style_pad_row(gui->container, 0, 0);
     lv_obj_set_style_pad_column(gui->container, 0, 0);
-    lv_obj_set_scrollable(gui->container, false);
-    lv_obj_set_hidden(gui->container, true);
+    lv_obj_remove_flag(gui->container, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(gui->container, LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_flex_flow(gui->container, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(gui->container, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
                           LV_FLEX_ALIGN_START);

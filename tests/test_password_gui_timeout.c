@@ -74,6 +74,7 @@ void heap_caps_free(void *ptr)
 
 struct _lv_obj_t {
     bool in_use;
+    bool is_label;
     char text[TEST_LV_TEXT_LEN];
     struct _lv_obj_t *parent;
     struct _lv_obj_t *first_child;
@@ -138,7 +139,7 @@ static void lv_test_clear_allocation_failure(void)
     s_lv_alloc_attempts = 0;
 }
 
-static struct _lv_obj_t *lv_test_alloc(lv_obj_t *parent)
+static struct _lv_obj_t *lv_test_alloc(lv_obj_t *parent, bool is_label)
 {
     s_lv_alloc_attempts++;
     if (s_lv_fail_at != 0 && s_lv_alloc_attempts == s_lv_fail_at) {
@@ -160,6 +161,9 @@ static struct _lv_obj_t *lv_test_alloc(lv_obj_t *parent)
     }
     memset(obj, 0, sizeof(*obj));
     obj->in_use = true;
+    obj->is_label = is_label;
+    /* LVGL's base object constructor starts with scrolling enabled. */
+    obj->flags = LV_OBJ_FLAG_SCROLLABLE;
     obj->parent = parent;
     obj->next_sibling = parent->first_child;
     parent->first_child = obj;
@@ -189,6 +193,43 @@ static bool lv_obj_is_visible(const struct _lv_obj_t *obj)
         obj = obj->parent;
     }
     return true;
+}
+
+static size_t test_count_objects_with_flag(lv_obj_flag_t flag)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (s_lv_pool[i].in_use && (s_lv_pool[i].flags & (uint32_t)flag) != 0u) {
+            count++;
+        }
+    }
+    return count;
+}
+
+/* LVGL base objects are created scrollable (lv_obj_constructor sets
+ * obj->scrollable = 1), and labels inherit that default. The password GUI
+ * must lock scrolling on every container/box it creates. */
+static size_t test_count_live_containers(void)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (s_lv_pool[i].in_use && !s_lv_pool[i].is_label) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static size_t test_count_scrollable_containers(void)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (s_lv_pool[i].in_use && !s_lv_pool[i].is_label &&
+            (s_lv_pool[i].flags & LV_OBJ_FLAG_SCROLLABLE) != 0u) {
+            count++;
+        }
+    }
+    return count;
 }
 
 static bool test_visible_text_contains(const char *needle)
@@ -296,12 +337,12 @@ lv_obj_t *lv_screen_active(void)
 
 lv_obj_t *lv_obj_create(lv_obj_t *parent)
 {
-    return lv_test_alloc(parent);
+    return lv_test_alloc(parent, false);
 }
 
 lv_obj_t *lv_label_create(lv_obj_t *parent)
 {
-    return lv_test_alloc(parent);
+    return lv_test_alloc(parent, true);
 }
 
 void lv_obj_delete(lv_obj_t *obj)
@@ -467,26 +508,23 @@ void lv_obj_set_style_text_align(lv_obj_t *obj, lv_text_align_t align,
     }
 }
 
-void lv_obj_set_hidden(lv_obj_t *obj, bool en)
+void lv_obj_add_flag(lv_obj_t *obj, lv_obj_flag_t flag)
 {
     if (obj) {
-        if (en) {
-            obj->flags |= LV_OBJ_FLAG_HIDDEN;
-        } else {
-            obj->flags &= ~LV_OBJ_FLAG_HIDDEN;
-        }
+        obj->flags |= (uint32_t)flag;
     }
 }
 
-void lv_obj_set_scrollable(lv_obj_t *obj, bool en)
+void lv_obj_remove_flag(lv_obj_t *obj, lv_obj_flag_t flag)
 {
     if (obj) {
-        if (en) {
-            obj->flags |= LV_OBJ_FLAG_SCROLLABLE;
-        } else {
-            obj->flags &= ~LV_OBJ_FLAG_SCROLLABLE;
-        }
+        obj->flags &= ~(uint32_t)flag;
     }
+}
+
+void lv_obj_clear_flag(lv_obj_t *obj, lv_obj_flag_t flag)
+{
+    lv_obj_remove_flag(obj, flag);
 }
 
 void lv_obj_set_flex_flow(lv_obj_t *obj, lv_flex_flow_t flow)
@@ -1606,6 +1644,9 @@ static void test_password_gui_lifecycle_repeated_cycles(void)
         CHECK(keyboard_gui_prepare_passwords_add(item) == ESP_OK);
         CHECK(item->user_ctx != NULL);
         CHECK(lv_test_live_count() > 0);
+        CHECK(test_count_live_containers() > 0u);
+        CHECK(test_count_scrollable_containers() == 0u);
+        CHECK(test_count_objects_with_flag(LV_OBJ_FLAG_HIDDEN) > 0u);
         if (cycle == 0) {
             widget_count = lv_test_live_count();
         } else {
