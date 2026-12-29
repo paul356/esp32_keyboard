@@ -106,17 +106,18 @@ Android App 通过 BLE 连接键盘（启动 App 前，需在 Android 蓝牙设�
 **密码（Passwords）** 菜单在键盘本机加密保存网站密码，并在本地认证通过后将其发送到当前主机。名称是明文非机密元数据（类似 `gopass list`），无需本地密码即可在列表中查看；密码保持加密且永不显示。只有在显式解锁并选择记录后才会向主机发送内容。记录仅按明文名称选择，不存在数字记录标识符。
 
 #### 菜单流程
-- **Add Password** — 所有密码界面均使用结构化 LVGL 控件（标题栏、内容卡片/行、单行底部状态），不再是纯文本拼接。首次使用时，本地密码设置在同一屏显示两个掩码字段：`Local password` 与 `Confirm password`。当前活动字段带高亮边框和光标；Tab/Up/Down/Left/Right 切换字段，可打印字符追加，Backspace 删除。在 `Local password` 按 Enter 校验 8–64 个不含空格的可打印 ASCII 字符并进入 `Confirm password`；在 `Confirm password` 按 Enter 校验匹配（内联显示 `Match`/`Mismatch`；不匹配时显示 `Passwords do not match` 并保留两个掩码字段以便修正），匹配后创建保险库。之后的添加在同一掩码字段输入本地密码并按 Enter。
-  - 解锁/设置后，Add Password 用一个紧凑表单展示 `Name` 字段、Generate/Manual 分段选择、Generate 模式下的四个字符集复选框和 `Length` 长度控制（8–64，默认 16），或 Manual 模式下的掩码 `Password` 字段，以及 `Add password` 操作行。
+- **Add Password** — 所有密码界面沿用相同图形菜单风格（标题栏、内容卡片/行、单行底部状态、带焦点高亮的真实掩码输入框/复选框/按钮），不再是纯文本拼接。进入 Add Password 先显示紧凑表单（`Name`、Generate/Manual 分段选择、四个字符集复选框或掩码 `Password` 字段、`Length` 和 `Add password` 操作行），不会立刻提示本地密码。认证延迟到 Save：保险库未初始化时显示本地密码设置（`Local password` 与 `Confirm password` 两个掩码字段；Tab/Up/Down/Left/Right 切换字段，Enter 校验 8–64 个不含空格的可打印 ASCII 字符并内联显示 `Match`/`Mismatch`/`Passwords do not match`，匹配后创建保险库并立即完成待定的 Add）；已初始化但本次访问未解锁时显示掩码 `Local password` 字段及 `Unlock`/`Cancel` 按钮。Esc 或 Cancel 取消认证会回到表单并保留非敏感选项，同时清除认证输入（Manual 字段保持掩码）。若本次 Password 菜单访问已解锁，Save 直接写入不再提示。
+  - 表单使用真实 `lv_textarea` 输入框、复选/未复选复选框控件和按钮行，焦点按行/控件高亮。
   - 名称规则：去除首尾空格后为 1–15 个可打印 ASCII 字节（允许内部空格）；`meta` 保留；唯一性按去空格后 ASCII 大小写不敏感比较。非法、保留或重复名称会内联显示 `Name 1-15 printable`、`Name meta is reserved`、`Name already exists`。名称合法时按 Enter 将焦点移到模式选择。
-  - Generate 模式显示四个复选框，每次新建 Add Password 会话默认全部勾选：`[x] Upper`、`[x] Lower`、`[x] Digit`、`[x] Symbol`。尝试取消最后一个已选字符集时会被拒绝并显示 `Keep at least one set`。在 `Length` 行按 Left/Right 在 8–64 间调整生成长度（默认 16）；在模式行按 Left/Right 切换 Generate/Manual。Up/Down（或旋转编码器，顺时针向下、逆时针向上）和 Tab 在当前可见控件间移动焦点。
+  - Generate 模式显示四个复选框（`Upper`、`Lower`、`Digit`、`Symbol`），每次新建 Add Password 会话默认全部勾选。尝试取消最后一个已选字符集时会被拒绝并显示 `Keep at least one set`。在 `Length` 行按 Left/Right 在 8–64 间调整生成长度（默认 16）；在模式行按 Left/Right 切换 Generate/Manual。Up/Down（或旋转编码器，顺时针向下、逆时针向上）和 Tab 在当前可见控件间移动焦点。
   - Generate 使用 ESP32 CSPRNG（`esp_fill_random`）按所选长度和已勾选字符集生成密码，保证每个已勾选字符集至少出现一个字符，其余字符从并集中填充后再打乱。Manual 隐藏字符集/长度控件，在掩码字段中接受 8–64 个不含空格的可打印 ASCII 字符；切回 Generate 时保留之前设置。
   - 字符集/长度/模式选项只作用于当前新建的密码：不会写入 NVS，再次打开 Add Password 时恢复为全部勾选 / Generate / 长度 16，也没有单独的 Character Sets 设置菜单项。
   - 记录直接以去除首尾空格后的明文名称作为键保存（不分配数字标识符）；完成界面显示 `Saved: <name>` 与 `Enter: new  Esc: exit`。NVS 存储容量耗尽时显示 `Vault storage full`。
 - **List Passwords** — 无需本地密码。键盘枚举合法的按名称键保存的 NVS 记录，读取明文名称并显示三行图形列表（高亮当前行、标题栏和单行页脚）。Up/Down/Left/Right（或编码器）移动高亮并滚动可见窗口；Enter 刷新列表。空列表显示 `No saved passwords`；加载失败显示 `Load failed` 并在页脚显示错误状态。密码不会解密或显示。退出菜单或超时会从 RAM 清除名称。合法记录必须是结构有效的 v3 数据块且其存储名称与 NVS 键完全一致；旧的 v2/遗留 `rNN` 键、截断或其他结构无效的数据块会被忽略。有效 v3 数据块绑定到不同键，或两个不同键的名称在大小写不敏感比较下冲突时，会失败关闭并显示 `Vault data corrupt`，而不是任意选取列表。
-- **Input Password** — 先在带高亮的三行列表中选择已保存名称（Up/Down/Left/Right 或编码器移动高亮，Enter 确认）。空列表显示 `No saved passwords`（加载失败保留错误状态），不提示本地密码也不输出任何内容。本地密码步骤在同一紧凑界面显示所选名称卡片和掩码 `Local password` 字段；本地密码错误会内联显示错误并执行锁定策略，不输出任何内容。成功后按所选名称解密并校验密码；记录不存在显示 `Password not found`，保险库损坏或有歧义显示 `Vault data corrupt`；输入前还会检查当前 HID Report Target 是否就绪，未就绪显示 `Target not ready` 而非 “Typed”。打字在独立输出工作任务中执行，驱动循环继续处理 BLE/Broadcast 报告事件；屏幕显示 `Typing <name> to host...`，打字期间忽略菜单输入，完成后显示 `Typed <name> to host` 或 `Typing <name> failed`。Enter 打开新的选择列表，Esc 退出；明文缓冲在入队后、出错/锁定/取消时以及退出界面时清除。
-- **Delete Password** — 在掩码字段输入本地密码，从高亮列表选择已保存名称，然后在内联确认卡片（`Delete <name>?`，含 `Delete` 与 `Cancel` 按钮）确认删除。Enter 执行当前聚焦按钮，Left/Right/Up/Down/Tab 切换按钮，Backspace 取消并返回列表且不删除。只删除该去除首尾空格后的名称键对应的记录。删除成功后刷新选择列表、**保持解锁**、安全重置选择并在页脚显示 `Deleted <name>`，因此可连续删除多条记录而无需再次输入本地密码。删除最后一条记录时显示 `No saved passwords` 及删除状态。删除失败会内联显示；Esc 或菜单超时会退出并锁定保险库。
-- **Esc** 取消当前界面、清除敏感数据并锁定保险库；正常的 5 秒菜单超时也会返回输入信息界面、清除敏感数据并锁定保险库。菜单激活时，键盘输入由菜单消费，绝不转发给主机；密码与本地密码字段始终以 `*` 掩码显示。
+- **Input Password** — 先在带高亮的三行列表中选择已保存名称（Up/Down/Left/Right 或编码器移动高亮，Enter 确认）。空列表显示 `No saved passwords`（加载失败保留错误状态），不提示本地密码也不输出任何内容。若本次 Password 菜单访问尚未解锁，本地密码步骤在同一紧凑界面显示所选名称卡片和掩码 `Local password` 字段（Esc 或空 Backspace 取消并返回列表，不输出任何内容）；若本次访问已在前面的 Password 子菜单解锁，选择名称后直接解密并打字，不再提示。本地密码错误会内联显示错误并执行锁定策略，不输出任何内容。成功后按所选名称解密并校验密码；记录不存在显示 `Password not found`，保险库损坏或有歧义显示 `Vault data corrupt`；输入前还会检查当前 HID Report Target 是否就绪，未就绪显示 `Target not ready` 而非 “Typed”。打字在独立输出工作任务中执行，驱动循环继续处理 BLE/Broadcast 报告事件；屏幕显示 `Typing <name> to host...`，打字期间忽略菜单输入，完成后显示 `Typed <name> to host` 或 `Typing <name> failed`。Enter 打开新的选择列表，Esc 退出界面；明文缓冲在入队后、出错/锁定/取消时以及退出界面时清除，访问期间的解锁状态保留到离开 Password 菜单。
+- **Delete Password** — 进入 Delete 先显示已保存名称列表，不提示密码。选择名称后在内联确认卡片（`Delete <name>?`，含 `Delete` 与 `Cancel` 按钮）确认；确认 Delete 时仅当本次 Password 菜单访问尚未解锁才提示本地密码（`Local password` 及 `Unlock`/`Cancel`）。Enter 执行当前聚焦按钮，Left/Right/Up/Down/Tab 切换按钮/字段，Backspace 取消确认或清空字段，认证提示中按 Esc/Cancel 会返回确认界面并保留所选名称、不执行删除。只删除该去除首尾空格后的名称键对应的记录。删除成功后刷新选择列表、在本次访问期间保持解锁、安全重置选择并在页脚显示 `Deleted <name>`，因此可连续删除多条记录而无需再次输入本地密码。删除最后一条记录时显示 `No saved passwords` 及删除状态。删除失败会内联显示。
+- **Password 菜单访问会话** — 进入 Password 菜单（或直接选择器）时处于未解锁状态。浏览列表/表单、在当前 Password 子菜单间切换或返回 Passwords 子菜单都不会锁定或重复提示；第一个需要保险库密钥的操作完成解锁后，本次访问中的 Add/Delete/Input 都复用该解锁状态。离开 Password 菜单到 Main Menu 或键盘模式、5 秒无操作超时或显式锁定会结束本次访问、清除敏感数据并锁定保险库；再次进入后下一次需要密钥的操作会重新提示。
+- **Esc** 在认证/设置提示中优先取消并返回表单/确认界面；否则向上导航（从子菜单返回 Passwords 子菜单会保留访问解锁状态）并清除敏感数据。正常的 5 秒菜单超时会返回输入信息界面、清除敏感数据并锁定保险库。菜单激活时，键盘输入由菜单消费，绝不转发给主机；密码与本地密码字段始终以 `*` 掩码显示。
 
 #### 直接输入功能键（`FT input_password`）
 
@@ -124,7 +125,7 @@ Android App 通过 BLE 连接键盘（启动 App 前，需在 Android 蓝牙设�
 
 - **触发：** 按下 `FT input_password` 会被固件消费，不向主机发送字符或 HID 报告；即使菜单未激活，也会在 LCD 上打开密码选择界面。
 - **选择器：** 已保存记录按明文名称以规范升序显示（ASCII 大小写不敏感比较并保留原始大小写；284x76 面板可显示三行，超过时带页码/选择页脚）。Up/Down/Left/Right（或编码器）循环移动高亮；Enter 选择高亮名称；Esc 取消并返回正常打字，同时清除敏感数据。选择器按键事件会刷新菜单不活动计时器，正常 5 秒不活动超时也会返回键盘模式并清除敏感数据。若没有已保存记录，屏幕显示明确的空状态；按 Esc 或超时退出，不提示本地密码，也不输出任何内容。
-- **本地密码：** 确认名称后，在同一紧凑界面显示所选名称卡片和掩码 `Local password` 字段；不需要再次输入名称。校验、错误提示、仅 RAM 的 60 秒起倍增锁定策略以及 `Locked Ns` 显示与菜单流程一致。按 Esc 取消并清除敏感 RAM。
+- **本地密码：** 确认名称后，若保险库未解锁，在同一紧凑界面显示所选名称卡片和掩码 `Local password` 字段；不需要再次输入名称。校验、错误提示、仅 RAM 的 60 秒起倍增锁定策略以及 `Locked Ns` 显示与菜单流程一致。解锁后本次选择器访问期间复用该会话解锁、不再重复提示；按 Esc 或超时退出并锁定。在本地密码提示按 Esc 取消并返回列表，同时清除敏感 RAM。
 - **输出：** 校验成功后沿用现有 Report Target 就绪检查与异步输出工作任务：解密后的密码只发送到当前 Report Target（不会自动切换），屏幕显示 `Typing <name> to host...`，打字期间忽略菜单按键，完成后显示 `Typed <name> to host` 或 `Typing <name> failed`。明文缓冲在入队后、出错/锁定/取消时以及退出界面时清除。完成后按 Enter 打开新的选择器，按 Esc 返回正常打字。
 - **无需编码器：** 整个选择流程只使用普通键盘导航键（`Up`/`Down`、`Enter`、`Esc` 以及本地密码字符键）即可完成；旋转编码器仍可用于兼容，但并非必需。
 - **与菜单 `Input Password` 的关系：** 两个入口使用相同的明文名称列表和本地密码流程。`Passwords -> Input Password` 通过 LCD 菜单进入；`FT input_password` 从正常打字直接打开同一选择器。二者共享相同的校验、锁定与输出路径。

@@ -376,6 +376,22 @@ bool keyboard_gui_passwords_handle_input(void *user_ctx, input_event_e input_eve
 esp_err_t keyboard_gui_passwords_action(void *user_ctx);
 
 /**
+ * @brief Notify the password session tracker before a menu navigation.
+ *
+ * Keeps the vault unlocked while moving between Password screens/submenus and
+ * locks it when the Password menu (or direct picker) is left.
+ */
+void keyboard_gui_passwords_on_menu_navigate(struct menu_item *from,
+                                             struct menu_item *to);
+
+/**
+ * @brief Let a Password screen consume Escape for inner-step cancellation.
+ * @return true when the screen cancelled an inner auth/setup step, false to
+ *         allow normal menu navigation.
+ */
+bool keyboard_gui_passwords_handle_escape(void *user_ctx);
+
+/**
  * @brief Poll async password output completion from the GUI update tick
  */
 void keyboard_gui_passwords_poll(void);

@@ -116,6 +116,19 @@ esp_err_t keyboard_gui_passwords_action(void *user_ctx)
     return ESP_OK;
 }
 
+void keyboard_gui_passwords_on_menu_navigate(struct menu_item *from,
+                                             struct menu_item *to)
+{
+    (void)from;
+    (void)to;
+}
+
+bool keyboard_gui_passwords_handle_escape(void *user_ctx)
+{
+    (void)user_ctx;
+    return false;
+}
+
 #define STUB_PREPARE(name)                                                    \
     esp_err_t name(struct menu_item *self)                                    \
     {                                                                         \

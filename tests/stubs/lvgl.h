@@ -20,6 +20,7 @@ typedef struct _lv_obj_t lv_obj_t;
 
 typedef uint8_t lv_opa_t;
 typedef uint32_t lv_style_selector_t;
+typedef uint32_t lv_state_t;
 
 extern const lv_font_t lv_font_montserrat_10;
 extern const lv_font_t lv_font_montserrat_12;
@@ -29,6 +30,8 @@ typedef enum {
     LV_OBJ_FLAG_HIDDEN = (1u << 0),
     LV_OBJ_FLAG_SCROLLABLE = (1u << 4),
 } lv_obj_flag_t;
+
+#define LV_STATE_CHECKED ((lv_state_t)0x0001u)
 
 typedef enum {
     LV_FLEX_FLOW_ROW = 0x00,
@@ -67,6 +70,9 @@ lv_color_t lv_color_hex(uint32_t hex);
 lv_obj_t *lv_screen_active(void);
 lv_obj_t *lv_obj_create(lv_obj_t *parent);
 lv_obj_t *lv_label_create(lv_obj_t *parent);
+lv_obj_t *lv_button_create(lv_obj_t *parent);
+lv_obj_t *lv_textarea_create(lv_obj_t *parent);
+lv_obj_t *lv_checkbox_create(lv_obj_t *parent);
 void lv_obj_delete(lv_obj_t *obj);
 void lv_obj_set_size(lv_obj_t *obj, int32_t w, int32_t h);
 void lv_obj_set_pos(lv_obj_t *obj, int32_t x, int32_t y);
@@ -93,5 +99,13 @@ void lv_obj_set_flex_align(lv_obj_t *obj, lv_flex_align_t main_place,
                            lv_flex_align_t track_cross_place);
 void lv_label_set_text(lv_obj_t *obj, const char *text);
 void lv_label_set_long_mode(lv_obj_t *obj, lv_label_long_mode_t mode);
+void lv_textarea_set_one_line(lv_obj_t *obj, bool en);
+void lv_textarea_set_password_mode(lv_obj_t *obj, bool en);
+void lv_textarea_set_placeholder_text(lv_obj_t *obj, const char *txt);
+void lv_textarea_set_text(lv_obj_t *obj, const char *txt);
+void lv_checkbox_set_text(lv_obj_t *obj, const char *txt);
+void lv_obj_add_state(lv_obj_t *obj, lv_state_t state);
+void lv_obj_remove_state(lv_obj_t *obj, lv_state_t state);
+bool lv_obj_has_state(const lv_obj_t *obj, lv_state_t state);
 
 #endif

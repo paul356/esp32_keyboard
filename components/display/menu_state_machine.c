@@ -145,6 +145,15 @@ bool menu_state_process_event(input_event_e event, unsigned char ch)
         break;
 
     case INPUT_EVENT_ESC:
+        // Password auth/setup prompts cancel back to their inner screen first.
+        if (s_menu_context.current_menu->handle_input_key ==
+                keyboard_gui_passwords_handle_input &&
+            s_menu_context.current_menu->user_ctx &&
+            keyboard_gui_passwords_handle_escape(
+                s_menu_context.current_menu->user_ctx)) {
+            event_consumed = true;
+            break;
+        }
         // Navigate up the tree or do nothing if at root
         if (s_menu_context.current_menu->parent)
         {
@@ -454,12 +463,18 @@ void menu_navigate_to(struct menu_item *target)
         return;
     }
 
+    struct menu_item *from = s_menu_context.current_menu;
+
     // Call post_gui_func of current menu before navigating
     if (s_menu_context.current_menu && s_menu_context.current_menu->post_gui_func) {
         s_menu_context.current_menu->post_gui_func(s_menu_context.current_menu);
     }
 
     s_menu_context.current_menu = target;
+
+    /* Lock password auth on leaving the Password menu visit, and keep it
+     * shared while navigating between Password screens. */
+    keyboard_gui_passwords_on_menu_navigate(from, target);
 
     // Call prepare function if available
     if (target->prepare_gui_func) {
