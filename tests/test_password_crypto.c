@@ -9,6 +9,9 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "mbedtls/md.h"
+#include "mbedtls/pkcs5.h"
+
 #include "password_policy.h"
 #include "password_vault.h"
 #include "password_crypto.h"
@@ -279,6 +282,103 @@ static void test_pbkdf2_vectors(void)
                                   (const uint8_t *)"salt", 4, 1, out, 0) == -1);
 
     printf("PASS PBKDF2-HMAC-SHA256 vectors\n");
+}
+
+static int stock_pbkdf2_sha256(const char *password, size_t password_len,
+                               const uint8_t *salt, size_t salt_len,
+                               uint32_t iterations,
+                               uint8_t *out, size_t out_len)
+{
+    int rc = mbedtls_pkcs5_pbkdf2_hmac_ext(MBEDTLS_MD_SHA256,
+                                           (const unsigned char *)password, password_len,
+                                           salt, salt_len,
+                                           (unsigned int)iterations,
+                                           (uint32_t)out_len,
+                                           out);
+    return rc == 0 ? 0 : -1;
+}
+
+static void test_pbkdf2_matches_stock(void)
+{
+    uint8_t want[64];
+    uint8_t got[64];
+
+    /* Boundary and multi-block cases, including passwords longer than the
+     * 64-byte HMAC block size. */
+    struct {
+        size_t password_len;
+        size_t salt_len;
+        uint32_t iterations;
+        size_t out_len;
+    } fixed[] = {
+        { 8, 4, 1, 32 },
+        { 8, 4, 4096, 64 },
+        { 64, 16, 20, 32 },
+        { 65, 16, 20, 48 },
+        { 0, 1, 5, 32 },
+        { 100, 32, 3, 64 },
+    };
+    static const char fixed_password[100] = {
+        'p','a','s','s','w','o','r','d','P','A','S','S','W','O','R','D',
+        '0','1','2','3','4','5','6','7','8','9','!','@','#','$','%','^'
+    };
+    uint8_t fixed_salt[32];
+    for (size_t i = 0; i < sizeof(fixed_salt); i++) {
+        fixed_salt[i] = (uint8_t)(0x5Au + i * 7u);
+    }
+    for (size_t tc = 0; tc < sizeof(fixed) / sizeof(fixed[0]); tc++) {
+        memset(want, 0, sizeof(want));
+        memset(got, 0, sizeof(got));
+        CHECK(stock_pbkdf2_sha256(fixed_password, fixed[tc].password_len,
+                                  fixed_salt, fixed[tc].salt_len,
+                                  fixed[tc].iterations,
+                                  want, fixed[tc].out_len) == 0);
+        CHECK(pm_crypto_pbkdf2_sha256(NULL, fixed_password, fixed[tc].password_len,
+                                      fixed_salt, fixed[tc].salt_len,
+                                      fixed[tc].iterations,
+                                      got, fixed[tc].out_len) == 0);
+        CHECK(memcmp(want, got, fixed[tc].out_len) == 0);
+    }
+
+    /* Deterministic randomized differential cases. */
+    uint32_t rng = 0x69C0FFEEu;
+    const size_t out_lens[] = { 16u, 32u, 48u, 64u };
+    for (int tc = 0; tc < 48; tc++) {
+        uint8_t password[100];
+        uint8_t salt[32];
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        size_t password_len = (size_t)(rng % 101u);
+        size_t salt_len = (size_t)((rng >> 8) % 32u) + 1u;
+        uint32_t iterations = (uint32_t)((rng >> 16) % 50u) + 1u;
+        size_t out_len = out_lens[tc % (int)(sizeof(out_lens) / sizeof(out_lens[0]))];
+        for (size_t i = 0; i < password_len; i++) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            password[i] = (uint8_t)(rng & 0xFFu);
+        }
+        for (size_t i = 0; i < salt_len; i++) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            salt[i] = (uint8_t)(rng & 0xFFu);
+        }
+        memset(want, 0, sizeof(want));
+        memset(got, 0, sizeof(got));
+        CHECK(stock_pbkdf2_sha256((const char *)password, password_len,
+                                  salt, salt_len, iterations,
+                                  want, out_len) == 0);
+        CHECK(pm_crypto_pbkdf2_sha256(NULL, (const char *)password, password_len,
+                                      salt, salt_len, iterations,
+                                      got, out_len) == 0);
+        CHECK(memcmp(want, got, out_len) == 0);
+    }
+
+    CHECK(pm_crypto_pbkdf2_sha256(NULL, fixed_password, 8,
+                                  fixed_salt, 4, 1, NULL, 32) == -1);
+    printf("PASS PBKDF2-HMAC-SHA256 optimized output matches stock mbedTLS\n");
 }
 
 static void test_aes_gcm_vectors(void)
@@ -552,6 +652,7 @@ static void test_real_vault_roundtrip(void)
 int main(void)
 {
     test_pbkdf2_vectors();
+    test_pbkdf2_matches_stock();
     test_aes_gcm_vectors();
     test_real_vault_roundtrip();
 

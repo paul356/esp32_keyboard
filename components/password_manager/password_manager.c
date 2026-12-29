@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "esp_err.h"
+#include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -20,6 +21,8 @@
 
 #define PM_OUTPUT_TASK_STACK 6144u
 #define PM_OUTPUT_TASK_PRIO  (tskIDLE_PRIORITY + 2)
+
+#define TAG "password_manager"
 
 static pm_vault_t s_vault;
 static bool s_initialized = false;
@@ -509,10 +512,15 @@ void password_manager_admin_command(const uint8_t *frame, size_t frame_len,
     if (!s_admin_mutex || xSemaphoreTake(s_admin_mutex, 0) != pdTRUE) {
         busy = true;
     }
+    int64_t start_us = esp_timer_get_time();
     vault_state_lock();
     pm_admin_execute(&s_vault, frame, frame_len, busy, result);
     memcpy(s_admin_result, result, PM_ADMIN_RESULT_LEN);
     vault_state_unlock();
+    int64_t elapsed_us = esp_timer_get_time() - start_us;
+    ESP_LOGI(TAG, "admin command: %llu ms status=%u",
+             (unsigned long long)(elapsed_us > 0 ? elapsed_us / 1000 : 0),
+             (unsigned)result[2]);
     if (!busy) {
         (void)xSemaphoreGive(s_admin_mutex);
     }

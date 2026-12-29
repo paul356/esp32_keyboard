@@ -1359,6 +1359,14 @@ static void password_gui_render(password_gui_t *gui)
     menu_state_touch_activity();
 }
 
+static void password_gui_render_timed(password_gui_t *gui, const char *op)
+{
+    int64_t start_us = esp_timer_get_time();
+    password_gui_render(gui);
+    ESP_LOGI(TAG, "render %s: %llu ms", op,
+             password_gui_elapsed_ms(start_us));
+}
+
 static void password_gui_destroy_active(void)
 {
     password_gui_t *gui = s_active_gui;
@@ -1424,7 +1432,7 @@ static esp_err_t password_gui_prepare(struct menu_item *self, password_gui_mode_
         password_gui_load_select(gui);
     }
     password_gui_set_hidden(gui->container, false);
-    password_gui_render(gui);
+    password_gui_render_timed(gui, "prepare");
     return ESP_OK;
 }
 
@@ -1859,7 +1867,10 @@ static void password_gui_action_form(password_gui_t *gui)
         }
         break;
     case PM_SETUP_FOCUS_ADD:
-        if (!password_gui_prepare_name(gui, true, gui->name, &gui->name_len)) {
+        /* The name was already validated/looked up when leaving the name
+         * field; add performs its own duplicate-name check under the vault
+         * lock, so an immediate second NVS scan here is redundant. */
+        if (!password_gui_prepare_name(gui, false, gui->name, &gui->name_len)) {
             break;
         }
         if (gui->setup.manual_mode) {
@@ -2124,8 +2135,11 @@ static void password_gui_verify_and_type(password_gui_t *gui)
     char password[PM_PASSWORD_MAX_LEN + 1];
     memset(password, 0, sizeof(password));
     size_t password_len = 0;
+    int64_t decrypt_start_us = esp_timer_get_time();
     pm_status_t get_status = password_manager_get_password(
         gui->name, gui->name_len, password, sizeof(password), &password_len);
+    ESP_LOGI(TAG, "record decrypt: %llu ms status=%d",
+             password_gui_elapsed_ms(decrypt_start_us), (int)get_status);
     password_manager_lock();
     if (get_status != PM_OK) {
         password_gui_set_error(gui, get_status);
@@ -2143,6 +2157,8 @@ static void password_gui_verify_and_type(password_gui_t *gui)
         int64_t typing_start_us = esp_timer_get_time();
         pm_status_t out_status = password_manager_type_password_async(
             password, password_len);
+        ESP_LOGI(TAG, "output queue: %llu ms status=%d",
+                 password_gui_elapsed_ms(typing_start_us), (int)out_status);
         if (out_status == PM_OK) {
             gui->typing_started_us = typing_start_us;
             password_gui_set_typing_state(gui);
@@ -2255,7 +2271,7 @@ void keyboard_gui_passwords_poll(void)
         gui->typing_started_us = 0;
     }
     menu_state_touch_activity();
-    password_gui_render(gui);
+    password_gui_render_timed(gui, "typing");
 }
 
 bool keyboard_gui_passwords_is_typing(void)
@@ -2417,7 +2433,7 @@ esp_err_t keyboard_gui_passwords_action(void *user_ctx)
     default:
         return ESP_ERR_INVALID_ARG;
     }
-    password_gui_render(gui);
+    password_gui_render_timed(gui, "action");
     return ESP_OK;
 }
 
