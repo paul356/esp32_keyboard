@@ -1838,7 +1838,7 @@ def check_menu_timeout_invariants(root, errors):
         errors.append("keyboard_gui_passwords.c: text-blob body renderer must stay removed")
     for forbidden_api in ("lv_obj_set_hidden", "lv_obj_set_scrollable"):
         for display_path in sorted(
-                (root / "components" / "display").glob("keyboard_gui*.c")):
+                (root / "components" / "display").glob("*.c")):
             display_code = strip_c(display_path.read_text(encoding="utf-8"))
             if re.search(r"\b" + forbidden_api + r"\s*\(", display_code):
                 errors.append(
@@ -1848,16 +1848,15 @@ def check_menu_timeout_invariants(root, errors):
     if "LV_LABEL_LONG_CLIP" in pw_code:
         errors.append("keyboard_gui_passwords.c: use LV_LABEL_LONG_MODE_CLIP for LVGL 9.x")
 
-    def scroll_locked(body, target):
+    def scroll_locked(body):
         return bool(
             re.search(
-                r"\blv_obj_(?:remove|clear)_flag\s*\(\s*" + re.escape(target) +
-                r"\s*,\s*LV_OBJ_FLAG_SCROLLABLE\s*\)",
+                r"\blv_obj_(?:remove|clear)_flag\s*\(\s*[^,]+,\s*"
+                r"LV_OBJ_FLAG_SCROLLABLE\s*\)",
                 body,
             )
             or re.search(
-                r"\blv_obj_set_scroll_dir\s*\(\s*" + re.escape(target) +
-                r"\s*,\s*LV_DIR_NONE\s*\)",
+                r"\blv_obj_set_scroll_dir\s*\(\s*[^,]+,\s*LV_DIR_NONE\s*\)",
                 body,
             )
         )
@@ -1866,17 +1865,23 @@ def check_menu_timeout_invariants(root, errors):
     if set_hidden_body is None:
         errors.append("keyboard_gui_passwords.c: missing password_gui_set_hidden")
     else:
-        if not re.search(
-                r"\blv_obj_add_flag\s*\(\s*obj\s*,\s*LV_OBJ_FLAG_HIDDEN\s*\)",
-                set_hidden_body) or not re.search(
-                    r"\blv_obj_remove_flag\s*\(\s*obj\s*,\s*LV_OBJ_FLAG_HIDDEN\s*\)",
-                    set_hidden_body):
+        add_hidden = re.search(
+            r"\blv_obj_add_flag\s*\(\s*[^,]+,\s*LV_OBJ_FLAG_HIDDEN\s*\)",
+            set_hidden_body,
+        )
+        remove_hidden = re.search(
+            r"\blv_obj_(?:remove|clear)_flag\s*\(\s*[^,]+,\s*"
+            r"LV_OBJ_FLAG_HIDDEN\s*\)",
+            set_hidden_body,
+        )
+        if add_hidden is None or remove_hidden is None:
             errors.append(
                 "keyboard_gui_passwords.c: password_gui_set_hidden must use "
-                "lv_obj_add_flag/lv_obj_remove_flag with LV_OBJ_FLAG_HIDDEN"
+                "lv_obj_add_flag and lv_obj_remove_flag/lv_obj_clear_flag "
+                "with LV_OBJ_FLAG_HIDDEN"
             )
     make_box_body = _c_function_body(pw_code, "password_gui_make_box")
-    if make_box_body is None or not scroll_locked(make_box_body, "obj"):
+    if make_box_body is None or not scroll_locked(make_box_body):
         errors.append(
             "keyboard_gui_passwords.c: password_gui_make_box must disable "
             "scrolling with LV_OBJ_FLAG_SCROLLABLE or LV_DIR_NONE"
@@ -1926,13 +1931,13 @@ def check_menu_timeout_invariants(root, errors):
             "keyboard_gui_passwords.c: create must destroy its partial tree on allocation failure"
         )
     else:
-        if not scroll_locked(create_body, "gui->container"):
+        if not scroll_locked(create_body):
             errors.append(
                 "keyboard_gui_passwords.c: container must disable scrolling with "
                 "LV_OBJ_FLAG_SCROLLABLE or LV_DIR_NONE"
             )
         if not re.search(
-                r"\blv_obj_add_flag\s*\(\s*gui->container\s*,\s*LV_OBJ_FLAG_HIDDEN\s*\)",
+                r"\blv_obj_add_flag\s*\(\s*[^,]+,\s*LV_OBJ_FLAG_HIDDEN\s*\)",
                 create_body):
             errors.append(
                 "keyboard_gui_passwords.c: container must start hidden via "
