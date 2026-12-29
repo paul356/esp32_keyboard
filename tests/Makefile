@@ -82,7 +82,7 @@ TEST_BINS += test_password_crypto
 CRYPTO_TEST_CMD = ./test_password_crypto
 endif
 
-.PHONY: all test check clean test_password_crypto_unavailable
+.PHONY: all test check clean profile-password test_password_crypto_unavailable
 
 all: $(TEST_BINS)
 
@@ -276,6 +276,17 @@ test_password_crypto: test_password_crypto.c $(PASSWORD_POLICY_SRC) $(PASSWORD_V
 		$(PASSWORD_POLICY_SRC) $(PASSWORD_VAULT_SRC) $(PASSWORD_CRYPTO_SRC) \
 		$(MBEDTLS_HOST_SRCS) test_password_crypto.c -o $@
 
+# Reproducible host profiling harness: make -C tests profile-password
+test_password_profile: test_password_profile.c $(PASSWORD_POLICY_SRC) $(PASSWORD_VAULT_SRC) \
+                      $(PASSWORD_CRYPTO_SRC) mbedtls_host_config.h
+	$(CC) $(CFLAGS) -Wno-unused-function -DMBEDTLS_CONFIG_FILE='"mbedtls_host_config.h"' \
+		-I. $(PASSWORD_INCLUDES) -I$(MBEDTLS_HOST_DIR)/include \
+		$(PASSWORD_POLICY_SRC) $(PASSWORD_VAULT_SRC) $(PASSWORD_CRYPTO_SRC) \
+		$(MBEDTLS_HOST_SRCS) test_password_profile.c -o $@
+
+profile-password: test_password_profile
+	./test_password_profile
+
 test: $(TEST_BINS) check
 	./test_ble_recovery_policy
 	./test_ble_adv_fsm
@@ -311,5 +322,5 @@ test_password_crypto_unavailable:
 	@exit 1
 
 clean:
-	rm -f $(TEST_BINS) test_password_crypto $(BLE_SECURITY_WRAP_OBJ) $(BLE_SECURITY_WRAP_AR) \
+	rm -f $(TEST_BINS) test_password_crypto test_password_profile $(BLE_SECURITY_WRAP_OBJ) $(BLE_SECURITY_WRAP_AR) \
 		test_ble_hid_security_link.o test_ble_hid_security_link_caller.o
