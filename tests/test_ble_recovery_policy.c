@@ -13,30 +13,70 @@ static int failures;
         }                                                                     \
     } while (0)
 
-static void test_power_profiles(void)
+static void check_all_noop(const ble_power_policy_plan_t *plan)
+{
+    CHECK(!plan->enable_ble);
+    CHECK(!plan->disable_ble);
+    CHECK(!plan->keep_alive_for_connections);
+    CHECK(!plan->restart_advertising_on_enable);
+    CHECK(!plan->apply_adv_speed);
+    CHECK(!plan->adv_slow);
+    CHECK(!plan->apply_conn_params);
+    CHECK(!plan->conn_params_fast);
+}
+
+static void test_usb_long_idle_stays_enabled(void)
 {
     ble_power_policy_plan_t plan;
 
-    /* USB-powered active/idle profiles keep BLE enabled. */
-    ble_power_policy_input_t usb = {
+    /* USB LONG with an active connection stays enabled and applies fast params. */
+    ble_power_policy_input_t usb_long = {
         .user_ble_enabled = true,
         .ble_enabled = true,
         .ble_ready = true,
         .adv_slow = false,
         .conn_params_fast = true,
         .connections_known = true,
-        .active_connections = 1,
+        .active_connections = 2,
     };
-    ble_power_policy_evaluate(&usb, &plan);
+    ble_power_policy_evaluate(&usb_long, &plan);
     CHECK(!plan.enable_ble);
     CHECK(!plan.disable_ble);
     CHECK(!plan.keep_alive_for_connections);
+    CHECK(!plan.restart_advertising_on_enable);
     CHECK(plan.apply_adv_speed);
     CHECK(!plan.adv_slow);
     CHECK(plan.apply_conn_params);
     CHECK(plan.conn_params_fast);
 
-    /* Battery long idle with active connection: no deinit, slow keep-alive. */
+    /* USB LONG before BLE is ready enables BLE and restarts advertising. */
+    ble_power_policy_input_t usb_wake = {
+        .user_ble_enabled = true,
+        .ble_enabled = true,
+        .ble_ready = false,
+        .adv_slow = false,
+        .conn_params_fast = true,
+        .connections_known = true,
+        .active_connections = 0,
+    };
+    ble_power_policy_evaluate(&usb_wake, &plan);
+    CHECK(plan.enable_ble);
+    CHECK(!plan.disable_ble);
+    CHECK(!plan.keep_alive_for_connections);
+    CHECK(plan.restart_advertising_on_enable);
+    CHECK(!plan.apply_adv_speed);
+    CHECK(!plan.adv_slow);
+    CHECK(!plan.apply_conn_params);
+    CHECK(!plan.conn_params_fast);
+
+    printf("PASS USB long idle remains BLE-enabled\n");
+}
+
+static void test_battery_long_idle_deinitializes_unconditionally(void)
+{
+    ble_power_policy_plan_t plan;
+
+    /* Battery LONG with active connections still deinitializes BLE. */
     ble_power_policy_input_t battery_active = {
         .user_ble_enabled = true,
         .ble_enabled = false,
@@ -48,14 +88,15 @@ static void test_power_profiles(void)
     };
     ble_power_policy_evaluate(&battery_active, &plan);
     CHECK(!plan.enable_ble);
-    CHECK(!plan.disable_ble);
-    CHECK(plan.keep_alive_for_connections);
-    CHECK(plan.apply_adv_speed);
-    CHECK(plan.adv_slow);
-    CHECK(plan.apply_conn_params);
+    CHECK(plan.disable_ble);
+    CHECK(!plan.keep_alive_for_connections);
+    CHECK(!plan.restart_advertising_on_enable);
+    CHECK(!plan.apply_adv_speed);
+    CHECK(!plan.adv_slow);
+    CHECK(!plan.apply_conn_params);
     CHECK(!plan.conn_params_fast);
 
-    /* Battery long idle without connections: deinit allowed. */
+    /* Battery LONG with zero connections also deinitializes BLE. */
     ble_power_policy_input_t battery_idle = {
         .user_ble_enabled = true,
         .ble_enabled = false,
@@ -72,8 +113,8 @@ static void test_power_profiles(void)
     CHECK(!plan.apply_adv_speed);
     CHECK(!plan.apply_conn_params);
 
-    /* Failed connection query must fail safe: keep BLE alive, never deinit. */
-    ble_power_policy_input_t battery_query_error = {
+    /* Unknown connection count must not block battery long-idle deinit. */
+    ble_power_policy_input_t battery_unknown = {
         .user_ble_enabled = true,
         .ble_enabled = false,
         .ble_ready = true,
@@ -82,16 +123,14 @@ static void test_power_profiles(void)
         .connections_known = false,
         .active_connections = 0,
     };
-    ble_power_policy_evaluate(&battery_query_error, &plan);
+    ble_power_policy_evaluate(&battery_unknown, &plan);
     CHECK(!plan.enable_ble);
-    CHECK(!plan.disable_ble);
-    CHECK(plan.keep_alive_for_connections);
-    CHECK(plan.apply_adv_speed);
-    CHECK(plan.adv_slow);
-    CHECK(plan.apply_conn_params);
-    CHECK(!plan.conn_params_fast);
+    CHECK(plan.disable_ble);
+    CHECK(!plan.keep_alive_for_connections);
+    CHECK(!plan.apply_adv_speed);
+    CHECK(!plan.apply_conn_params);
 
-    /* Already disabled battery long idle is a no-op. */
+    /* Already disabled battery LONG is a no-op. */
     ble_power_policy_input_t battery_off = {
         .user_ble_enabled = true,
         .ble_enabled = false,
@@ -102,226 +141,128 @@ static void test_power_profiles(void)
         .active_connections = 0,
     };
     ble_power_policy_evaluate(&battery_off, &plan);
+    check_all_noop(&plan);
+
+    printf("PASS battery long idle deinitializes with active/zero/unknown connections\n");
+}
+
+static void test_battery_short_and_wake_profiles(void)
+{
+    ble_power_policy_plan_t plan;
+
+    /* Battery SHORT keeps BLE enabled with slow params. */
+    ble_power_policy_input_t battery_short = {
+        .user_ble_enabled = true,
+        .ble_enabled = true,
+        .ble_ready = true,
+        .adv_slow = true,
+        .conn_params_fast = false,
+        .connections_known = true,
+        .active_connections = 1,
+    };
+    ble_power_policy_evaluate(&battery_short, &plan);
     CHECK(!plan.enable_ble);
     CHECK(!plan.disable_ble);
     CHECK(!plan.keep_alive_for_connections);
+    CHECK(!plan.restart_advertising_on_enable);
+    CHECK(plan.apply_adv_speed);
+    CHECK(plan.adv_slow);
+    CHECK(plan.apply_conn_params);
+    CHECK(!plan.conn_params_fast);
 
-    /* Wake/activity after disabled BLE: reinit and advertise again. */
-    ble_power_policy_input_t wake = {
+    /* Battery ACTIVE keeps BLE enabled with fast params. */
+    ble_power_policy_input_t battery_active = {
+        .user_ble_enabled = true,
+        .ble_enabled = true,
+        .ble_ready = true,
+        .adv_slow = false,
+        .conn_params_fast = true,
+        .connections_known = true,
+        .active_connections = 1,
+    };
+    ble_power_policy_evaluate(&battery_active, &plan);
+    CHECK(plan.apply_adv_speed);
+    CHECK(!plan.adv_slow);
+    CHECK(plan.apply_conn_params);
+    CHECK(plan.conn_params_fast);
+
+    /* Wake/activity after battery long-idle shutdown re-enables and advertises. */
+    ble_power_policy_input_t battery_wake_fast = {
         .user_ble_enabled = true,
         .ble_enabled = true,
         .ble_ready = false,
         .adv_slow = false,
         .conn_params_fast = true,
-        .connections_known = true,
+        .connections_known = false,
         .active_connections = 0,
     };
-    ble_power_policy_evaluate(&wake, &plan);
+    ble_power_policy_evaluate(&battery_wake_fast, &plan);
     CHECK(plan.enable_ble);
+    CHECK(!plan.disable_ble);
+    CHECK(!plan.keep_alive_for_connections);
     CHECK(plan.restart_advertising_on_enable);
     CHECK(!plan.adv_slow);
-    CHECK(!plan.disable_ble);
-    CHECK(!plan.keep_alive_for_connections);
+    CHECK(!plan.apply_adv_speed);
+    CHECK(!plan.apply_conn_params);
 
-    /* User-disabled BLE: no profile may re-enable, advertise, or deinit. */
-    static const ble_power_policy_input_t user_disabled_profiles[] = {
-        { .ble_enabled = true,  .adv_slow = false, .conn_params_fast = true  },  /* USB ACTIVE/SHORT/LONG */
-        { .ble_enabled = true,  .adv_slow = false, .conn_params_fast = true  },  /* battery ACTIVE */
-        { .ble_enabled = true,  .adv_slow = true,  .conn_params_fast = false },  /* battery SHORT */
-        { .ble_enabled = false, .adv_slow = true,  .conn_params_fast = false },  /* battery LONG */
-    };
-    for (size_t i = 0; i < sizeof(user_disabled_profiles) / sizeof(user_disabled_profiles[0]); i++) {
-        ble_power_policy_input_t disabled = user_disabled_profiles[i];
-        disabled.user_ble_enabled = false;
-        disabled.ble_ready = false;
-        disabled.connections_known = false;
-        disabled.active_connections = 0;
-        ble_power_policy_evaluate(&disabled, &plan);
-        CHECK(!plan.enable_ble);
-        CHECK(!plan.disable_ble);
-        CHECK(!plan.keep_alive_for_connections);
-        CHECK(!plan.restart_advertising_on_enable);
-        CHECK(!plan.apply_adv_speed);
-        CHECK(!plan.apply_conn_params);
-    }
-
-    /* Even if BLE state is inconsistent, user-disabled remains a no-op. */
-    ble_power_policy_input_t disabled_ready = {
-        .user_ble_enabled = false,
-        .ble_enabled = false,
-        .ble_ready = true,
+    ble_power_policy_input_t battery_wake_slow = {
+        .user_ble_enabled = true,
+        .ble_enabled = true,
+        .ble_ready = false,
         .adv_slow = true,
         .conn_params_fast = false,
-        .connections_known = true,
+        .connections_known = false,
         .active_connections = 0,
     };
-    ble_power_policy_evaluate(&disabled_ready, &plan);
-    CHECK(!plan.enable_ble);
+    ble_power_policy_evaluate(&battery_wake_slow, &plan);
+    CHECK(plan.enable_ble);
     CHECK(!plan.disable_ble);
     CHECK(!plan.keep_alive_for_connections);
-    CHECK(!plan.restart_advertising_on_enable);
+    CHECK(plan.restart_advertising_on_enable);
+    CHECK(plan.adv_slow);
+    CHECK(!plan.apply_adv_speed);
+    CHECK(!plan.apply_conn_params);
 
-    printf("PASS power profiles (USB, battery keep-alive/deinit, wake, user-disable)\n");
+    printf("PASS battery SHORT/ACTIVE and wake profiles\n");
 }
 
-static void test_adv_start_dedup(void)
+static void test_user_disabled_is_noop(void)
 {
-    ble_adv_recovery_state_t state;
-    ble_adv_recovery_init(&state);
-
-    CHECK(ble_adv_recovery_request_start(&state));
-    CHECK(state.start_pending);
-    CHECK(!ble_adv_recovery_request_start(&state));
-    CHECK(!ble_adv_recovery_request_retry(&state, NULL));
-
-    ble_adv_recovery_note_active(&state);
-    CHECK(state.adv_active);
-    CHECK(!state.start_pending);
-    CHECK(!ble_adv_recovery_request_start(&state));
-    CHECK(!ble_adv_recovery_request_retry(&state, NULL));
-
-    /* Connection cancels retry state and allows one fresh restart. */
-    ble_adv_recovery_on_connect(&state);
-    CHECK(!state.adv_active);
-    CHECK(!state.start_pending);
-    CHECK(!state.retry_scheduled);
-    CHECK(state.retry_attempt == 0);
-    CHECK(ble_adv_recovery_request_start(&state));
-    CHECK(!ble_adv_recovery_request_start(&state));
-
-    ble_adv_recovery_cancel(&state);
-    CHECK(!state.start_pending);
-    CHECK(!ble_adv_recovery_timer_expired(&state));
-
-    printf("PASS advertising start dedup and cancel\n");
-}
-
-static void test_generation_tokens(void)
-{
-    ble_adv_recovery_state_t state;
-    ble_adv_recovery_init(&state);
-    CHECK(state.generation == 0);
-
-    CHECK(ble_adv_recovery_request_start(&state));
-    uint32_t gen = state.generation;
-    CHECK(gen == 1);
-    CHECK(!ble_adv_recovery_request_start(&state));
-    CHECK(state.generation == gen);
-
-    /* Failed start schedules a retry and invalidates the old operation. */
-    uint32_t delay = 0;
-    CHECK(ble_adv_recovery_start_failed(&state, &delay));
-    CHECK(state.retry_scheduled);
-    CHECK(state.generation == gen + 1);
-
-    /* Retry timer starts a new operation with a fresh generation token. */
-    gen = state.generation;
-    CHECK(ble_adv_recovery_timer_expired(&state));
-    CHECK(state.start_pending);
-    CHECK(state.generation == gen + 1);
-
-    /* Connect preserves a pending start but invalidates older completions. */
-    gen = state.generation;
-    ble_adv_recovery_on_connect(&state);
-    CHECK(state.start_pending);
-    CHECK(state.generation == gen + 1);
-    CHECK(state.retry_attempt == 0);
-
-    ble_adv_recovery_note_active(&state);
-    CHECK(state.adv_active);
-    CHECK(!state.start_pending);
-
-    ble_adv_recovery_note_stopped(&state);
-    CHECK(!state.adv_active);
-    gen = state.generation;
-
-    /* Cancel clears pending work and advances the generation again. */
-    CHECK(ble_adv_recovery_request_start(&state));
-    uint32_t before_cancel = state.generation;
-    CHECK(before_cancel > gen);
-    ble_adv_recovery_cancel(&state);
-    CHECK(!state.start_pending);
-    CHECK(!state.retry_scheduled);
-    CHECK(state.generation == before_cancel + 1);
-
-    printf("PASS advertising operation generation tokens\n");
-}
-
-static void test_disconnect_backoff(void)
-{
-    static const uint32_t expected_delays[] = {
-        250, 500, 1000, 2000, 4000, 8000, 16000, 30000
+    static const ble_power_policy_input_t profiles[] = {
+        { .ble_enabled = true,  .adv_slow = false, .conn_params_fast = true  },
+        { .ble_enabled = true,  .adv_slow = true,  .conn_params_fast = false },
+        { .ble_enabled = false, .adv_slow = true,  .conn_params_fast = false },
     };
-    const size_t expected_count = sizeof(expected_delays) / sizeof(expected_delays[0]);
+    ble_power_policy_plan_t plan;
 
-    ble_adv_recovery_state_t state;
-    ble_adv_recovery_init(&state);
-
-    uint32_t delay = 0;
-    CHECK(ble_adv_recovery_request_retry(&state, &delay));
-    CHECK(delay == expected_delays[0]);
-    CHECK(state.retry_attempt == 1);
-    CHECK(state.retry_scheduled);
-
-    /* Duplicate disconnect while a retry is armed must not add another timer. */
-    uint32_t duplicate_delay = 0;
-    CHECK(!ble_adv_recovery_request_retry(&state, &duplicate_delay));
-    CHECK(!ble_adv_recovery_request_start(&state));
-    CHECK(state.retry_attempt == 1);
-
-    for (size_t i = 0; i < expected_count; i++) {
-        if (i > 0) {
-            CHECK(state.retry_scheduled);
-            CHECK(ble_adv_recovery_timer_expired(&state));
-            CHECK(state.start_pending);
-            CHECK(!state.retry_scheduled);
-            CHECK(!ble_adv_recovery_timer_expired(&state));
-            CHECK(!ble_adv_recovery_request_start(&state));
-
-            CHECK(ble_adv_recovery_start_failed(&state, &delay));
-            CHECK(delay == expected_delays[i]);
-            CHECK(state.retry_attempt == i + 1);
-            CHECK(state.retry_scheduled);
+    for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); i++) {
+        for (int ready = 0; ready <= 1; ready++) {
+            for (int active = 0; active <= 2; active++) {
+                ble_power_policy_input_t input = profiles[i];
+                input.user_ble_enabled = false;
+                input.ble_ready = ready != 0;
+                input.connections_known = active != 2;
+                input.active_connections = (uint32_t)active;
+                ble_power_policy_evaluate(&input, &plan);
+                check_all_noop(&plan);
+            }
         }
     }
 
-    /* Attempts are bounded; additional failures stay at the capped delay. */
-    for (int i = 0; i < 5; i++) {
-        CHECK(state.retry_scheduled);
-        CHECK(ble_adv_recovery_timer_expired(&state));
-        CHECK(ble_adv_recovery_start_failed(&state, &delay));
-        CHECK(delay == BLE_ADV_RETRY_MAX_MS);
-        CHECK(state.retry_attempt == BLE_ADV_RETRY_MAX_ATTEMPTS);
-        CHECK(!state.adv_active);
-    }
-
-    /* Successful connect cancels pending retry and resets backoff. */
-    ble_adv_recovery_on_connect(&state);
-    CHECK(!state.retry_scheduled);
-    CHECK(state.retry_attempt == 0);
-    CHECK(!ble_adv_recovery_timer_expired(&state));
-
-    /* Retry cancellation on deinit/restart leaves no stale timer. */
-    CHECK(ble_adv_recovery_request_retry(&state, &delay));
-    CHECK(state.retry_scheduled);
-    ble_adv_recovery_cancel(&state);
-    CHECK(!state.retry_scheduled);
-    CHECK(!ble_adv_recovery_timer_expired(&state));
-
-    printf("PASS disconnect recovery backoff bounded and idempotent\n");
+    printf("PASS user-disabled BLE remains a total no-op\n");
 }
 
 int main(void)
 {
-    test_power_profiles();
-    test_adv_start_dedup();
-    test_disconnect_backoff();
-    test_generation_tokens();
+    test_usb_long_idle_stays_enabled();
+    test_battery_long_idle_deinitializes_unconditionally();
+    test_battery_short_and_wake_profiles();
+    test_user_disabled_is_noop();
 
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;
     }
-    printf("All BLE recovery policy tests passed\n");
+    printf("All BLE power policy tests passed\n");
     return 0;
 }

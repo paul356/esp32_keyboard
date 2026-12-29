@@ -15,6 +15,7 @@
 #include "freertos/semphr.h"
 
 #include "ble_gap.h"
+#include "ble_adv_sequencer.h"
 #include "hal_ble.h"
 #include "esp_bt_device.h"
 #include "esp_timer.h"
@@ -42,20 +43,16 @@ static esp_ble_adv_params_t hidd_adv_params = {
 
 static esp_err_t ble_gap_config_adv_data(const char* adv_name);
 
-static ble_adv_recovery_state_t s_adv_state;
+static ble_adv_sequencer_t s_adv_seq;
 static SemaphoreHandle_t s_adv_mutex;
 static SemaphoreHandle_t s_api_mutex;
-static esp_timer_handle_t s_adv_timer;
+static esp_timer_handle_t s_retry_timer;
+static esp_timer_handle_t s_action_timer;
 static bool s_gap_ready;
-static bool s_config_in_flight;
-static bool s_start_api_pending;
-static bool s_start_in_flight;
-static bool s_stop_restart;
-static bool s_stop_in_flight;
-static bool s_desired_slow;
-static bool s_applied_slow;
-static uint32_t s_config_generation;
-static uint32_t s_start_generation;
+static bool s_retry_timer_armed;
+static bool s_action_timer_armed;
+static uint64_t s_retry_timer_token;
+static uint64_t s_adv_generation_seed;
 static char s_adv_name[64];
 
 static void ble_adv_lock(void)
@@ -92,7 +89,7 @@ static void ble_adv_api_unlock(void)
 
 static void ble_gap_apply_adv_params_locked(void)
 {
-    if (s_desired_slow) {
+    if (s_adv_seq.fsm.applied_adv_slow) {
         hidd_adv_params.adv_int_min = 0x320; // 500ms
         hidd_adv_params.adv_int_max = 0x640; // 1s
     } else {
@@ -101,146 +98,228 @@ static void ble_gap_apply_adv_params_locked(void)
     }
 }
 
-static void ble_adv_schedule_timer_locked(uint32_t delay_ms)
+static void ble_adv_stop_retry_timer_locked(void)
 {
-    if (!s_gap_ready || s_adv_timer == NULL) {
+    if (s_retry_timer != NULL) {
+        esp_timer_stop(s_retry_timer);
+    }
+    s_retry_timer_armed = false;
+}
+
+static void ble_adv_stop_action_timer_locked(void)
+{
+    if (s_action_timer != NULL) {
+        esp_timer_stop(s_action_timer);
+    }
+    s_action_timer_armed = false;
+}
+
+static void ble_adv_arm_retry_timer_locked(uint64_t delay_ms)
+{
+    if (!s_gap_ready || s_retry_timer == NULL) {
         return;
     }
 
-    esp_timer_stop(s_adv_timer);
-
-    uint64_t timeout_us = (uint64_t)delay_ms * 1000ULL;
-    if (timeout_us == 0) {
-        timeout_us = 1000ULL;
+    uint64_t delay_us = delay_ms * 1000ULL;
+    if (delay_us == 0) {
+        delay_us = 1000ULL;
     }
 
-    esp_err_t ret = esp_timer_start_once(s_adv_timer, timeout_us);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to schedule advertising timer: %s", esp_err_to_name(ret));
+    s_retry_timer_token = s_adv_seq.fsm.generation;
+    ble_adv_stop_retry_timer_locked();
+    esp_err_t ret = esp_timer_start_once(s_retry_timer, delay_us);
+    if (ret == ESP_OK) {
+        s_retry_timer_armed = true;
+    } else {
+        ESP_LOGE(TAG, "Failed to schedule advertising retry timer: %s", esp_err_to_name(ret));
     }
 }
 
-static void ble_adv_schedule_failure_retry_locked(void)
+/* Deferred controller operations use a dedicated timer, never the retry timer. */
+static void ble_adv_kick_action_timer_locked(void)
 {
-    s_config_in_flight = false;
-    s_start_api_pending = false;
-    s_start_in_flight = false;
-
-    if (!is_ble_enabled()) {
-        ble_adv_recovery_cancel(&s_adv_state);
-        if (s_adv_timer != NULL) {
-            esp_timer_stop(s_adv_timer);
-        }
+    if (!s_gap_ready || s_action_timer == NULL || s_action_timer_armed) {
+        return;
+    }
+    if (!ble_adv_seq_deferred_pending(&s_adv_seq)) {
         return;
     }
 
-    uint32_t delay_ms = 0;
-    if (ble_adv_recovery_start_failed(&s_adv_state, &delay_ms)) {
-        ESP_LOGW(TAG, "Advertising start failed; retry in %lu ms (attempt %lu/%u)",
-                 (unsigned long)delay_ms,
-                 (unsigned long)s_adv_state.retry_attempt,
+    esp_err_t ret = esp_timer_start_once(s_action_timer, 1000ULL);
+    if (ret == ESP_OK) {
+        s_action_timer_armed = true;
+    } else {
+        ESP_LOGE(TAG, "Failed to schedule advertising action timer: %s", esp_err_to_name(ret));
+    }
+}
+
+static void ble_adv_apply_actions_locked(uint32_t actions)
+{
+    if (actions & BLE_ADV_ACTION_CANCEL_RETRY_TIMER) {
+        ble_adv_stop_retry_timer_locked();
+    }
+    if (actions & BLE_ADV_ACTION_ARM_RETRY_TIMER) {
+        ESP_LOGI(TAG, "Advertising recovery retry scheduled in %lu ms (attempt %lu/%u)",
+                 (unsigned long)s_adv_seq.fsm.retry_delay_ms,
+                 (unsigned long)s_adv_seq.fsm.retry_attempt,
                  (unsigned)BLE_ADV_RETRY_MAX_ATTEMPTS);
-        ble_adv_schedule_timer_locked(delay_ms);
+        ble_adv_arm_retry_timer_locked(s_adv_seq.fsm.retry_delay_ms);
+    }
+    if (actions & (BLE_ADV_ACTION_CONFIGURE_ADV_DATA |
+                   BLE_ADV_ACTION_START_ADVERTISING |
+                   BLE_ADV_ACTION_STOP_ADVERTISING)) {
+        ble_adv_kick_action_timer_locked();
     }
 }
 
-static void ble_adv_timer_cb(void *arg)
+static uint32_t ble_adv_dispatch_event_locked(ble_adv_event_t event,
+                                              uint64_t token,
+                                              bool adv_slow)
+{
+    ble_adv_event_data_t ev = {
+        .event = event,
+        .token = token,
+        .adv_slow = adv_slow,
+    };
+    return ble_adv_seq_event(&s_adv_seq, &ev);
+}
+
+/* Retry timer exists only in RETRY_WAIT; lost/duplicate callbacks are no-ops. */
+static void ble_adv_retry_timer_cb(void *arg)
 {
     (void)arg;
 
-    enum {
-        ADV_OP_NONE = 0,
-        ADV_OP_STOP,
-        ADV_OP_START,
-        ADV_OP_CONFIG,
-    } op = ADV_OP_NONE;
+    ble_adv_lock();
+    s_retry_timer_armed = false;
+    if (!s_gap_ready || !is_ble_enabled()) {
+        ble_adv_unlock();
+        return;
+    }
+
+    uint64_t token = s_retry_timer_token;
+    uint32_t actions = ble_adv_seq_retry_expired(&s_adv_seq, token);
+    if (actions == 0) {
+        ble_adv_unlock();
+        return;
+    }
+
+    ESP_LOGI(TAG, "Advertising recovery retry %lu/%u starting",
+             (unsigned long)s_adv_seq.fsm.retry_attempt,
+             (unsigned)BLE_ADV_RETRY_MAX_ATTEMPTS);
+    ble_adv_apply_actions_locked(actions);
+    ble_adv_unlock();
+}
+
+/*
+ * Dedicated action timer. It claims the pending deferred op atomically under
+ * s_adv_mutex; a duplicate/kicked callback that loses the claim is a no-op.
+ */
+static void ble_adv_action_timer_cb(void *arg)
+{
+    (void)arg;
+
+    ble_adv_op_t op = BLE_ADV_OP_NONE;
+    uint64_t op_token = 0;
+    uint64_t op_id = 0;
     esp_ble_adv_params_t adv_params = { 0 };
     char adv_name[sizeof(s_adv_name)] = { 0 };
 
-    // Hold the API mutex across the BLE API call, but never across s_adv_mutex.
+    // Hold the API mutex across BLE API calls, but never across s_adv_mutex.
     ble_adv_api_lock();
     ble_adv_lock();
+    s_action_timer_armed = false;
     if (!s_gap_ready || !is_ble_enabled()) {
         ble_adv_unlock();
         ble_adv_api_unlock();
         return;
     }
 
-    if (s_adv_state.retry_scheduled &&
-        ble_adv_recovery_timer_expired(&s_adv_state)) {
-        ESP_LOGI(TAG, "Advertising recovery retry %lu/%u starting",
-                 (unsigned long)s_adv_state.retry_attempt,
-                 (unsigned)BLE_ADV_RETRY_MAX_ATTEMPTS);
+    if (!ble_adv_seq_take_deferred_op(&s_adv_seq, &op, &op_token, &op_id)) {
+        ble_adv_unlock();
+        ble_adv_api_unlock();
+        return;
     }
+    (void)op_token;
 
-    if (s_stop_restart && s_adv_state.adv_active && !s_stop_in_flight) {
-        s_stop_in_flight = true;
-        op = ADV_OP_STOP;
-    } else if (s_stop_restart && !s_adv_state.adv_active) {
-        s_stop_restart = false;
-        ble_adv_recovery_request_start(&s_adv_state);
-    }
-
-    if (op == ADV_OP_NONE && s_start_api_pending) {
-        s_start_api_pending = false;
-        s_start_in_flight = true;
-        s_start_generation = s_adv_state.generation;
+    switch (op) {
+    case BLE_ADV_OP_CONFIG:
+        snprintf(adv_name, sizeof(adv_name), "%s", s_adv_name);
+        break;
+    case BLE_ADV_OP_START:
         ble_gap_apply_adv_params_locked();
         adv_params = hidd_adv_params;
-        op = ADV_OP_START;
-    } else if (op == ADV_OP_NONE && s_adv_state.start_pending && !s_config_in_flight) {
-        s_config_in_flight = true;
-        s_config_generation = s_adv_state.generation;
-        snprintf(adv_name, sizeof(adv_name), "%s", s_adv_name);
-        op = ADV_OP_CONFIG;
+        break;
+    case BLE_ADV_OP_STOP:
+    case BLE_ADV_OP_NONE:
+    default:
+        break;
     }
 
     ble_adv_unlock();
 
-    if (op == ADV_OP_STOP) {
-        esp_err_t ret = esp_ble_gap_stop_advertising();
-        if (ret != ESP_OK) {
-            if (ret == ESP_ERR_INVALID_STATE) {
-                ESP_LOGD(TAG, "Advertising already stopped; restarting");
-            } else {
-                ESP_LOGW(TAG, "Failed to stop advertising for restart: %s", esp_err_to_name(ret));
-            }
-            ble_adv_lock();
-            s_stop_in_flight = false;
-            s_stop_restart = false;
-            s_config_in_flight = false;
-            s_start_api_pending = false;
-            s_start_in_flight = false;
-            ble_adv_recovery_note_stopped(&s_adv_state);
-            if (ble_adv_recovery_request_start(&s_adv_state)) {
-                ble_adv_schedule_timer_locked(1);
-            }
-            ble_adv_unlock();
+    esp_err_t ret = ESP_OK;
+    if (op == BLE_ADV_OP_STOP) {
+        ret = esp_ble_gap_stop_advertising();
+        if (ret == ESP_ERR_INVALID_STATE) {
+            ESP_LOGD(TAG, "Advertising already stopped; restarting");
+        } else if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to stop advertising for restart: %s", esp_err_to_name(ret));
         }
-        // On success wait for ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT to restart.
-    } else if (op == ADV_OP_START) {
-        esp_err_t ret = esp_ble_gap_start_advertising(&adv_params);
+    } else if (op == BLE_ADV_OP_START) {
+        ret = esp_ble_gap_start_advertising(&adv_params);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "Failed to start advertising: %s", esp_err_to_name(ret));
-            ble_adv_lock();
-            if (s_gap_ready) {
-                ble_adv_schedule_failure_retry_locked();
-            }
-            ble_adv_unlock();
         }
-    } else if (op == ADV_OP_CONFIG) {
-        esp_err_t ret = ble_gap_config_adv_data(adv_name);
+    } else if (op == BLE_ADV_OP_CONFIG) {
+        ret = ble_gap_config_adv_data(adv_name);
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "Failed to configure advertising data: %s", esp_err_to_name(ret));
-            ble_adv_lock();
-            if (s_gap_ready) {
-                ble_adv_schedule_failure_retry_locked();
-            }
-            ble_adv_unlock();
         }
     }
 
+    if (op != BLE_ADV_OP_NONE && ret != ESP_OK) {
+        ble_adv_lock();
+        if (s_gap_ready) {
+            uint32_t actions = 0;
+            if (ble_adv_seq_sync_fail(&s_adv_seq, op, op_id, &actions)) {
+                ble_adv_apply_actions_locked(actions);
+            } else {
+                ESP_LOGD(TAG, "Ignoring stale advertising controller failure");
+            }
+        }
+        ble_adv_unlock();
+    }
+    // On success wait for the corresponding ESP_GAP_BLE_*_COMPLETE_EVT.
+
     ble_adv_api_unlock();
+}
+
+static void ble_adv_delete_timer(esp_timer_handle_t timer, const char *name)
+{
+    if (timer == NULL) {
+        return;
+    }
+
+    bool deleted = false;
+    for (int attempt = 0; attempt < 3 && !deleted; attempt++) {
+        esp_err_t stop_ret = esp_timer_stop(timer);
+        if (stop_ret != ESP_OK && stop_ret != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "Failed to stop %s timer: %s", name, esp_err_to_name(stop_ret));
+        }
+
+        esp_err_t del_ret = esp_timer_delete(timer);
+        if (del_ret == ESP_OK) {
+            deleted = true;
+        } else if (del_ret == ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "%s timer still armed; retrying delete (%d/3)", name, attempt + 1);
+        } else {
+            ESP_LOGE(TAG, "Failed to delete %s timer: %s", name, esp_err_to_name(del_ret));
+            break;
+        }
+    }
+    if (!deleted) {
+        ESP_LOGE(TAG, "%s timer cleanup failed; timer resources may leak", name);
+    }
 }
 
 esp_err_t ble_gap_recovery_init(void)
@@ -260,33 +339,43 @@ esp_err_t ble_gap_recovery_init(void)
         }
     }
 
-    if (s_adv_timer == NULL) {
+    if (s_retry_timer == NULL) {
         const esp_timer_create_args_t args = {
-            .callback = ble_adv_timer_cb,
+            .callback = ble_adv_retry_timer_cb,
             .arg = NULL,
             .dispatch_method = ESP_TIMER_TASK,
-            .name = "ble_adv_recover",
+            .name = "ble_adv_retry",
         };
-        esp_err_t ret = esp_timer_create(&args, &s_adv_timer);
+        esp_err_t ret = esp_timer_create(&args, &s_retry_timer);
         if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to create advertising timer: %s", esp_err_to_name(ret));
+            ESP_LOGE(TAG, "Failed to create advertising retry timer: %s", esp_err_to_name(ret));
+            return ret;
+        }
+    }
+    if (s_action_timer == NULL) {
+        const esp_timer_create_args_t args = {
+            .callback = ble_adv_action_timer_cb,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "ble_adv_action",
+        };
+        esp_err_t ret = esp_timer_create(&args, &s_action_timer);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to create advertising action timer: %s", esp_err_to_name(ret));
             return ret;
         }
     }
 
     ble_adv_lock();
-    ble_adv_recovery_init(&s_adv_state);
+    s_retry_timer_armed = false;
+    s_action_timer_armed = false;
+    s_retry_timer_token = 0;
+    ble_adv_seq_init(&s_adv_seq, s_adv_generation_seed);
+    uint32_t actions = ble_adv_dispatch_event_locked(BLE_ADV_EVT_INIT, 0, false);
+    s_adv_generation_seed = s_adv_seq.fsm.generation;
     s_gap_ready = true;
-    s_config_in_flight = false;
-    s_start_api_pending = false;
-    s_start_in_flight = false;
-    s_stop_restart = false;
-    s_stop_in_flight = false;
-    s_desired_slow = false;
-    s_applied_slow = false;
-    s_config_generation = 0;
-    s_start_generation = 0;
     s_adv_name[0] = '\0';
+    ble_adv_apply_actions_locked(actions);
     ble_adv_unlock();
 
     return ESP_OK;
@@ -300,42 +389,25 @@ void ble_gap_recovery_deinit(void)
 
     ble_adv_lock();
     s_gap_ready = false;
-    ble_adv_recovery_cancel(&s_adv_state);
-    s_config_in_flight = false;
-    s_start_api_pending = false;
-    s_start_in_flight = false;
-    s_stop_restart = false;
-    s_stop_in_flight = false;
-    esp_timer_handle_t timer = s_adv_timer;
-    s_adv_timer = NULL;
+    (void)ble_adv_dispatch_event_locked(BLE_ADV_EVT_DEINIT, 0, false);
+    if (s_adv_seq.fsm.generation != 0u) {
+        s_adv_generation_seed = s_adv_seq.fsm.generation;
+    }
+    ble_adv_stop_retry_timer_locked();
+    ble_adv_stop_action_timer_locked();
+    s_retry_timer_token = 0;
+    esp_timer_handle_t retry_timer = s_retry_timer;
+    esp_timer_handle_t action_timer = s_action_timer;
+    s_retry_timer = NULL;
+    s_action_timer = NULL;
     ble_adv_unlock();
 
-    // Drain any BLE API call already running in the timer task.
+    // Drain any BLE API call already running in the action timer task.
     ble_adv_api_lock();
     ble_adv_api_unlock();
 
-    if (timer != NULL) {
-        bool deleted = false;
-        for (int attempt = 0; attempt < 3 && !deleted; attempt++) {
-            esp_err_t stop_ret = esp_timer_stop(timer);
-            if (stop_ret != ESP_OK && stop_ret != ESP_ERR_INVALID_STATE) {
-                ESP_LOGW(TAG, "Failed to stop advertising timer: %s", esp_err_to_name(stop_ret));
-            }
-
-            esp_err_t del_ret = esp_timer_delete(timer);
-            if (del_ret == ESP_OK) {
-                deleted = true;
-            } else if (del_ret == ESP_ERR_INVALID_STATE) {
-                ESP_LOGW(TAG, "Advertising timer still armed; retrying delete (%d/3)", attempt + 1);
-            } else {
-                ESP_LOGE(TAG, "Failed to delete advertising timer: %s", esp_err_to_name(del_ret));
-                break;
-            }
-        }
-        if (!deleted) {
-            ESP_LOGE(TAG, "Advertising timer cleanup failed; timer resources may leak");
-        }
-    }
+    ble_adv_delete_timer(retry_timer, "advertising retry");
+    ble_adv_delete_timer(action_timer, "advertising action");
 }
 
 void ble_gap_notify_connected(void)
@@ -350,28 +422,8 @@ void ble_gap_notify_connected(void)
         return;
     }
 
-    ble_adv_recovery_on_connect(&s_adv_state);
-
-    // Rebind any still-pending config/start operation to the new generation so
-    // its completion is accepted, while older stale completions are rejected.
-    if (s_adv_state.start_pending) {
-        if (s_config_in_flight) {
-            s_config_generation = s_adv_state.generation;
-        }
-        if (s_start_in_flight) {
-            s_start_generation = s_adv_state.generation;
-        }
-    }
-
-    if (!s_stop_in_flight) {
-        s_stop_restart = false;
-    }
-
-    // Restart advertising so additional hosts can connect (idempotent).
-    if (!s_adv_state.start_pending && !s_stop_in_flight &&
-        ble_adv_recovery_request_start(&s_adv_state)) {
-        ble_adv_schedule_timer_locked(1);
-    }
+    uint32_t actions = ble_adv_dispatch_event_locked(BLE_ADV_EVT_CONNECTED, 0, false);
+    ble_adv_apply_actions_locked(actions);
     ble_adv_unlock();
 }
 
@@ -383,32 +435,20 @@ void ble_gap_request_adv_recovery(void)
 
     ble_adv_lock();
     if (!s_gap_ready) {
+        // Idle shutdown/deinit has already disabled the recovery FSM.
         ble_adv_unlock();
         return;
     }
     if (!is_ble_enabled()) {
-        // User disabled BLE: stop pending recovery advertising.
-        ble_adv_recovery_cancel(&s_adv_state);
-        s_config_in_flight = false;
-        s_start_api_pending = false;
-        s_start_in_flight = false;
-        s_stop_restart = false;
-        s_stop_in_flight = false;
-        if (s_adv_timer != NULL) {
-            esp_timer_stop(s_adv_timer);
-        }
+        // User disabled BLE: cancel pending recovery advertising.
+        uint32_t actions = ble_adv_dispatch_event_locked(BLE_ADV_EVT_USER_DISABLE, 0, false);
+        ble_adv_apply_actions_locked(actions);
         ble_adv_unlock();
         return;
     }
 
-    uint32_t delay_ms = 0;
-    if (ble_adv_recovery_request_retry(&s_adv_state, &delay_ms)) {
-        ESP_LOGI(TAG, "BLE advertising stopped; restarting in %lu ms (attempt %lu/%u)",
-                 (unsigned long)delay_ms,
-                 (unsigned long)s_adv_state.retry_attempt,
-                 (unsigned)BLE_ADV_RETRY_MAX_ATTEMPTS);
-        ble_adv_schedule_timer_locked(delay_ms);
-    }
+    uint32_t actions = ble_adv_dispatch_event_locked(BLE_ADV_EVT_UNEXPECTED_DISCONNECT, 0, false);
+    ble_adv_apply_actions_locked(actions);
     ble_adv_unlock();
 }
 
@@ -490,70 +530,67 @@ void ble_gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t 
     /*
      * ADVERTISEMENT
      * */
-    case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
+    case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT: {
         ESP_LOGV(TAG, "BLE GAP ADV_DATA_SET_COMPLETE");
+        bool status_ok = (param->adv_data_cmpl.status == ESP_BT_STATUS_SUCCESS);
+        if (!status_ok) {
+            ESP_LOGW(TAG, "BLE GAP ADV_DATA_SET failed: status=%d",
+                     (int)param->adv_data_cmpl.status);
+        }
+        uint32_t actions = 0;
         ble_adv_lock();
-        if (s_gap_ready && s_adv_state.start_pending && s_config_in_flight &&
-            s_config_generation == s_adv_state.generation) {
-            if (param->adv_data_cmpl.status == ESP_BT_STATUS_SUCCESS) {
-                s_config_in_flight = false;
-                s_start_api_pending = true;
-                ble_adv_schedule_timer_locked(1);
-            } else {
-                ESP_LOGW(TAG, "BLE GAP ADV_DATA_SET failed: status=%d",
-                         (int)param->adv_data_cmpl.status);
-                ble_adv_schedule_failure_retry_locked();
-            }
+        if (s_gap_ready &&
+            ble_adv_seq_async_done(&s_adv_seq, BLE_ADV_OP_CONFIG, status_ok, &actions)) {
+            ble_adv_apply_actions_locked(actions);
         } else {
-            ESP_LOGD(TAG, "Ignoring stale ADV_DATA_SET_COMPLETE");
+            ESP_LOGD(TAG, "Ignoring stale or duplicate ADV_DATA_SET_COMPLETE");
         }
         ble_adv_unlock();
         break;
+    }
 
-    case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
+    case ESP_GAP_BLE_ADV_START_COMPLETE_EVT: {
         ESP_LOGV(TAG, "BLE GAP ADV_START_COMPLETE status=%d",
                  (int)param->adv_start_cmpl.status);
+        bool status_ok = (param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS);
+        if (!status_ok) {
+            ESP_LOGW(TAG, "BLE GAP ADV_START failed: status=%d",
+                     (int)param->adv_start_cmpl.status);
+        }
+        uint32_t actions = 0;
         ble_adv_lock();
-        if (s_gap_ready && s_adv_state.start_pending && s_start_in_flight &&
-            s_start_generation == s_adv_state.generation) {
-            if (param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) {
+        if (s_gap_ready &&
+            ble_adv_seq_async_done(&s_adv_seq, BLE_ADV_OP_START, status_ok, &actions)) {
+            if (status_ok && s_adv_seq.fsm.state == BLE_ADV_STATE_ADVERTISING) {
                 ESP_LOGI(TAG, "BLE advertising started");
-                s_start_in_flight = false;
-                ble_adv_recovery_note_active(&s_adv_state);
-                s_config_in_flight = false;
-                s_start_api_pending = false;
-                s_applied_slow = s_desired_slow;
-            } else {
-                ESP_LOGW(TAG, "BLE GAP ADV_START failed: status=%d",
-                         (int)param->adv_start_cmpl.status);
-                ble_adv_schedule_failure_retry_locked();
             }
+            ble_adv_apply_actions_locked(actions);
         } else {
-            ESP_LOGD(TAG, "Ignoring stale ADV_START_COMPLETE");
+            ESP_LOGD(TAG, "Ignoring stale or duplicate ADV_START_COMPLETE");
         }
         ble_adv_unlock();
         break;
+    }
 
-    case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT:
+    case ESP_GAP_BLE_ADV_STOP_COMPLETE_EVT: {
         ESP_LOGV(TAG, "BLE GAP ADV_STOP_COMPLETE status=%d",
                  (int)param->adv_stop_cmpl.status);
+        bool status_ok = (param->adv_stop_cmpl.status == ESP_BT_STATUS_SUCCESS);
+        if (!status_ok) {
+            ESP_LOGW(TAG, "BLE GAP ADV_STOP failed: status=%d",
+                     (int)param->adv_stop_cmpl.status);
+        }
+        uint32_t actions = 0;
         ble_adv_lock();
-        if (s_gap_ready && (s_stop_in_flight || s_stop_restart)) {
-            s_stop_in_flight = false;
-            s_stop_restart = false;
-            s_config_in_flight = false;
-            s_start_api_pending = false;
-            s_start_in_flight = false;
-            ble_adv_recovery_note_stopped(&s_adv_state);
-            // Restart connectable advertising with the new parameters.
-            if (ble_adv_recovery_request_start(&s_adv_state)) {
-                ble_adv_schedule_timer_locked(1);
-            }
+        if (s_gap_ready &&
+            ble_adv_seq_async_done(&s_adv_seq, BLE_ADV_OP_STOP, status_ok, &actions)) {
+            ble_adv_apply_actions_locked(actions);
         } else {
-            ESP_LOGD(TAG, "Ignoring unsolicited ADV_STOP_COMPLETE");
+            ESP_LOGD(TAG, "Ignoring stale or unsolicited ADV_STOP_COMPLETE");
         }
         ble_adv_unlock();
         break;
+    }
 
     /*
      * AUTHENTICATION
@@ -567,6 +604,7 @@ void ble_gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t 
             }
 
             // Schedule connectable advertising recovery with bounded backoff.
+            // No-op during idle shutdown/deinit or when user disabled BLE.
             ble_gap_request_adv_recovery();
         } else {
             ESP_LOGI(TAG, "BLE GAP AUTH SUCCESS");
@@ -716,33 +754,15 @@ esp_err_t ble_gap_adv_to_any(const char* adv_name, bool slow)
     if (adv_name != NULL && adv_name[0] != '\0') {
         snprintf(s_adv_name, sizeof(s_adv_name), "%s", adv_name);
     }
-    s_desired_slow = slow;
 
-    if (s_adv_state.adv_active) {
-        if (s_applied_slow == slow) {
-            // Already advertising with the requested interval: idempotent no-op.
-            ble_adv_unlock();
-            return ESP_OK;
-        }
-        if (!s_stop_in_flight) {
-            // Stop first, then restart from ADV_STOP_COMPLETE_EVT.
-            s_stop_restart = true;
-            ble_adv_schedule_timer_locked(1);
-        }
-        ble_adv_unlock();
-        return ESP_OK;
+    uint32_t actions = ble_adv_dispatch_event_locked(BLE_ADV_EVT_ADV_SPEED_CHANGED, 0, slow);
+
+    // Initial/wake start from STOPPED: request connectable advertising.
+    if (s_adv_seq.fsm.state == BLE_ADV_STATE_STOPPED) {
+        actions |= ble_adv_dispatch_event_locked(BLE_ADV_EVT_REQUEST_START, 0, false);
     }
 
-    if (s_adv_state.start_pending || s_adv_state.retry_scheduled) {
-        // Pending config/start/retry will use the updated desired interval.
-        ble_adv_unlock();
-        return ESP_OK;
-    }
-
-    if (ble_adv_recovery_request_start(&s_adv_state)) {
-        // Deferred to the timer task so BLE event handlers stay non-blocking.
-        ble_adv_schedule_timer_locked(1);
-    }
+    ble_adv_apply_actions_locked(actions);
     ble_adv_unlock();
     return ESP_OK;
 }
