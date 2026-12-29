@@ -4,6 +4,16 @@
  * This module integrates BLE power controls with the idle detection system
  * to optimize power consumption based on user activity.
  *
+ * Power policy scenarios:
+ * - USB powered: BLE stays enabled at every idle level (fast/slow parameters
+ *   applied as configured, never deinitialized by idle).
+ * - Battery powered: ACTIVE uses fast parameters, SHORT uses slow parameters,
+ *   and LONG (30 s) deinitializes BLE unconditionally to save power, even if
+ *   an active BLE connection exists. Active links may drop as an expected
+ *   consequence of the idle power policy.
+ * - Wake/activity after a battery long-idle shutdown re-initializes BLE and
+ *   restarts connectable advertising.
+ *
  * Copyright (C) 2025 panhao356@gmail.com
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
@@ -42,16 +52,12 @@ static const ble_power_profile_t battery_profiles[] = {
 static void apply_ble_profile(const ble_power_profile_t *profile)
 {
     esp_err_t ret;
-    uint32_t active_connections = 0;
-    bool connections_known = (ble_get_connection_count(&active_connections) == ESP_OK);
     ble_power_policy_input_t input = {
         .user_ble_enabled = is_ble_enabled(),
         .ble_enabled = profile->ble_enabled,
         .ble_ready = is_ble_ready(),
         .adv_slow = profile->adv_slow,
         .conn_params_fast = profile->conn_params_fast,
-        .connections_known = connections_known,
-        .active_connections = active_connections,
     };
     ble_power_policy_plan_t plan;
     ble_power_policy_evaluate(&input, &plan);
@@ -72,21 +78,16 @@ static void apply_ble_profile(const ble_power_profile_t *profile)
             }
         }
     } else if (plan.disable_ble) {
-        // No active connection: deinit is allowed on battery long idle
-        ESP_LOGI(TAG, "Disabling BLE: no active connections (power save mode)");
+        // Unconditional battery long-idle shutdown; active links may drop.
+        ESP_LOGI(TAG, "Disabling BLE on battery long idle (power save mode); active links may drop");
         ret = deinit_ble_device();
         if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to disable BLE: %s", esp_err_to_name(ret));
+            ESP_LOGE(TAG, "BLE deinit failed (not disabled, sleep blocked until clean teardown): %s",
+                     esp_err_to_name(ret));
         } else {
             ESP_LOGI(TAG, "BLE disabled (power save mode)");
         }
-    } else if (plan.keep_alive_for_connections) {
-        if (connections_known) {
-            ESP_LOGI(TAG, "Keeping BLE enabled for %lu active connection(s) during idle",
-                     (unsigned long)active_connections);
-        } else {
-            ESP_LOGW(TAG, "BLE connection count unknown; keeping BLE enabled");
-        }
+        return;
     }
 
     if (plan.apply_adv_speed) {

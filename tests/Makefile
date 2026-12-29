@@ -4,6 +4,7 @@ CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
 INCLUDES = -I../components/ble/include -I../components/control/include
 TMK_COMMON_INC = -I../components/tmk_core/common
 BLE_POLICY_SRC = ../components/ble/ble_recovery_policy.c
+BLE_SEQUENCER_SRC = ../components/ble/ble_adv_sequencer.c
 BOOT_GATE_POLICY_SRC = ../components/control/boot_gate_policy.c
 REPORT_TARGET_POLICY_SRC = ../components/control/report_target_policy.c
 MOUSE_REPORT_SRC = ../components/tmk_core/common/mouse_report.c
@@ -65,7 +66,7 @@ ACTION_CFLAGS = $(CFLAGS) -Wno-unused-parameter -Wno-type-limits \
                 -DNO_PRINT -DNO_DEBUG -ffunction-sections -fdata-sections
 MENU_STATE_TEST_INCLUDES = -Istubs -I../components/display/include \
                            -I../components/display/private_include
-TEST_BINS = test_ble_recovery_policy test_boot_gate_policy test_report_target_policy \
+TEST_BINS = test_ble_recovery_policy test_ble_adv_fsm test_ble_adv_sequencer test_boot_gate_policy test_report_target_policy \
             test_ble_report_map test_ble_events_routing test_ble_hid_security test_ble_hid_security_link \
             test_password_layout \
             test_mouse_report test_mousekey test_mouse_routing test_key_definitions test_mouse_actions \
@@ -86,6 +87,15 @@ all: $(TEST_BINS)
 
 test_ble_recovery_policy: test_ble_recovery_policy.c $(BLE_POLICY_SRC) ../components/ble/include/ble_recovery_policy.h
 	$(CC) $(CFLAGS) $(INCLUDES) $(BLE_POLICY_SRC) test_ble_recovery_policy.c -o $@
+
+test_ble_adv_fsm: test_ble_adv_fsm.c $(BLE_POLICY_SRC) ../components/ble/include/ble_recovery_policy.h
+	$(CC) $(CFLAGS) $(INCLUDES) $(BLE_POLICY_SRC) test_ble_adv_fsm.c -o $@
+
+test_ble_adv_sequencer: test_ble_adv_sequencer.c $(BLE_POLICY_SRC) $(BLE_SEQUENCER_SRC) \
+                        ../components/ble/include/ble_recovery_policy.h \
+                        ../components/ble/include/ble_adv_sequencer.h
+	$(CC) $(CFLAGS) $(INCLUDES) $(BLE_POLICY_SRC) $(BLE_SEQUENCER_SRC) \
+		test_ble_adv_sequencer.c -o $@
 
 test_boot_gate_policy: test_boot_gate_policy.c $(BOOT_GATE_POLICY_SRC) ../components/control/include/boot_gate_policy.h
 	$(CC) $(CFLAGS) $(INCLUDES) $(BOOT_GATE_POLICY_SRC) test_boot_gate_policy.c -o $@
@@ -252,6 +262,8 @@ test_password_crypto: test_password_crypto.c $(PASSWORD_POLICY_SRC) $(PASSWORD_V
 
 test: $(TEST_BINS) check
 	./test_ble_recovery_policy
+	./test_ble_adv_fsm
+	./test_ble_adv_sequencer
 	./test_boot_gate_policy
 	./test_report_target_policy
 	./test_ble_report_map

@@ -22,6 +22,7 @@ Merge requests are welcome. If you have advice or a feature request, please open
 - Android App for viewing and dynamically modifying keymap layouts per layer
 - Android App macro editor: define up to 32 macros with special key syntax
 - BLE multi-device support with quick input-target switching; HOGP single-service/encrypted-HID compatibility for iOS/iPadOS (hardware validation pending, see below)
+- Power-aware BLE: USB keeps BLE enabled; on battery, long idle (30 s) deinitializes BLE to save power even if a host is connected (active links drop as expected), and wake/activity re-initializes BLE with connectable advertising; unexpected disconnects/auth failures recover through a bounded exponential-backoff event-driven advertising FSM/sequencer (250 ms doubling to 30 s, retry cap continues at 30 s; separate retry/action timers and monotonic tokens); BLE is sleep-safe only at boot or after a clean, status-confirmed teardown; successful init/re-init requires a later clean deinit, and failed init/deinit cleanup keeps retry state and blocks light sleep until cleanup completes cleanly
 - OTA firmware update via WiFi and Web interface
 - Web server for keyboard status and keymap management
 - Function keys: `info`, `intro`, `hotspot`, `toggle_nkro`, `clear_bonds`, `toggle_broadcast`, `input_password`

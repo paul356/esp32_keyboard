@@ -29,14 +29,15 @@ typedef struct {
     bool ble_ready;             /* BLE is currently initialized */
     bool adv_slow;              /* Power profile prefers slow advertising */
     bool conn_params_fast;      /* Power profile prefers fast connection params */
-    bool connections_known;     /* active_connections query succeeded */
+    /* Deprecated/unused: connection counts must not block battery long-idle deinit. */
+    bool connections_known;
     uint32_t active_connections;
 } ble_power_policy_input_t;
 
 typedef struct {
     bool enable_ble;
     bool disable_ble;
-    bool keep_alive_for_connections;
+    bool keep_alive_for_connections; /* Deprecated: always false. */
     bool restart_advertising_on_enable;
     bool apply_adv_speed;
     bool adv_slow;
@@ -47,74 +48,112 @@ typedef struct {
 /*
  * Evaluate the BLE power profile against the current BLE state.
  *
- * When the persisted user setting disables BLE, the plan is a no-op: it never
- * enables BLE, restarts advertising, or deinitializes unrelated state.
- *
- * USB profiles keep ble_enabled=true so the plan never deinitializes BLE.
- * On battery long idle, BLE is only disabled once no connection is active and
- * the connection query is valid. If the query failed, the plan fails safe and
- * keeps BLE initialized with the slower advertising/connection parameters.
+ * Scenarios:
+ * - User disabled BLE: no-op; never enables BLE, restarts advertising, applies
+ *   advertising/connection parameters, or deinitializes unrelated state.
+ * - USB-powered profiles keep ble_enabled=true, so BLE stays enabled at every
+ *   idle level and the requested advertising/connection parameters are applied.
+ * - Battery long idle (ble_enabled=false, ble_ready=true): disable_ble=true
+ *   unconditionally, regardless of known/unknown or active connection count.
+ *   Active links may drop as an expected consequence of the idle power policy.
+ * - Battery wake/activity (ble_enabled=true, ble_ready=false): enable_ble and
+ *   restart_advertising_on_enable with the profile's advertising speed.
  */
 void ble_power_policy_evaluate(const ble_power_policy_input_t *input,
                                ble_power_policy_plan_t *plan);
 
-typedef struct {
-    bool adv_active;          /* Controller confirmed advertising is active */
-    bool start_pending;       /* Config/start request is in flight */
-    bool retry_scheduled;     /* A retry timer is armed */
-    uint32_t retry_attempt;   /* Bounded retry counter (0..MAX_ATTEMPTS) */
-    uint32_t generation;      /* Invalidates completions from older operations */
-} ble_adv_recovery_state_t;
+/* Explicit event-driven advertising/connection lifecycle FSM. */
+typedef enum {
+    BLE_ADV_STATE_DISABLED = 0,         /* Not initialized or user disabled */
+    BLE_ADV_STATE_STOPPED,              /* Initialized + enabled, no op in flight */
+    BLE_ADV_STATE_CONFIGURING,          /* ADV data configuration in flight */
+    BLE_ADV_STATE_STARTING,             /* Start advertising in flight */
+    BLE_ADV_STATE_ADVERTISING,          /* Advertising active */
+    BLE_ADV_STATE_RETRY_WAIT,           /* Recovery retry timer armed */
+    BLE_ADV_STATE_STOPPING_FOR_RESTART, /* Stop in flight before reconfigure */
+    BLE_ADV_STATE_DEINITING,            /* Deinitialized/cancelled; only INIT leaves */
+} ble_adv_state_t;
 
-void ble_adv_recovery_init(ble_adv_recovery_state_t *state);
+typedef enum {
+    BLE_ADV_EVT_INIT = 0,
+    BLE_ADV_EVT_REQUEST_START,
+    BLE_ADV_EVT_UNEXPECTED_DISCONNECT,
+    BLE_ADV_EVT_TIMER_EXPIRED,
+    BLE_ADV_EVT_CONFIG_DONE,
+    BLE_ADV_EVT_CONFIG_FAIL,
+    BLE_ADV_EVT_START_DONE,
+    BLE_ADV_EVT_START_FAIL,
+    BLE_ADV_EVT_STOP_DONE,
+    BLE_ADV_EVT_STOP_FAIL,
+    BLE_ADV_EVT_CONNECTED,
+    BLE_ADV_EVT_USER_DISABLE,
+    BLE_ADV_EVT_DEINIT,
+    BLE_ADV_EVT_ADV_SPEED_CHANGED,
+} ble_adv_event_t;
+
+#define BLE_ADV_ACTION_NONE                 0u
+#define BLE_ADV_ACTION_CONFIGURE_ADV_DATA   (1u << 0)
+#define BLE_ADV_ACTION_START_ADVERTISING    (1u << 1)
+#define BLE_ADV_ACTION_STOP_ADVERTISING     (1u << 2)
+#define BLE_ADV_ACTION_ARM_RETRY_TIMER      (1u << 3)
+#define BLE_ADV_ACTION_CANCEL_RETRY_TIMER   (1u << 4)
+
+typedef struct {
+    ble_adv_event_t event;
+    uint64_t token;    /* Monotonic completion/operation token; ignored by non-async events. */
+    bool adv_slow;     /* Desired advertising speed for ADV_SPEED_CHANGED. */
+} ble_adv_event_data_t;
+
+typedef struct {
+    ble_adv_state_t state;
+    /* Monotonic 64-bit token: never reset to 0/1 across wake/reinit; wraps skip 0. */
+    uint64_t generation;
+    uint32_t retry_attempt;   /* Bounded retry counter (0..MAX_ATTEMPTS) */
+    uint32_t retry_delay_ms;  /* Delay scheduled for the current retry */
+    bool desired_adv_slow;    /* Requested advertising speed */
+    bool applied_adv_slow;    /* Speed captured when advertising start began */
+} ble_adv_fsm_t;
+
+/*
+ * Advance a monotonic operation generation token. Wraparound from UINT64_MAX
+ * skips 0 so a zeroed/uninitialized token can never match a live operation.
+ */
+uint64_t ble_adv_next_generation(uint64_t token);
+
+/* Reset FSM metadata to DISABLED with generation token 0. */
+void ble_adv_fsm_init(ble_adv_fsm_t *fsm);
+
+/*
+ * Reset FSM metadata to DISABLED while seeding the monotonic generation
+ * counter. Callers must pass the previous session's last generation so wake/
+ * reinit never reuses an old token; dispatch BLE_ADV_EVT_INIT to enter STOPPED.
+ */
+void ble_adv_fsm_init_seeded(ble_adv_fsm_t *fsm, uint64_t generation_seed);
+
+/*
+ * Single transition entry point for (state, event) -> next state + actions.
+ * Returns a bitmask of BLE_ADV_ACTION_*.
+ *
+ * Async completion events (CONFIG/START/STOP done/fail and TIMER_EXPIRED) are
+ * accepted only when event.token equals fsm->generation; stale tokens are
+ * ignored with no state or action change. Generation tokens are monotonic
+ * across INIT/DEINIT/wake and never restart at 0/1. CONNECTED while a
+ * config/start/stop operation is pending rebinds the expected token to the
+ * new generation so that the in-flight operation's completion stays accepted
+ * while older completions are rejected.
+ *
+ * ARM_RETRY_TIMER is emitted only on transitions entering RETRY_WAIT, and
+ * leaving RETRY_WAIT always emits CANCEL_RETRY_TIMER. DEINIT/USER_DISABLE move
+ * to non-restartable states and cancel pending retries; only INIT leaves them.
+ */
+uint32_t ble_adv_fsm_dispatch(ble_adv_fsm_t *fsm,
+                              const ble_adv_event_data_t *event);
 
 /*
  * Delay in milliseconds for a 1-based retry attempt. The delay doubles on
  * each attempt and is capped at BLE_ADV_RETRY_MAX_MS.
  */
 uint32_t ble_adv_retry_delay_ms(uint32_t attempt);
-
-/*
- * Request an immediate advertising start. Returns false when advertising is
- * already active, already starting, or a retry is already scheduled, so
- * callers cannot issue duplicate esp_ble_gap_start_advertising() calls.
- */
-bool ble_adv_recovery_request_start(ble_adv_recovery_state_t *state);
-
-/*
- * Schedule a retry after a disconnect. Returns false if advertising is
- * active/starting or a retry is already scheduled. Attempts are bounded at
- * BLE_ADV_RETRY_MAX_ATTEMPTS and then continue at the capped max delay.
- */
-bool ble_adv_recovery_request_retry(ble_adv_recovery_state_t *state,
-                                    uint32_t *delay_ms);
-
-/* Advertising start failed after start_pending was set. */
-bool ble_adv_recovery_start_failed(ble_adv_recovery_state_t *state,
-                                   uint32_t *delay_ms);
-
-/*
- * Retry timer fired. Returns true if the caller should start/config
- * advertising now (state enters start_pending). Returns false for stale or
- * duplicate timer expirations.
- */
-bool ble_adv_recovery_timer_expired(ble_adv_recovery_state_t *state);
-
-/* Controller confirmed advertising is active. */
-void ble_adv_recovery_note_active(ble_adv_recovery_state_t *state);
-
-/* Controller confirmed advertising stopped. */
-void ble_adv_recovery_note_stopped(ble_adv_recovery_state_t *state);
-
-/*
- * A BLE connection completed: cancel retries, reset the backoff counter, and
- * invalidate the advertising generation. An already pending config/start
- * operation remains pending so its completion is not mistaken for a stale one.
- */
-void ble_adv_recovery_on_connect(ble_adv_recovery_state_t *state);
-
-/* Cancel all pending work and invalidate the advertising generation, e.g. during BLE deinit. */
-void ble_adv_recovery_cancel(ble_adv_recovery_state_t *state);
 
 #ifdef __cplusplus
 }

@@ -38,31 +38,36 @@ void ble_power_policy_evaluate(const ble_power_policy_input_t *input,
         return;
     }
 
-    /* Profile wants BLE disabled (battery long idle). */
+    /* Profile wants BLE disabled (battery long idle): deinit unconditionally. */
     if (!input->ble_ready) {
         return;
     }
 
-    if (!input->connections_known || input->active_connections > 0) {
-        /* Never tear down active/unknown links; keep them alive with slow params. */
-        plan->keep_alive_for_connections = true;
-        plan->apply_adv_speed = true;
-        plan->adv_slow = true;
-        plan->apply_conn_params = true;
-        plan->conn_params_fast = false;
-        return;
-    }
-
-    /* No active connection: deinit is allowed to save power. */
     plan->disable_ble = true;
 }
 
-void ble_adv_recovery_init(ble_adv_recovery_state_t *state)
+uint64_t ble_adv_next_generation(uint64_t token)
 {
-    if (state == NULL) {
+    token++;
+    if (token == 0u) {
+        token = 1u; /* Wrap skips 0 so zeroed/stale tokens never match. */
+    }
+    return token;
+}
+
+void ble_adv_fsm_init_seeded(ble_adv_fsm_t *fsm, uint64_t generation_seed)
+{
+    if (fsm == NULL) {
         return;
     }
-    memset(state, 0, sizeof(*state));
+    memset(fsm, 0, sizeof(*fsm));
+    fsm->state = BLE_ADV_STATE_DISABLED;
+    fsm->generation = generation_seed;
+}
+
+void ble_adv_fsm_init(ble_adv_fsm_t *fsm)
+{
+    ble_adv_fsm_init_seeded(fsm, 0u);
 }
 
 uint32_t ble_adv_retry_delay_ms(uint32_t attempt)
@@ -88,121 +93,194 @@ uint32_t ble_adv_retry_delay_ms(uint32_t attempt)
     return (delay > BLE_ADV_RETRY_MAX_MS) ? BLE_ADV_RETRY_MAX_MS : delay;
 }
 
-bool ble_adv_recovery_request_start(ble_adv_recovery_state_t *state)
+static bool ble_adv_state_is_active(ble_adv_state_t state)
 {
-    if (state == NULL) {
-        return false;
-    }
-    if (state->adv_active || state->start_pending || state->retry_scheduled) {
-        return false;
-    }
-
-    state->start_pending = true;
-    state->generation++;
-    return true;
+    return state != BLE_ADV_STATE_DISABLED && state != BLE_ADV_STATE_DEINITING;
 }
 
-static bool schedule_retry(ble_adv_recovery_state_t *state, uint32_t *delay_ms)
+static void ble_adv_enter_retry(ble_adv_fsm_t *fsm, uint32_t *actions)
 {
-    if (state->adv_active || state->retry_scheduled) {
-        return false;
-    }
-
-    uint32_t attempt = state->retry_attempt + 1u;
+    uint32_t attempt = fsm->retry_attempt + 1u;
     if (attempt > BLE_ADV_RETRY_MAX_ATTEMPTS) {
         attempt = BLE_ADV_RETRY_MAX_ATTEMPTS;
     }
-    state->retry_attempt = attempt;
-    state->retry_scheduled = true;
-
-    if (delay_ms != NULL) {
-        *delay_ms = ble_adv_retry_delay_ms(attempt);
-    }
-    return true;
+    fsm->retry_attempt = attempt;
+    fsm->retry_delay_ms = ble_adv_retry_delay_ms(attempt);
+    fsm->state = BLE_ADV_STATE_RETRY_WAIT;
+    fsm->generation = ble_adv_next_generation(fsm->generation);
+    *actions |= BLE_ADV_ACTION_ARM_RETRY_TIMER;
 }
 
-bool ble_adv_recovery_request_retry(ble_adv_recovery_state_t *state,
-                                    uint32_t *delay_ms)
+static void ble_adv_begin_config(ble_adv_fsm_t *fsm, uint32_t *actions)
 {
-    if (state == NULL) {
-        return false;
-    }
-    if (state->start_pending) {
-        return false;
-    }
-    return schedule_retry(state, delay_ms);
+    fsm->state = BLE_ADV_STATE_CONFIGURING;
+    fsm->generation = ble_adv_next_generation(fsm->generation);
+    *actions |= BLE_ADV_ACTION_CONFIGURE_ADV_DATA;
 }
 
-bool ble_adv_recovery_start_failed(ble_adv_recovery_state_t *state,
-                                   uint32_t *delay_ms)
+static void ble_adv_begin_start(ble_adv_fsm_t *fsm, uint32_t *actions)
 {
-    if (state == NULL) {
-        return false;
-    }
-
-    state->start_pending = false;
-    state->generation++;
-    return schedule_retry(state, delay_ms);
+    fsm->state = BLE_ADV_STATE_STARTING;
+    fsm->applied_adv_slow = fsm->desired_adv_slow;
+    fsm->generation = ble_adv_next_generation(fsm->generation);
+    *actions |= BLE_ADV_ACTION_START_ADVERTISING;
 }
 
-bool ble_adv_recovery_timer_expired(ble_adv_recovery_state_t *state)
+static void ble_adv_reset_cancelled(ble_adv_fsm_t *fsm, uint32_t *actions)
 {
-    if (state == NULL || !state->retry_scheduled) {
-        return false;
-    }
-
-    state->retry_scheduled = false;
-    if (state->adv_active || state->start_pending) {
-        return false;
-    }
-
-    state->start_pending = true;
-    state->generation++;
-    return true;
+    fsm->retry_attempt = 0;
+    fsm->retry_delay_ms = 0;
+    fsm->desired_adv_slow = false;
+    fsm->applied_adv_slow = false;
+    fsm->generation = ble_adv_next_generation(fsm->generation);
+    *actions |= BLE_ADV_ACTION_CANCEL_RETRY_TIMER;
 }
 
-void ble_adv_recovery_note_active(ble_adv_recovery_state_t *state)
+static void ble_adv_clear_retry(ble_adv_fsm_t *fsm)
 {
-    if (state == NULL) {
-        return;
-    }
-
-    state->adv_active = true;
-    state->start_pending = false;
-    state->retry_scheduled = false;
-    state->retry_attempt = 0;
+    fsm->retry_attempt = 0;
+    fsm->retry_delay_ms = 0;
 }
 
-void ble_adv_recovery_note_stopped(ble_adv_recovery_state_t *state)
+uint32_t ble_adv_fsm_dispatch(ble_adv_fsm_t *fsm,
+                              const ble_adv_event_data_t *event)
 {
-    if (state == NULL) {
-        return;
+    if (fsm == NULL || event == NULL) {
+        return BLE_ADV_ACTION_NONE;
     }
 
-    state->adv_active = false;
-    state->start_pending = false;
-    state->generation++;
-}
+    uint32_t actions = BLE_ADV_ACTION_NONE;
+    ble_adv_state_t previous = fsm->state;
 
-void ble_adv_recovery_on_connect(ble_adv_recovery_state_t *state)
-{
-    if (state == NULL) {
-        return;
+    switch (event->event) {
+    case BLE_ADV_EVT_INIT:
+        fsm->state = BLE_ADV_STATE_STOPPED;
+        ble_adv_reset_cancelled(fsm, &actions);
+        return actions;
+    case BLE_ADV_EVT_DEINIT:
+        if (!ble_adv_state_is_active(previous)) {
+            return BLE_ADV_ACTION_NONE;
+        }
+        fsm->state = BLE_ADV_STATE_DEINITING;
+        ble_adv_reset_cancelled(fsm, &actions);
+        return actions;
+    case BLE_ADV_EVT_USER_DISABLE:
+        if (!ble_adv_state_is_active(previous)) {
+            return BLE_ADV_ACTION_NONE;
+        }
+        fsm->state = BLE_ADV_STATE_DISABLED;
+        ble_adv_reset_cancelled(fsm, &actions);
+        return actions;
+    case BLE_ADV_EVT_ADV_SPEED_CHANGED:
+        if (!ble_adv_state_is_active(previous)) {
+            return BLE_ADV_ACTION_NONE;
+        }
+        if (event->adv_slow == fsm->desired_adv_slow) {
+            return BLE_ADV_ACTION_NONE;
+        }
+        fsm->desired_adv_slow = event->adv_slow;
+        if (previous == BLE_ADV_STATE_ADVERTISING) {
+            fsm->state = BLE_ADV_STATE_STOPPING_FOR_RESTART;
+            fsm->generation = ble_adv_next_generation(fsm->generation);
+            return BLE_ADV_ACTION_STOP_ADVERTISING;
+        }
+        return BLE_ADV_ACTION_NONE;
+    default:
+        break;
     }
 
-    state->adv_active = false;
-    state->retry_scheduled = false;
-    state->retry_attempt = 0;
-    state->generation++;
-}
-
-void ble_adv_recovery_cancel(ble_adv_recovery_state_t *state)
-{
-    if (state == NULL) {
-        return;
+    if (!ble_adv_state_is_active(previous)) {
+        return BLE_ADV_ACTION_NONE;
     }
 
-    uint32_t next_generation = state->generation + 1u;
-    memset(state, 0, sizeof(*state));
-    state->generation = next_generation;
+    switch (previous) {
+    case BLE_ADV_STATE_STOPPED:
+        if (event->event == BLE_ADV_EVT_REQUEST_START) {
+            ble_adv_begin_config(fsm, &actions);
+        } else if (event->event == BLE_ADV_EVT_UNEXPECTED_DISCONNECT) {
+            ble_adv_enter_retry(fsm, &actions);
+        } else if (event->event == BLE_ADV_EVT_CONNECTED) {
+            ble_adv_clear_retry(fsm);
+            ble_adv_begin_config(fsm, &actions);
+        }
+        break;
+
+    case BLE_ADV_STATE_CONFIGURING:
+        if (event->event == BLE_ADV_EVT_CONNECTED) {
+            ble_adv_clear_retry(fsm);
+            fsm->generation = ble_adv_next_generation(fsm->generation); /* Rebind pending config completion. */
+        } else if (event->event == BLE_ADV_EVT_CONFIG_DONE) {
+            if (event->token == fsm->generation) {
+                ble_adv_begin_start(fsm, &actions);
+            }
+        } else if (event->event == BLE_ADV_EVT_CONFIG_FAIL) {
+            if (event->token == fsm->generation) {
+                ble_adv_enter_retry(fsm, &actions);
+            }
+        }
+        break;
+
+    case BLE_ADV_STATE_STARTING:
+        if (event->event == BLE_ADV_EVT_CONNECTED) {
+            ble_adv_clear_retry(fsm);
+            fsm->generation = ble_adv_next_generation(fsm->generation); /* Rebind pending start completion. */
+        } else if (event->event == BLE_ADV_EVT_START_DONE) {
+            if (event->token == fsm->generation) {
+                ble_adv_clear_retry(fsm);
+                if (fsm->desired_adv_slow != fsm->applied_adv_slow) {
+                    fsm->state = BLE_ADV_STATE_STOPPING_FOR_RESTART;
+                    fsm->generation = ble_adv_next_generation(fsm->generation);
+                    actions |= BLE_ADV_ACTION_STOP_ADVERTISING;
+                } else {
+                    fsm->state = BLE_ADV_STATE_ADVERTISING;
+                }
+            }
+        } else if (event->event == BLE_ADV_EVT_START_FAIL) {
+            if (event->token == fsm->generation) {
+                ble_adv_enter_retry(fsm, &actions);
+            }
+        }
+        break;
+
+    case BLE_ADV_STATE_ADVERTISING:
+        if (event->event == BLE_ADV_EVT_CONNECTED) {
+            ble_adv_clear_retry(fsm);
+            ble_adv_begin_config(fsm, &actions);
+        }
+        break;
+
+    case BLE_ADV_STATE_RETRY_WAIT:
+        if (event->event == BLE_ADV_EVT_TIMER_EXPIRED) {
+            if (event->token == fsm->generation) {
+                ble_adv_begin_config(fsm, &actions);
+            }
+        } else if (event->event == BLE_ADV_EVT_CONNECTED) {
+            ble_adv_clear_retry(fsm);
+            ble_adv_begin_config(fsm, &actions);
+        }
+        break;
+
+    case BLE_ADV_STATE_STOPPING_FOR_RESTART:
+        if (event->event == BLE_ADV_EVT_CONNECTED) {
+            ble_adv_clear_retry(fsm);
+            fsm->generation = ble_adv_next_generation(fsm->generation); /* Rebind pending stop completion. */
+        } else if (event->event == BLE_ADV_EVT_STOP_DONE ||
+                   event->event == BLE_ADV_EVT_STOP_FAIL) {
+            if (event->token == fsm->generation) {
+                ble_adv_begin_config(fsm, &actions);
+            }
+        }
+        break;
+
+    case BLE_ADV_STATE_DISABLED:
+    case BLE_ADV_STATE_DEINITING:
+        break;
+    }
+
+    if (previous == BLE_ADV_STATE_RETRY_WAIT &&
+        fsm->state != BLE_ADV_STATE_RETRY_WAIT) {
+        actions |= BLE_ADV_ACTION_CANCEL_RETRY_TIMER;
+    }
+
+    return actions;
 }

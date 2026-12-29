@@ -282,13 +282,22 @@ void wifi_check_inactivity_timeout(void) {
 
 ### 6. Optimize Bluetooth Power Consumption 🔋 MEDIUM PRIORITY
 
-**Status:** Basic modem sleep enabled
+**Status:** Implemented (issue #63): battery long-idle BLE shutdown and explicit event-driven recovery FSM
 **Expected Savings:** 5-15mA
 **Difficulty:** Medium
 
-**Implementation Location:** `components/ble/ble_gap.c`
+**Implementation Location:** `components/pwr_mgmt/ble_power_mgmt.c`, `components/ble/ble_recovery_policy.c`, `components/ble/ble_gap.c`
 
-**Changes Required:**
+**Implemented policy (issue #63):**
+- **USB-powered profiles:** BLE stays enabled at every idle level; advertising/connection parameters are applied per profile and idle never deinitializes BLE.
+- **Battery-powered profiles:** ACTIVE uses fast parameters, SHORT uses slow advertising/connection parameters, and LONG (30 s) calls `deinit_ble_device()` unconditionally to save power, even if `active_connections > 0`. Active BLE links may drop as an expected consequence of the idle power policy.
+- **Wake/activity:** re-initializes BLE and restarts connectable advertising.
+- **Recovery:** only unexpected disconnects/auth failures use bounded exponential backoff (first retry 250 ms, doubling to 30 s, attempt counter capped at 8 with continued 30 s retries) through a pure-C event-driven advertising FSM (`DISABLED/STOPPED/CONFIGURING/STARTING/ADVERTISING/RETRY_WAIT/STOPPING_FOR_RESTART/DEINITING`) and sequencer. Retry and deferred controller-action timers are separate; at most one controller operation is pending/in flight, and a synchronous API failure after `CONNECTED` uses the current rebound generation token. Idle-driven deinit cancels pending retries/actions and is never classified as an unexpected disconnect; deinit/user-disabled BLE never restarts advertising until re-init.
+- **Generation tokens:** 64-bit monotonic tokens seeded across deinit/wake/reinit (never reset to 0/1) and wraparound skips 0, preventing late callbacks from matching a reused token.
+- **Teardown safety:** `deinit_ble_device()` and failed-init cleanup share a reverse-order teardown helper that preserves/returns the first real error. Bluedroid/controller teardown is status-confirmed (`UNINITIALIZED`/`IDLE`), invalid-state alone does not clear retry state, and controller teardown is skipped while the host remains initialized. `ble_is_sleep_safe()` is true only at boot (never initialized) or after a clean teardown: a successful init (including re-init) leaves it false and requires a later clean deinit; failed init runs cleanup and stays unsafe if cleanup reports errors. A subsequent `deinit_ble_device()` can clean partial-init state even though BLE was never ready. Partial teardown failures are not logged as disabled and light sleep stays blocked until cleanup completes cleanly.
+- **Report Target:** remains manual; power and disconnect paths never change it and do not add automatic USB fallback.
+
+**Original plan notes:**
 1. Increase connection interval during idle
 2. Reduce advertising frequency after pairing
 3. Disable BLE when USB is connected (optional)

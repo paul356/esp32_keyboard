@@ -268,8 +268,9 @@ static void pwr_mgmt_event_handler(void* event_handler_arg, esp_event_base_t eve
         last_processed_state = current_state;
     }
 
-    // When last state is the long idle state and power is from battery, we will enter light sleep.
-    if (last_processed_state == IDLE_STATE_LONG && last_usb_powered_state == false && is_ble_ready() == false && led_ctrl_rmt_enabled() == false)
+    // Battery long idle may enter light sleep only after BLE is fully torn down
+    // (or was never initialized); partial deinit keeps ble_is_sleep_safe() false.
+    if (last_processed_state == IDLE_STATE_LONG && last_usb_powered_state == false && ble_is_sleep_safe() && led_ctrl_rmt_enabled() == false)
     {
         ESP_LOGI(TAG, "Entering light sleep with GPIO wakeup...");
 

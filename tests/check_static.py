@@ -790,7 +790,7 @@ def check_mouse_invariants(root, errors):
                     errors.append(f"ble_device.c: mouse send missing {needed}")
         _require_call_order(
             "ble_device.c", ble_device_code, "deinit_ble_device",
-            ["ble_hid_begin_deinit", "keyboard_mouse_release_locked", "esp_hidd_dev_deinit"],
+            ["ble_hid_begin_deinit", "keyboard_mouse_release_locked", "ble_teardown_stack_locked"],
             errors,
         )
         if "keyboard_mouse_reset();" in ble_device_code:
@@ -1256,6 +1256,430 @@ def check_password_backup_invariants(root, errors):
         if "const pm_entry_t **" not in ph:
             errors.append("password_picker_policy.h: confirm must return the selected entry")
 
+def check_ble_power_and_fsm_invariants(root, errors):
+    policy_h = root / "components" / "ble" / "include" / "ble_recovery_policy.h"
+    policy_c = root / "components" / "ble" / "ble_recovery_policy.c"
+    seq_h = root / "components" / "ble" / "include" / "ble_adv_sequencer.h"
+    seq_c = root / "components" / "ble" / "ble_adv_sequencer.c"
+    gap_path = root / "components" / "ble" / "ble_gap.c"
+    pwr_path = root / "components" / "pwr_mgmt" / "ble_power_mgmt.c"
+    idle_path = root / "components" / "pwr_mgmt" / "idle_detection.c"
+    device_path = root / "components" / "ble" / "ble_device.c"
+    hal_h = root / "components" / "ble" / "include" / "hal_ble.h"
+
+    all_paths = (policy_h, policy_c, seq_h, seq_c, gap_path, pwr_path,
+                 idle_path, device_path, hal_h)
+    for path in all_paths:
+        if not path.is_file():
+            errors.append(f"missing {path}")
+    if not all(path.is_file() for path in all_paths):
+        return
+
+    policy_c_raw = policy_c.read_text(encoding="utf-8")
+    policy_h_raw = policy_h.read_text(encoding="utf-8")
+    seq_c_raw = seq_c.read_text(encoding="utf-8")
+    seq_h_raw = seq_h.read_text(encoding="utf-8")
+    policy_c_code = strip_c(policy_c_raw)
+    policy_h_code = strip_c(policy_h_raw)
+    seq_c_code = strip_c(seq_c_raw)
+    seq_h_code = strip_c(seq_h_raw)
+    gap_code = strip_c(gap_path.read_text(encoding="utf-8"))
+    pwr_raw = pwr_path.read_text(encoding="utf-8")
+    pwr_code = strip_c(pwr_raw)
+    idle_code = strip_c(idle_path.read_text(encoding="utf-8"))
+    device_raw = device_path.read_text(encoding="utf-8")
+    device_code = strip_c(device_raw)
+    hal_code = strip_c(hal_h.read_text(encoding="utf-8"))
+
+    # Pure C policy/FSM and sequencer must not depend on ESP-IDF or firmware headers.
+    for label, raw in (("ble_recovery_policy.c", policy_c_raw),
+                       ("ble_recovery_policy.h", policy_h_raw),
+                       ("ble_adv_sequencer.c", seq_c_raw),
+                       ("ble_adv_sequencer.h", seq_h_raw)):
+        for inc in re.findall(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', raw, re.M):
+            if re.search(r"^(?:esp_|freertos/|hal_|ble_gap|soc/|rom/)", inc) or inc in (
+                "hal_ble.h", "ble_gap.h"
+            ):
+                errors.append(f"{label}: pure-C policy must not include firmware header {inc}")
+
+    eval_body = _c_function_body(policy_c_code, "ble_power_policy_evaluate")
+    if eval_body is None:
+        errors.append("ble_recovery_policy.c: missing ble_power_policy_evaluate")
+    else:
+        if re.search(r"\b(?:connections_known|active_connections|keep_alive_for_connections)\b", eval_body):
+            errors.append("ble_power_policy_evaluate: connection count must not gate power decisions")
+        disable_match = re.search(r"plan->disable_ble\s*=\s*true\s*;", eval_body)
+        if disable_match is None:
+            errors.append("ble_power_policy_evaluate: missing unconditional disable_ble plan")
+        else:
+            tail = eval_body[disable_match.start():]
+            if re.search(r"apply_adv_speed|apply_conn_params|keep_alive", tail):
+                errors.append("ble_power_policy_evaluate: disabling path must not apply keepalive/params")
+
+    if "ble_adv_fsm_dispatch" not in policy_c_code:
+        errors.append("ble_recovery_policy.c: missing explicit FSM dispatch")
+    if "BLE_ADV_STATE_RETRY_WAIT" not in policy_c_code:
+        errors.append("ble_recovery_policy.c: missing explicit recovery FSM states")
+    if "ble_adv_recovery_state_t" in policy_h_code:
+        errors.append("ble_recovery_policy.h: legacy flag-based recovery state must be removed")
+
+    # Monotonic 64-bit generation tokens: seeded init, skip-zero wrap, no ++ resets.
+    if not re.search(r"uint64_t\s+generation\s*;", policy_h_code):
+        errors.append("ble_recovery_policy.h: generation token must be uint64_t")
+    if not re.search(r"uint64_t\s+token\s*;", policy_h_code):
+        errors.append("ble_recovery_policy.h: event token must be uint64_t")
+    if "ble_adv_fsm_init_seeded" not in policy_h_code or "ble_adv_fsm_init_seeded" not in policy_c_code:
+        errors.append("ble_recovery_policy: missing seeded monotonic init")
+    next_gen_body = _c_function_body(policy_c_code, "ble_adv_next_generation")
+    if next_gen_body is None:
+        errors.append("ble_recovery_policy.c: missing ble_adv_next_generation")
+    else:
+        if "token++" not in next_gen_body or "== 0" not in next_gen_body or "= 1" not in next_gen_body:
+            errors.append("ble_adv_next_generation: wrap must skip 0")
+    if re.search(r"generation\s*\+\+", policy_c_code):
+        errors.append("ble_recovery_policy.c: generation increments must use ble_adv_next_generation")
+    seeded_body = _c_function_body(policy_c_code, "ble_adv_fsm_init_seeded")
+    if seeded_body is None or "generation_seed" not in seeded_body:
+        errors.append("ble_recovery_policy.c: seeded init must preserve the generation seed")
+
+    # Pure-C sequencer owns single-op admission, deferred claims and rebind-aware sync failure.
+    for symbol in ("ble_adv_seq_init", "ble_adv_seq_event", "ble_adv_seq_retry_expired",
+                   "ble_adv_seq_take_deferred_op", "ble_adv_seq_sync_fail",
+                   "ble_adv_seq_async_done"):
+        if symbol not in seq_h_code or symbol not in seq_c_code:
+            errors.append(f"ble_adv_sequencer: missing {symbol}")
+    for field in ("deferred_pending", "active_op", "active_op_token", "active_op_id", "next_op_id"):
+        if field not in seq_h_code:
+            errors.append(f"ble_adv_sequencer.h: missing sequencer field {field}")
+    take_body = _c_function_body(seq_c_code, "ble_adv_seq_take_deferred_op")
+    if take_body is None:
+        errors.append("ble_adv_sequencer.c: missing take_deferred_op")
+    else:
+        if "seq->active_op != BLE_ADV_OP_NONE" not in take_body:
+            errors.append("ble_adv_seq_take_deferred_op: must reject a second in-flight op")
+        if "seq->deferred_pending = false" not in take_body or "seq->active_op_id" not in take_body:
+            errors.append("ble_adv_seq_take_deferred_op: must atomically clear pending and record op id")
+    sync_body = _c_function_body(seq_c_code, "ble_adv_seq_sync_fail")
+    if sync_body is None:
+        errors.append("ble_adv_sequencer.c: missing sync_fail")
+    else:
+        if "seq->active_op_id != op_id" not in sync_body:
+            errors.append("ble_adv_seq_sync_fail: must verify launch op identity")
+        if ".token = seq->fsm.generation" not in sync_body:
+            errors.append("ble_adv_seq_sync_fail: must dispatch with current rebound generation")
+    retry_seq_body = _c_function_body(seq_c_code, "ble_adv_seq_retry_expired")
+    if retry_seq_body is None or "BLE_ADV_STATE_RETRY_WAIT" not in retry_seq_body:
+        errors.append("ble_adv_seq_retry_expired: retry expiry must be limited to RETRY_WAIT")
+    async_body = _c_function_body(seq_c_code, "ble_adv_seq_async_done")
+    if async_body is None or "seq->active_op != op" not in async_body or "seq->active_op_token != seq->fsm.generation" not in async_body:
+        errors.append("ble_adv_seq_async_done: stale/rebound op tokens must be validated")
+
+    apply_body = _c_function_body(pwr_code, "apply_ble_profile")
+    if apply_body is None:
+        errors.append("ble_power_mgmt.c: missing apply_ble_profile")
+    else:
+        if re.search(r"\b(?:ble_get_connection_count|connections_known|active_connections|keep_alive_for_connections)\b", apply_body):
+            errors.append("ble_power_mgmt.c: no active-connection query/keepalive branch allowed")
+        disable_match = re.search(
+            r"plan\.disable_ble[\s\S]*?deinit_ble_device\s*\(\s*\)\s*;[\s\S]*?return\s*;",
+            apply_body,
+        )
+        if disable_match is None:
+            errors.append("ble_power_mgmt.c: deinit must be unconditional and return before param updates")
+        elif re.search(r"\bble_set_adv_speed\b|\bble_update_conn_params\b", disable_match.group(0)):
+            errors.append("ble_power_mgmt.c: must not update adv/conn params after deinit")
+    if "BLE deinit failed" not in pwr_raw or "sleep blocked" not in pwr_raw:
+        errors.append("ble_power_mgmt.c: failed deinit must not be logged as disabled/sleep-safe")
+    for table_name, expected_enabled in (("usb_profiles", "true"), ("battery_profiles", "false")):
+        block_match = re.search(r"\b" + table_name + r"\s*\[\s*\]\s*=\s*\{([\s\S]*?)\};", pwr_code)
+        if not block_match:
+            errors.append(f"ble_power_mgmt.c: missing {table_name} initializer")
+        else:
+            long_match = re.search(r"\[\s*IDLE_STATE_LONG\s*\]\s*=\s*\{([^}]*)\}", block_match.group(1))
+            if not long_match or not re.search(r"\.ble_enabled\s*=\s*" + expected_enabled + r"\b", long_match.group(1)):
+                errors.append(f"ble_power_mgmt.c: {table_name} IDLE_STATE_LONG ble_enabled must be {expected_enabled}")
+
+    # Deinit error aggregation, partial-init cleanup and sleep-safety tracking.
+    if "bool ble_is_sleep_safe(void)" not in hal_code:
+        errors.append("hal_ble.h: missing ble_is_sleep_safe helper declaration")
+    sleep_safe_body = _c_function_body(device_code, "ble_is_sleep_safe")
+    if sleep_safe_body is None or "s_ble_teardown_safe" not in sleep_safe_body:
+        errors.append("ble_device.c: missing sleep-safe helper implementation")
+    error_helper_body = _c_function_body(device_code, "ble_teardown_record_error")
+    if error_helper_body is None or "first_error == ESP_OK" not in error_helper_body:
+        errors.append("ble_device.c: teardown error aggregation must preserve the first error")
+
+    begin_deinit_body = _c_function_body(device_code, "ble_hid_begin_deinit")
+    if begin_deinit_body is None or "!ble_ready && !s_ble_partial_init" not in begin_deinit_body:
+        errors.append("ble_hid_begin_deinit: must accept partial-init cleanup even when ble_ready is false")
+    elif "s_ble_partial_init = true;" not in begin_deinit_body:
+        errors.append("ble_hid_begin_deinit: must mark cleanup in progress as partial-init")
+
+    teardown_body = _c_function_body(device_code, "ble_teardown_stack_locked")
+    if teardown_body is None:
+        errors.append("ble_device.c: missing shared ble_teardown_stack_locked helper")
+    else:
+        stage_order = (
+            "ble_gap_recovery_deinit",
+            "esp_ble_gap_stop_advertising",
+            "esp_hidd_dev_deinit",
+            "esp_bluedroid_disable",
+            "esp_bluedroid_deinit",
+            "esp_bt_controller_disable",
+            "esp_bt_controller_deinit",
+        )
+        positions = []
+        for stage in stage_order:
+            pos = teardown_body.find(stage)
+            if pos < 0:
+                errors.append(f"ble_teardown_stack_locked: missing teardown stage {stage}")
+            positions.append(pos)
+        if all(pos >= 0 for pos in positions) and positions != sorted(positions):
+            errors.append("ble_teardown_stack_locked: teardown stages must run in reverse init order")
+        if teardown_body.count("ble_teardown_record_error(first_error, ret)") < 6:
+            errors.append("ble_teardown_stack_locked: every teardown stage must preserve its error")
+        if "static bool s_ble_partial_init = false;" not in device_code:
+            errors.append("ble_device.c: partial-init tracking must default false")
+        if "#include \"esp_bt.h\"" not in device_raw or "#include \"esp_bt_main.h\"" not in device_raw:
+            errors.append("ble_device.c: teardown must include esp_bt.h and esp_bt_main.h for status queries")
+
+        teardown_blocks = _find_if_blocks(teardown_body)
+
+        def _guarded_clears(assignment, guard_regex, label):
+            total = teardown_body.count(assignment)
+            if total == 0:
+                errors.append(f"ble_teardown_stack_locked: missing {assignment}")
+                return
+            guarded = 0
+            for block in teardown_blocks:
+                if re.search(guard_regex, block["cond"]) and assignment in block["then_body"]:
+                    guarded += block["then_body"].count(assignment)
+            if guarded != total:
+                errors.append(
+                    f"ble_teardown_stack_locked: {label} clear must be guarded by status confirmation"
+                )
+
+        _guarded_clears(
+            "s_ble_bluedroid_inited = false;",
+            r"==\s*ESP_BLUEDROID_STATUS_UNINITIALIZED\b",
+            "s_ble_bluedroid_inited",
+        )
+        _guarded_clears(
+            "s_ble_controller_inited = false;",
+            r"==\s*ESP_BT_CONTROLLER_STATUS_IDLE\b",
+            "s_ble_controller_inited",
+        )
+
+        bluedroid_deinit_pos = teardown_body.find("esp_bluedroid_deinit()")
+        bluedroid_status_pos = teardown_body.find("esp_bluedroid_get_status()", bluedroid_deinit_pos)
+        if bluedroid_deinit_pos < 0 or bluedroid_status_pos < bluedroid_deinit_pos:
+            errors.append("ble_teardown_stack_locked: esp_bluedroid_deinit must be followed by status confirmation")
+        else:
+            has_post_clear = any(
+                re.search(r"==\s*ESP_BLUEDROID_STATUS_UNINITIALIZED\b", b["cond"])
+                and "s_ble_bluedroid_inited = false;" in b["then_body"]
+                and b["then_start"] > bluedroid_deinit_pos
+                for b in teardown_blocks
+            )
+            if not has_post_clear:
+                errors.append("ble_teardown_stack_locked: Bluedroid clear after deinit must require UNINITIALIZED status")
+        controller_deinit_pos = teardown_body.find("esp_bt_controller_deinit()")
+        controller_status_pos = teardown_body.find("esp_bt_controller_get_status()", controller_deinit_pos)
+        if controller_deinit_pos < 0 or controller_status_pos < controller_deinit_pos:
+            errors.append("ble_teardown_stack_locked: esp_bt_controller_deinit must be followed by status confirmation")
+        else:
+            has_post_clear = any(
+                re.search(r"==\s*ESP_BT_CONTROLLER_STATUS_IDLE\b", b["cond"])
+                and "s_ble_controller_inited = false;" in b["then_body"]
+                and b["then_start"] > controller_deinit_pos
+                for b in teardown_blocks
+            )
+            if not has_post_clear:
+                errors.append("ble_teardown_stack_locked: controller clear after deinit must require IDLE status")
+        if "ret == ESP_OK || ret == ESP_ERR_INVALID_STATE" in teardown_body:
+            errors.append("ble_teardown_stack_locked: invalid-state must not be blanket success for deinit stages")
+        hid_deinit_pos = teardown_body.find("esp_hidd_dev_deinit(hid_dev)")
+        if hid_deinit_pos < 0 or "if (ret == ESP_OK)" not in teardown_body[hid_deinit_pos : hid_deinit_pos + 220]:
+            errors.append("ble_teardown_stack_locked: hid_dev must clear only on confirmed ESP_OK release")
+
+        controller_region = [
+            b for b in teardown_blocks
+            if "!s_ble_bluedroid_inited" in b["cond"] and "esp_bt_controller_deinit()" in b["then_body"]
+        ]
+        if not controller_region:
+            errors.append("ble_teardown_stack_locked: controller teardown must be gated on Bluedroid release")
+        else:
+            start_c, end_c = controller_region[0]["then_start"], controller_region[0]["then_end"]
+            for call in re.finditer(r"esp_bt_controller_(?:disable|deinit)\s*\(", teardown_body):
+                if not (start_c <= call.start() < end_c):
+                    errors.append("ble_teardown_stack_locked: controller teardown must not run while Bluedroid flag is set")
+                    break
+            else_body = controller_region[0].get("else_body") or ""
+            if "ESP_LOGW(TAG," not in else_body or "first_error = ESP_ERR_INVALID_STATE" not in else_body:
+                errors.append(
+                    "ble_teardown_stack_locked: Bluedroid-held path must skip/log controller teardown and record error"
+                )
+
+        safe_true_blocks = [
+            b for b in teardown_blocks
+            if "s_ble_teardown_safe = true;" in b["then_body"]
+        ]
+        if len(safe_true_blocks) != 1 or teardown_body.count("s_ble_teardown_safe = true;") != 1:
+            errors.append("ble_teardown_stack_locked: sleep-safe true must occur only once")
+        else:
+            safe_block = safe_true_blocks[0]
+            if not re.search(r"first_error\s*==\s*ESP_OK", safe_block["cond"]):
+                errors.append("ble_teardown_stack_locked: sleep-safe true must require first_error == ESP_OK")
+            if "s_ble_partial_init = false;" not in safe_block["then_body"]:
+                errors.append("ble_teardown_stack_locked: clean teardown must clear partial-init tracking")
+            else_body = safe_block.get("else_body") or ""
+            if "s_ble_teardown_safe = false;" not in else_body or "s_ble_partial_init = true;" not in else_body:
+                errors.append("ble_teardown_stack_locked: errors must retain partial metadata and unsafe state")
+        if "s_ble_teardown_safe = (first_error == ESP_OK);" in teardown_body:
+            errors.append("ble_teardown_stack_locked: static check expects explicit clean/error branches")
+
+    deinit_body = _c_function_body(device_code, "deinit_ble_device")
+    if deinit_body is None:
+        errors.append("ble_device.c: missing deinit_ble_device")
+    else:
+        if "ble_teardown_stack_locked()" not in deinit_body:
+            errors.append("deinit_ble_device: must use shared teardown helper")
+        if "return first_error;" not in deinit_body:
+            errors.append("deinit_ble_device: must return the aggregated first error")
+        if "return ret;" in deinit_body:
+            errors.append("deinit_ble_device: final return must not overwrite earlier errors")
+        if "s_ble_teardown_safe = false;" not in deinit_body or "s_ble_partial_init = true;" not in deinit_body:
+            errors.append("deinit_ble_device: lock failure must stay unsafe and partial for retry")
+
+    init_body = _c_function_body(device_code, "init_ble_device")
+    if init_body is None:
+        errors.append("ble_device.c: missing init_ble_device")
+    else:
+        lock_match = re.search(r"if\s*\(\s*!\s*ble_hid_lock\s*\(\s*\)\s*\)", init_body)
+        unsafe_match = re.search(r"s_ble_teardown_safe\s*=\s*false\s*;", init_body)
+        resource_match = re.search(
+            r"\b(?:init_bt_controller|esp_ble_gap_register_callback|esp_ble_gatts_register_callback|"
+            r"esp_hidd_dev_init|layout_service_init|ble_events_init|ble_gap_set_sec_params|"
+            r"ble_gap_recovery_init)\s*\(",
+            init_body,
+        )
+        if lock_match is None or unsafe_match is None or resource_match is None:
+            errors.append("init_ble_device: missing lock/unsafe-mark/resource-acquisition ordering")
+        elif not (lock_match.end() < unsafe_match.start() < resource_match.start()):
+            errors.append(
+                "init_ble_device: s_ble_teardown_safe=false must occur after lock acquisition "
+                "and before the first resource-acquiring init call"
+            )
+        if re.search(r"s_ble_teardown_safe\s*=\s*true\s*;", init_body):
+            errors.append("init_ble_device: successful init must not mark sleep-safe")
+        if "s_ble_partial_init = true;" not in init_body:
+            errors.append("init_ble_device: must mark partial-init before resource acquisition")
+        if "ble_teardown_stack_locked()" not in init_body:
+            errors.append("init_ble_device: early failure paths must invoke shared cleanup helper")
+        if "s_ble_partial_init = false;" not in init_body:
+            errors.append("init_ble_device: successful init must clear partial-init tracking")
+        if "goto fail" not in init_body:
+            errors.append("init_ble_device: early failures must converge on cleanup path")
+
+    init_ctrl_body = _c_function_body(device_code, "init_bt_controller")
+    if init_ctrl_body is None:
+        errors.append("ble_device.c: missing init_bt_controller")
+    else:
+        ctrl_init_pos = init_ctrl_body.find("esp_bt_controller_init")
+        ctrl_flag_pos = init_ctrl_body.find("s_ble_controller_inited = true;")
+        blue_init_pos = init_ctrl_body.find("esp_bluedroid_init_with_cfg")
+        blue_flag_pos = init_ctrl_body.find("s_ble_bluedroid_inited = true;")
+        if ctrl_init_pos < 0 or ctrl_flag_pos < ctrl_init_pos:
+            errors.append("init_bt_controller: controller-inited flag must be set after init succeeds")
+        if blue_init_pos < 0 or blue_flag_pos < blue_init_pos:
+            errors.append("init_bt_controller: bluedroid-inited flag must be set after init succeeds")
+    if "static volatile bool s_ble_teardown_safe = true;" not in device_code:
+        errors.append("ble_device.c: boot state must default teardown-safety safe")
+    if "static bool s_ble_partial_init = false;" not in device_code:
+        errors.append("ble_device.c: partial-init tracking must default false")
+    if "ble_is_sleep_safe()" not in idle_code:
+        errors.append("idle_detection.c: light-sleep gate must use ble_is_sleep_safe()")
+    if re.search(r"is_ble_ready\s*\(\s*\)\s*==\s*false|!\s*is_ble_ready\s*\(\s*\)", idle_code):
+        errors.append("idle_detection.c: must not treat !is_ble_ready() alone as sleep-safe")
+
+    legacy_flags = (
+        "s_config_in_flight", "s_start_api_pending", "s_start_in_flight",
+        "s_stop_restart", "s_stop_in_flight", "s_config_generation",
+        "s_start_generation", "s_adv_timer", "s_adv_op_token", "s_timer_token",
+    )
+    for flag in legacy_flags:
+        if re.search(r"\b" + flag + r"\b", gap_code):
+            errors.append(f"ble_gap.c: legacy flag/timer {flag} must be removed")
+    for required in ("ble_adv_sequencer_t", "ble_adv_seq_event", "ble_adv_seq_async_done",
+                     "ble_adv_seq_take_deferred_op", "ble_adv_seq_sync_fail",
+                     "ble_adv_seq_retry_expired", "ble_adv_seq_deferred_pending"):
+        if required not in gap_code:
+            errors.append(f"ble_gap.c: advertising lifecycle must route through sequencer ({required})")
+    for evt in ("BLE_ADV_EVT_INIT", "BLE_ADV_EVT_DEINIT", "BLE_ADV_EVT_CONNECTED",
+                "BLE_ADV_EVT_UNEXPECTED_DISCONNECT", "BLE_ADV_EVT_USER_DISABLE",
+                "BLE_ADV_EVT_ADV_SPEED_CHANGED"):
+        if evt not in gap_code:
+            errors.append(f"ble_gap.c: missing FSM event {evt}")
+    for op in ("BLE_ADV_OP_CONFIG", "BLE_ADV_OP_START", "BLE_ADV_OP_STOP"):
+        if op not in gap_code:
+            errors.append(f"ble_gap.c: missing sequencer op {op}")
+    for timer in ("s_retry_timer", "s_action_timer", "ble_adv_retry_timer_cb", "ble_adv_action_timer_cb"):
+        if timer not in gap_code:
+            errors.append(f"ble_gap.c: retry and action timers must be separate ({timer})")
+    retry_cb = _c_function_body(gap_code, "ble_adv_retry_timer_cb")
+    if retry_cb is None or "ble_adv_seq_retry_expired" not in retry_cb:
+        errors.append("ble_adv_retry_timer_cb: retry timer callback must expire through sequencer")
+    action_cb = _c_function_body(gap_code, "ble_adv_action_timer_cb")
+    if action_cb is None:
+        errors.append("ble_gap.c: missing ble_adv_action_timer_cb")
+    else:
+        if "ble_adv_seq_take_deferred_op" not in action_cb:
+            errors.append("ble_adv_action_timer_cb: must atomically claim one deferred operation")
+        if "ble_adv_seq_sync_fail(&s_adv_seq, op, op_id" not in action_cb:
+            errors.append("ble_adv_action_timer_cb: sync failure must use launch op_id/current token")
+    if "BLE_ADV_ACTION_ARM_RETRY_TIMER" not in gap_code:
+        errors.append("ble_gap.c: must handle ARM_RETRY_TIMER action")
+    for func, evt in (("ble_gap_recovery_init", "BLE_ADV_EVT_INIT"),
+                      ("ble_gap_recovery_deinit", "BLE_ADV_EVT_DEINIT"),
+                      ("ble_gap_notify_connected", "BLE_ADV_EVT_CONNECTED"),
+                      ("ble_gap_adv_to_any", "BLE_ADV_EVT_ADV_SPEED_CHANGED")):
+        body = _c_function_body(gap_code, func)
+        if body is None or evt not in body:
+            errors.append(f"ble_gap.c: {func} must dispatch {evt}")
+    init_body = _c_function_body(gap_code, "ble_gap_recovery_init")
+    if init_body is None or "ble_adv_seq_init(&s_adv_seq, s_adv_generation_seed)" not in init_body:
+        errors.append("ble_gap_recovery_init: must seed sequencer from persistent generation seed")
+    elif "ble_adv_retry_timer_cb" not in init_body or "ble_adv_action_timer_cb" not in init_body:
+        errors.append("ble_gap_recovery_init: must create separate retry and action timers")
+    gap_deinit_body = _c_function_body(gap_code, "ble_gap_recovery_deinit")
+    if gap_deinit_body is None or "ble_adv_delete_timer(retry_timer" not in gap_deinit_body or \
+            "ble_adv_delete_timer(action_timer" not in gap_deinit_body:
+        errors.append("ble_gap_recovery_deinit: must delete both retry and action timers")
+    if "s_adv_generation_seed = s_adv_seq.fsm.generation" not in gap_code:
+        errors.append("ble_gap.c: must preserve last generation seed across init/deinit")
+    if re.search(r"s_adv_generation_seed\s*=\s*[01]u?\s*;", gap_code):
+        errors.append("ble_gap.c: generation seed must not reset to 0/1 on wake/reinit")
+    reqbody = _c_function_body(gap_code, "ble_gap_request_adv_recovery")
+    if reqbody is None or "BLE_ADV_EVT_UNEXPECTED_DISCONNECT" not in reqbody or "BLE_ADV_EVT_USER_DISABLE" not in reqbody:
+        errors.append("ble_gap.c: disconnect recovery must dispatch UNEXPECTED_DISCONNECT/USER_DISABLE")
+
+    # Power/disconnect/recovery paths must never change the Report Target.
+    for path in (policy_h, policy_c, seq_h, seq_c, gap_path, pwr_path, idle_path, device_path):
+        code = strip_c(path.read_text(encoding="utf-8"))
+        if re.search(r"\b(?:update_report_target|update_ble_report_target_conn)\b", code):
+            errors.append(f"{path.name}: power/disconnect/recovery path must not change Report Target")
+        if re.search(r"\bfunction_state\.report_target\b|\breport_target\.target\b|\bTARGET_(?:USB|BLE|BROADCAST)\b", code):
+            errors.append(f"{path.name}: power/disconnect/recovery path must not auto-switch Report Target")
+
+    makefile_path = root / "tests" / "Makefile"
+    makefile_text = makefile_path.read_text(encoding="utf-8") if makefile_path.is_file() else ""
+    for target in ("test_ble_adv_fsm", "test_ble_adv_sequencer"):
+        if target not in makefile_text:
+            errors.append(f"tests/Makefile: missing {target} target")
+        if f"./{target}" not in makefile_text:
+            errors.append(f"tests/Makefile: {target} must run in test target")
+
+
 def main():
     root = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
         pathlib.Path(__file__).resolve().parent.parent
@@ -1299,6 +1723,7 @@ def main():
     check_boot_gate_wiring(root, errors)
     check_mouse_invariants(root, errors)
     check_password_backup_invariants(root, errors)
+    check_ble_power_and_fsm_invariants(root, errors)
 
     if errors:
         for error in errors:
@@ -1310,7 +1735,8 @@ def main():
         "GAP/GATTS callback registration and advertising start call sites are unique; "
         "USB boot gating and deferred-init wiring invariants hold; "
         "mouse report ID/descriptor and mouse-path routing invariants hold; "
-        "encrypted vault backup/admin GATT, name-key and read-only invariants hold"
+        "encrypted vault backup/admin GATT, name-key and read-only invariants hold; "
+        "BLE battery-idle deinit, pure-C FSM/sequencer, monotonic tokens, teardown sleep-safety and Report Target isolation invariants hold"
     )
     return 0
 

@@ -31,10 +31,18 @@ extern "C" {
 
 esp_err_t ble_gap_set_sec_params(void);
 void ble_gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param);
+/* Start connectable advertising (or request a speed change) through the FSM. */
 esp_err_t ble_gap_adv_to_any(const char* adv_name, bool slow);
+/*
+ * Initialize/deinitialize the pure-C advertising FSM/sequencer adapter.
+ * Generation tokens are seeded monotonically across wake/reinit; deinit
+ * cancels retry and deferred-action timers and drains any in-flight API call.
+ */
 esp_err_t ble_gap_recovery_init(void);
 void ble_gap_recovery_deinit(void);
+/* Connection established: cancel retries, rebind pending op token, restart advertising. */
 void ble_gap_notify_connected(void);
+/* Unexpected disconnect/auth failure: bounded retry (never for idle shutdown). */
 void ble_gap_request_adv_recovery(void);
 esp_err_t ble_gap_update_conn_params_for_addr(esp_bd_addr_t bda, bool fast);
 esp_err_t ble_clear_all_bonds(void);
