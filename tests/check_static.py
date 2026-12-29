@@ -1680,6 +1680,261 @@ def check_ble_power_and_fsm_invariants(root, errors):
             errors.append(f"tests/Makefile: {target} must run in test target")
 
 
+def check_menu_timeout_invariants(root, errors):
+    menu_path = root / "components" / "display" / "menu_state_machine.c"
+    gui_path = root / "components" / "display" / "keyboard_gui.c"
+    pw_path = root / "components" / "display" / "keyboard_gui_passwords.c"
+    picker_path = root / "components" / "display" / "keyboard_gui_password_picker.c"
+    for label, path in (
+        ("menu_state_machine.c", menu_path),
+        ("keyboard_gui.c", gui_path),
+        ("keyboard_gui_passwords.c", pw_path),
+        ("keyboard_gui_password_picker.c", picker_path),
+    ):
+        if not path.is_file():
+            errors.append(f"missing display source {path.name}")
+            return
+
+    menu_code = strip_c(menu_path.read_text(encoding="utf-8"))
+    gui_code = strip_c(gui_path.read_text(encoding="utf-8"))
+    pw_code = strip_c(pw_path.read_text(encoding="utf-8"))
+    picker_code = strip_c(picker_path.read_text(encoding="utf-8"))
+
+    if not re.search(r"\btimeout_ms\s*=\s*5000\b", menu_code):
+        errors.append("menu_state_machine.c: menu timeout must remain 5000 ms")
+
+    event_body = _c_function_body(menu_code, "menu_state_process_event")
+    if event_body is None:
+        errors.append("menu_state_machine.c: missing menu_state_process_event")
+    else:
+        reset_re = re.compile(
+            r"last_activity_time\s*=\s*esp_timer_get_time\s*\(\s*\)\s*/\s*1000"
+        )
+        resets = list(reset_re.finditer(event_body))
+        if len(resets) != 1:
+            errors.append(
+                "menu_state_machine.c: menu_state_process_event must centrally "
+                "reset last_activity_time once at event start"
+            )
+        else:
+            reset_pos = resets[0].start()
+            first_branch = min(
+                (pos for pos in (
+                    event_body.find("if ("),
+                    event_body.find("switch ("),
+                    event_body.find("return "),
+                ) if pos >= 0),
+                default=len(event_body),
+            )
+            if reset_pos > first_branch:
+                errors.append(
+                    "menu_state_machine.c: central event activity reset must be "
+                    "at the start of menu_state_process_event"
+                )
+        completion_pos = event_body.rfind("menu_state_touch_activity")
+        switch_pos = event_body.find("switch")
+        if completion_pos < 0 or switch_pos < 0 or completion_pos < switch_pos:
+            errors.append(
+                "menu_state_machine.c: menu_state_process_event must refresh "
+                "activity after the event handler/action completes"
+            )
+
+    nav_body = _c_function_body(menu_code, "menu_navigate_to")
+    if nav_body is None:
+        errors.append("menu_state_machine.c: missing menu_navigate_to")
+    else:
+        post_pos = nav_body.find("post_gui_func")
+        target_pos = nav_body.find("s_menu_context.current_menu = target")
+        prepare_pos = nav_body.find("prepare_gui_func(target)")
+        active_pos = nav_body.find("s_menu_context.menu_active =")
+        touch_pos = nav_body.rfind("menu_state_touch_activity")
+        positions = [post_pos, target_pos, prepare_pos, active_pos, touch_pos]
+        if min(positions) < 0 or positions != sorted(positions):
+            errors.append(
+                "menu_state_machine.c: menu_navigate_to must refresh activity "
+                "after post, target assignment, prepare_gui_func and menu_active"
+            )
+
+    for func_name in ("menu_focus_next_child", "menu_focus_prev_child"):
+        focus_body = _c_function_body(menu_code, func_name)
+        if focus_body is None:
+            errors.append(f"menu_state_machine.c: missing {func_name}")
+            continue
+        prepare_pos = focus_body.find("prepare_gui_func")
+        touch_pos = focus_body.rfind("menu_state_touch_activity")
+        if prepare_pos < 0 or touch_pos < prepare_pos:
+            errors.append(
+                f"menu_state_machine.c: {func_name} must refresh activity after prepare/render"
+            )
+
+    suspend_body = _c_function_body(menu_code, "menu_state_suspend_timeout")
+    resume_body = _c_function_body(menu_code, "menu_state_resume_timeout")
+    timeout_body = _c_function_body(menu_code, "menu_state_update_timeout")
+    if suspend_body is None or not re.search(r"timeout_suspended\s*=\s*true", suspend_body):
+        errors.append("menu_state_machine.c: menu_state_suspend_timeout must pause timeout")
+    if resume_body is None or not re.search(r"timeout_suspended\s*=\s*false", resume_body) or \
+            "menu_state_touch_activity" not in resume_body:
+        errors.append(
+            "menu_state_machine.c: menu_state_resume_timeout must clear pause and refresh activity"
+        )
+    if timeout_body is None or "timeout_suspended" not in timeout_body:
+        errors.append("menu_state_machine.c: menu_state_update_timeout must honor suspension")
+
+    rate_change_body = _c_function_body(menu_code, "menu_state_update_rate_changed")
+    if rate_change_body is None:
+        errors.append("menu_state_machine.c: missing menu_state_update_rate_changed")
+    else:
+        def compact(text):
+            return re.sub(r"\s+", "", text)
+
+        if "menu_state_touch_activity" in rate_change_body:
+            errors.append(
+                "menu_state_machine.c: unchanged update-rate transitions must not touch activity"
+            )
+        blocks = _find_if_blocks(rate_change_body)
+        zero_to_zero = [
+            block for block in blocks
+            if compact(block["cond"]) == "old_period_ms==0&&new_period_ms==0"
+        ]
+        suspend_blocks = [
+            block for block in blocks
+            if compact(block["cond"]) == "new_period_ms==0"
+            and _call_matches(block["then_body"], "menu_state_suspend_timeout")
+        ]
+        resume_blocks = [
+            block for block in blocks
+            if compact(block["cond"]) == "old_period_ms==0"
+            and _call_matches(block["then_body"], "menu_state_resume_timeout")
+        ]
+        if len(zero_to_zero) != 1 or "return" not in zero_to_zero[0]["then_body"]:
+            errors.append(
+                "menu_state_machine.c: update-rate 0->0 transition must return without changes"
+            )
+        if len(suspend_blocks) != 1 or \
+                len(_call_matches(rate_change_body, "menu_state_suspend_timeout")) != 1:
+            errors.append(
+                "menu_state_machine.c: update-rate nonzero->0 transition must suspend timeout"
+            )
+        if len(resume_blocks) != 1 or \
+                len(_call_matches(rate_change_body, "menu_state_resume_timeout")) != 1:
+            errors.append(
+                "menu_state_machine.c: update-rate 0->nonzero transition must resume timeout"
+            )
+
+    render_body = _c_function_body(pw_code, "password_gui_render")
+    if render_body is None:
+        errors.append("keyboard_gui_passwords.c: missing password_gui_render")
+    else:
+        label_pos = render_body.find("lv_label_set_text(gui->body_label")
+        touch_pos = render_body.rfind("menu_state_touch_activity")
+        if label_pos < 0 or touch_pos < label_pos:
+            errors.append(
+                "keyboard_gui_passwords.c: password_gui_render must refresh activity "
+                "after updating LVGL labels"
+            )
+    poll_body = _c_function_body(pw_code, "keyboard_gui_passwords_poll")
+    if poll_body is None or "menu_state_touch_activity" not in poll_body or \
+            "password_gui_render" not in poll_body:
+        errors.append(
+            "keyboard_gui_passwords.c: poll completion must keep touching activity before render"
+        )
+    if len(_call_matches(pw_code, "menu_state_touch_activity")) != 2:
+        errors.append(
+            "keyboard_gui_passwords.c: expected central render touch plus poll completion touch"
+        )
+    if "menu_state_set_timeout_ms" in pw_code or "menu_state_set_timeout_ms" in picker_code:
+        errors.append("password screens must not disable or extend the menu timeout")
+    if "menu_state_touch_activity" not in picker_code:
+        errors.append("keyboard_gui_password_picker.c: picker open must keep its activity touch")
+
+    typing_body = _c_function_body(pw_code, "keyboard_gui_passwords_is_typing")
+    if typing_body is None:
+        errors.append("keyboard_gui_passwords.c: missing keyboard_gui_passwords_is_typing")
+    gui_update_body = _c_function_body(gui_code, "keyboard_gui_update")
+    if gui_update_body is None:
+        errors.append("keyboard_gui.c: missing keyboard_gui_update")
+    else:
+        poll_pos = gui_update_body.find("keyboard_gui_passwords_poll")
+        typing_pos = gui_update_body.find("keyboard_gui_passwords_is_typing")
+        timeout_pos = gui_update_body.find("menu_state_update_timeout")
+        if min(poll_pos, typing_pos, timeout_pos) < 0 or \
+                not (poll_pos < typing_pos < timeout_pos):
+            errors.append(
+                "keyboard_gui.c: keyboard_gui_update must pause timeout while password typing"
+            )
+    rate_body = _c_function_body(gui_code, "keyboard_gui_set_update_rate")
+    if rate_body is None:
+        errors.append("keyboard_gui.c: missing keyboard_gui_set_update_rate")
+    else:
+        if _call_matches(gui_code, "menu_state_suspend_timeout") or \
+                _call_matches(gui_code, "menu_state_resume_timeout"):
+            errors.append(
+                "keyboard_gui.c: update-rate transitions must route through "
+                "menu_state_update_rate_changed"
+            )
+        stop_call = re.search(r"\besp_timer_stop\s*\(\s*s_update_timer\s*\)", rate_body)
+        old_period = re.search(
+            r"\bold_period_ms\s*=\s*s_current_update_period_ms\b", rate_body
+        )
+        start_call = re.search(
+            r"\besp_timer_start_periodic\s*\(\s*s_update_timer\s*,", rate_body
+        )
+        zero_update = re.search(r"\bs_current_update_period_ms\s*=\s*0\b", rate_body)
+        nonzero_update = re.search(
+            r"\bs_current_update_period_ms\s*=\s*period_ms\b", rate_body
+        )
+        zero_change = re.search(
+            r"\bmenu_state_update_rate_changed\s*\(\s*old_period_ms\s*,\s*0\s*\)",
+            rate_body,
+        )
+        nonzero_change = re.search(
+            r"\bmenu_state_update_rate_changed\s*\(\s*old_period_ms\s*,\s*period_ms\s*\)",
+            rate_body,
+        )
+        required = (
+            stop_call, old_period, start_call, zero_update, nonzero_update,
+            zero_change, nonzero_change,
+        )
+        if any(match is None for match in required):
+            errors.append(
+                "keyboard_gui.c: keyboard_gui_set_update_rate must capture old period "
+                "and call menu_state_update_rate_changed after timer transitions"
+            )
+        else:
+            if stop_call.start() >= old_period.start():
+                errors.append(
+                    "keyboard_gui.c: old update period must be captured after timer stop succeeds"
+                )
+            if not (stop_call.start() < zero_update.start() < zero_change.start()):
+                errors.append(
+                    "keyboard_gui.c: suspend transition must run after current period updates to 0"
+                )
+            if not (
+                old_period.start() < start_call.start() < nonzero_update.start()
+                < nonzero_change.start()
+            ):
+                errors.append(
+                    "keyboard_gui.c: resume/rate transition must run after timer restart "
+                    "and current period update"
+                )
+            stop_guard = re.search(
+                r"\bif\s*\([^)]*ret\s*!=\s*ESP_OK[^)]*\)\s*\{[^{}]*return\s+ret\s*;\s*\}",
+                rate_body[stop_call.end():old_period.start()],
+            )
+            if stop_guard is None:
+                errors.append(
+                    "keyboard_gui.c: update period must not change when timer stop fails"
+                )
+            start_guard = re.search(
+                r"\bif\s*\(\s*ret\s*!=\s*ESP_OK\s*\)\s*\{[^{}]*return\s+ret\s*;\s*\}",
+                rate_body[start_call.end():nonzero_update.start()],
+            )
+            if start_guard is None:
+                errors.append(
+                    "keyboard_gui.c: update period must not change when timer restart fails"
+                )
+
+
 def main():
     root = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
         pathlib.Path(__file__).resolve().parent.parent
@@ -1724,6 +1979,7 @@ def main():
     check_mouse_invariants(root, errors)
     check_password_backup_invariants(root, errors)
     check_ble_power_and_fsm_invariants(root, errors)
+    check_menu_timeout_invariants(root, errors)
 
     if errors:
         for error in errors:
@@ -1736,7 +1992,8 @@ def main():
         "USB boot gating and deferred-init wiring invariants hold; "
         "mouse report ID/descriptor and mouse-path routing invariants hold; "
         "encrypted vault backup/admin GATT, name-key and read-only invariants hold; "
-        "BLE battery-idle deinit, pure-C FSM/sequencer, monotonic tokens, teardown sleep-safety and Report Target isolation invariants hold"
+        "BLE battery-idle deinit, pure-C FSM/sequencer, monotonic tokens, teardown sleep-safety and Report Target isolation invariants hold; "
+        "menu timeout event/navigation/render refresh, update-rate transitions, typing pause and password timing invariants hold"
     )
     return 0
 

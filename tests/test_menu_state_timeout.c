@@ -58,6 +58,13 @@ void heap_caps_free(void *ptr)
 static int s_picker_prepare_calls;
 static int s_picker_post_calls;
 static int s_picker_input_calls;
+static int s_picker_action_calls;
+static uint32_t s_prepare_delay_ms;
+
+static void advance_ms(uint32_t ms)
+{
+    s_now_us += (int64_t)ms * 1000;
+}
 
 void ble_gap_set_passkey_callback(ble_passkey_callback callback, void *arg)
 {
@@ -79,6 +86,9 @@ esp_err_t keyboard_gui_passwords_prepare_picker(struct menu_item *self)
 {
     (void)self;
     s_picker_prepare_calls++;
+    if (s_prepare_delay_ms > 0) {
+        advance_ms(s_prepare_delay_ms);
+    }
     return ESP_OK;
 }
 
@@ -102,6 +112,7 @@ bool keyboard_gui_passwords_handle_input(void *user_ctx, input_event_e input_eve
 esp_err_t keyboard_gui_passwords_action(void *user_ctx)
 {
     (void)user_ctx;
+    s_picker_action_calls++;
     return ESP_OK;
 }
 
@@ -168,8 +179,16 @@ STUB_PREPARE(keyboard_gui_prepare_about)
 STUB_PREPARE(keyboard_gui_post_about)
 STUB_PREPARE(keyboard_gui_prepare_passwords_add)
 STUB_PREPARE(keyboard_gui_prepare_passwords_list)
-STUB_PREPARE(keyboard_gui_prepare_passwords_input)
 STUB_PREPARE(keyboard_gui_prepare_passwords_delete)
+
+esp_err_t keyboard_gui_prepare_passwords_input(struct menu_item *self)
+{
+    (void)self;
+    if (s_prepare_delay_ms > 0) {
+        advance_ms(s_prepare_delay_ms);
+    }
+    return ESP_OK;
+}
 
 #define STUB_ICON(name) const lv_image_dsc_t name = {0};
 
@@ -192,6 +211,94 @@ static bool current_menu_is(const char *text)
 {
     struct menu_item *current = menu_state_get_current_menu();
     return current && current->text && strcmp(current->text, text) == 0;
+}
+
+static int s_custom_prepare_calls;
+static int s_custom_post_calls;
+static int s_custom_input_calls;
+static int s_custom_action_calls;
+static uint32_t s_custom_prepare_delay_ms;
+static uint32_t s_custom_action_delay_ms;
+
+static esp_err_t custom_prepare(struct menu_item *self)
+{
+    (void)self;
+    s_custom_prepare_calls++;
+    if (s_custom_prepare_delay_ms > 0) {
+        advance_ms(s_custom_prepare_delay_ms);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t custom_post(struct menu_item *self)
+{
+    (void)self;
+    s_custom_post_calls++;
+    return ESP_OK;
+}
+
+static bool custom_input(void *user_ctx, input_event_e input_event, char key_code)
+{
+    (void)user_ctx;
+    (void)input_event;
+    (void)key_code;
+    s_custom_input_calls++;
+    return true;
+}
+
+static esp_err_t custom_action(void *user_ctx)
+{
+    (void)user_ctx;
+    s_custom_action_calls++;
+    if (s_custom_action_delay_ms > 0) {
+        advance_ms(s_custom_action_delay_ms);
+    }
+    return ESP_OK;
+}
+
+static void reset_custom_counters(void)
+{
+    s_custom_prepare_calls = 0;
+    s_custom_post_calls = 0;
+    s_custom_input_calls = 0;
+    s_custom_action_calls = 0;
+    s_custom_prepare_delay_ms = 0;
+    s_custom_action_delay_ms = 0;
+}
+
+/* Builds "Test Parent" with one leaf child "Test Leaf" and navigates to the
+ * leaf. Both carry local input/action handlers. */
+static struct menu_item *setup_custom_leaf(void)
+{
+    reset_custom_counters();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    struct menu_item *parent = menu_item_create("Test Parent", NULL,
+                                                custom_prepare, custom_post,
+                                                custom_input, custom_action);
+    struct menu_item *leaf = menu_item_create("Test Leaf", NULL,
+                                              custom_prepare, custom_post,
+                                              custom_input, custom_action);
+    CHECK(parent != NULL);
+    CHECK(leaf != NULL);
+    CHECK(menu_item_add_child(parent, leaf));
+    menu_navigate_to(leaf);
+    CHECK(current_menu_is("Test Leaf"));
+    reset_custom_counters();
+    return parent;
+}
+
+static void check_timeout_after(uint32_t event_ms, const char *expected_menu)
+{
+    set_now_ms(event_ms + 5000);
+    menu_state_update_timeout();
+    CHECK(current_menu_is(expected_menu));
+    CHECK(menu_state_accept_keys());
+
+    set_now_ms(event_ms + 5001);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Keyboard Meter"));
+    CHECK(!menu_state_accept_keys());
 }
 
 static void test_direct_picker_refreshes_activity_and_timeout(void)
@@ -257,9 +364,442 @@ static void test_direct_picker_refreshes_activity_and_timeout(void)
     CHECK(!menu_state_accept_keys());
 }
 
+static void test_every_input_event_resets_activity(void)
+{
+    struct event_case {
+        input_event_e event;
+        unsigned char ch;
+        bool on_parent;
+        bool input_called;
+        bool action_called;
+    };
+    static const struct event_case cases[] = {
+        { INPUT_EVENT_ENCODER_CW,  0,   false, true,  false },
+        { INPUT_EVENT_ENCODER_CCW, 0,   false, true,  false },
+        { INPUT_EVENT_LEFT_ARROW,  0,   false, true,  false },
+        { INPUT_EVENT_RIGHT_ARROW, 0,   false, true,  false },
+        { INPUT_EVENT_UP_ARROW,    0,   false, true,  false },
+        { INPUT_EVENT_DOWN_ARROW,  0,   false, true,  false },
+        { INPUT_EVENT_TAB,         0,   false, true,  false },
+        { INPUT_EVENT_BACKSPACE,   0,   false, true,  false },
+        { INPUT_EVENT_KEYCODE,     'a', false, true,  false },
+        { INPUT_EVENT_ENTER,       0,   false, false, true  },
+        { INPUT_EVENT_ESC,         0,   true,  false, false },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint32_t base_ms = 10000u + (uint32_t)i * 10000u;
+        set_now_ms(base_ms);
+        struct menu_item *parent = setup_custom_leaf();
+
+        set_now_ms(base_ms + 1000u);
+        CHECK(menu_state_process_event(cases[i].event, cases[i].ch));
+        CHECK(s_custom_input_calls == (cases[i].input_called ? 1 : 0));
+        CHECK(s_custom_action_calls == (cases[i].action_called ? 1 : 0));
+
+        const char *expected = cases[i].on_parent ? "Test Parent" : "Test Leaf";
+        CHECK(current_menu_is(expected));
+        check_timeout_after(base_ms + 1000u, expected);
+        menu_item_destroy(parent);
+    }
+}
+
+static void test_default_event_resets_activity(void)
+{
+    set_now_ms(200000);
+    struct menu_item *parent = setup_custom_leaf();
+
+    set_now_ms(201000);
+    CHECK(!menu_state_process_event((input_event_e)99, 0));
+    CHECK(s_custom_input_calls == 0);
+    CHECK(s_custom_action_calls == 0);
+    CHECK(current_menu_is("Test Leaf"));
+    check_timeout_after(201000, "Test Leaf");
+    menu_item_destroy(parent);
+}
+
+static void test_slow_action_completion_refreshes_activity(void)
+{
+    set_now_ms(300000);
+    struct menu_item *parent = setup_custom_leaf();
+
+    s_custom_action_delay_ms = 4900;
+    set_now_ms(301000);
+    CHECK(menu_state_process_event(INPUT_EVENT_ENTER, 0));
+    CHECK(s_custom_action_calls == 1);
+    CHECK(s_now_us / 1000 == 305900);
+    check_timeout_after(305900, "Test Leaf");
+    menu_item_destroy(parent);
+}
+
+static void test_focus_navigation_refreshes_after_prepare(void)
+{
+    static const input_event_e events[] = {
+        INPUT_EVENT_ENCODER_CW,
+        INPUT_EVENT_ENCODER_CCW,
+        INPUT_EVENT_RIGHT_ARROW,
+        INPUT_EVENT_LEFT_ARROW,
+    };
+
+    for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); i++) {
+        uint32_t base_ms = 400000u + (uint32_t)i * 10000u;
+        reset_custom_counters();
+        menu_state_init();
+        menu_return_to_keyboard_mode();
+
+        struct menu_item *parent = menu_item_create("Test Parent", NULL,
+                                                    custom_prepare, custom_post,
+                                                    NULL, NULL);
+        struct menu_item *first = menu_item_create("First Child", NULL,
+                                                   custom_prepare, custom_post,
+                                                   NULL, NULL);
+        struct menu_item *second = menu_item_create("Second Child", NULL,
+                                                    custom_prepare, custom_post,
+                                                    NULL, NULL);
+        CHECK(parent && first && second);
+        CHECK(menu_item_add_child(parent, first));
+        CHECK(menu_item_add_child(parent, second));
+        menu_navigate_to(parent);
+        CHECK(current_menu_is("Test Parent"));
+        reset_custom_counters();
+
+        s_custom_prepare_delay_ms = 4900;
+        set_now_ms(base_ms);
+        CHECK(menu_state_process_event(events[i], 0));
+        CHECK(s_custom_prepare_calls == 1);
+        CHECK(current_menu_is("Test Parent"));
+        CHECK(s_now_us / 1000 == base_ms + 4900u);
+        s_custom_prepare_delay_ms = 0;
+        check_timeout_after(base_ms + 4900u, "Test Parent");
+        menu_item_destroy(parent);
+    }
+}
+
+static void test_direct_navigation_slow_prepare_refreshes_after_ready(void)
+{
+    reset_custom_counters();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+
+    struct menu_item *parent = menu_item_create("Direct Parent", NULL,
+                                                custom_prepare, custom_post,
+                                                custom_input, custom_action);
+    struct menu_item *leaf = menu_item_create("Direct Leaf", NULL,
+                                              custom_prepare, custom_post,
+                                              custom_input, custom_action);
+    CHECK(parent && leaf);
+    CHECK(menu_item_add_child(parent, leaf));
+
+    set_now_ms(450000);
+    menu_navigate_to(parent);
+    CHECK(current_menu_is("Direct Parent"));
+    reset_custom_counters();
+
+    /* Direct navigation bypasses menu_state_process_event entirely, so the
+     * post-prepare touch inside menu_navigate_to is the only refresh point. */
+    s_custom_prepare_delay_ms = 4900;
+    set_now_ms(460000);
+    menu_navigate_to(leaf);
+    CHECK(s_custom_prepare_calls == 1);
+    CHECK(current_menu_is("Direct Leaf"));
+    CHECK(s_now_us / 1000 == 464900);
+    s_custom_prepare_delay_ms = 0;
+
+    check_timeout_after(464900, "Direct Leaf");
+    menu_item_destroy(parent);
+}
+
+static void test_slow_navigation_prepare_refreshes_after_ready(void)
+{
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+
+    set_now_ms(500000);
+    CHECK(menu_state_process_event(INPUT_EVENT_ENCODER_CW, 0));
+    CHECK(current_menu_is("Main Menu"));
+
+    /* Focus the Passwords entry (5th after Keyboard Mode). */
+    for (int i = 0; i < 5; i++) {
+        set_now_ms(500100u + (uint32_t)i);
+        CHECK(menu_state_process_event(INPUT_EVENT_ENCODER_CW, 0));
+    }
+    struct menu_item *root = menu_state_get_current_menu();
+    CHECK(root && root->focused_child &&
+          strcmp(root->focused_child->text, "Passwords") == 0);
+
+    set_now_ms(500200);
+    CHECK(menu_state_process_event(INPUT_EVENT_ENTER, 0));
+    CHECK(current_menu_is("Passwords"));
+
+    /* Move focus from Add Password to List to Input Password. */
+    set_now_ms(500300);
+    CHECK(menu_state_process_event(INPUT_EVENT_RIGHT_ARROW, 0));
+    set_now_ms(500400);
+    CHECK(menu_state_process_event(INPUT_EVENT_RIGHT_ARROW, 0));
+    struct menu_item *pw_menu = menu_state_get_current_menu();
+    CHECK(pw_menu && pw_menu->focused_child &&
+          strcmp(pw_menu->focused_child->text, "Input Password") == 0);
+
+    s_picker_post_calls = 0;
+    s_prepare_delay_ms = 4900;
+    set_now_ms(510000);
+    CHECK(menu_state_process_event(INPUT_EVENT_ENTER, 0));
+    CHECK(current_menu_is("Input Password"));
+    CHECK(s_now_us / 1000 == 514900);
+    s_prepare_delay_ms = 0;
+
+    check_timeout_after(514900, "Input Password");
+    CHECK(s_picker_post_calls == 1);
+}
+
+static void test_picker_prepare_and_navigation_timeouts(void)
+{
+    s_picker_prepare_calls = 0;
+    s_picker_post_calls = 0;
+    s_picker_input_calls = 0;
+    s_picker_action_calls = 0;
+    s_prepare_delay_ms = 0;
+
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+
+    /* Opening the picker with a slow prepare starts the timeout after render. */
+    s_prepare_delay_ms = 4900;
+    set_now_ms(600000);
+    keyboard_gui_passwords_open_picker();
+    CHECK(s_picker_prepare_calls == 1);
+    CHECK(current_menu_is("Input Password"));
+    CHECK(s_now_us / 1000 == 604900);
+    s_prepare_delay_ms = 0;
+    check_timeout_after(604900, "Input Password");
+    CHECK(s_picker_post_calls == 1);
+
+    /* Re-open after a long idle period gives a fresh full window. */
+    set_now_ms(700000);
+    keyboard_gui_passwords_open_picker();
+    CHECK(s_picker_prepare_calls == 2);
+    CHECK(current_menu_is("Input Password"));
+    set_now_ms(705000);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Input Password"));
+    CHECK(s_picker_post_calls == 1);
+    set_now_ms(705001);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Keyboard Meter"));
+    CHECK(!menu_state_accept_keys());
+    CHECK(s_picker_post_calls == 2);
+
+    /* Esc still leaves through post_gui_func. */
+    set_now_ms(800000);
+    keyboard_gui_passwords_open_picker();
+    CHECK(s_picker_prepare_calls == 3);
+    set_now_ms(800001);
+    CHECK(menu_state_process_event(INPUT_EVENT_ESC, 0));
+    CHECK(current_menu_is("Keyboard Meter"));
+    CHECK(!menu_state_accept_keys());
+    CHECK(s_picker_post_calls == 3);
+}
+
+static void test_picker_every_input_event_resets_activity(void)
+{
+    struct event_case {
+        input_event_e event;
+        unsigned char ch;
+        bool input_called;
+        bool action_called;
+    };
+    static const struct event_case cases[] = {
+        { INPUT_EVENT_ENCODER_CW,  0,   true,  false },
+        { INPUT_EVENT_ENCODER_CCW, 0,   true,  false },
+        { INPUT_EVENT_LEFT_ARROW,  0,   true,  false },
+        { INPUT_EVENT_RIGHT_ARROW, 0,   true,  false },
+        { INPUT_EVENT_UP_ARROW,    0,   true,  false },
+        { INPUT_EVENT_DOWN_ARROW,  0,   true,  false },
+        { INPUT_EVENT_TAB,         0,   true,  false },
+        { INPUT_EVENT_BACKSPACE,   0,   true,  false },
+        { INPUT_EVENT_KEYCODE,     'x', true,  false },
+        { INPUT_EVENT_ENTER,       0,   false, true  },
+    };
+
+    s_picker_prepare_calls = 0;
+    s_picker_post_calls = 0;
+    s_picker_input_calls = 0;
+    s_picker_action_calls = 0;
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint32_t base_ms = 900000u + (uint32_t)i * 10000u;
+        set_now_ms(base_ms);
+        keyboard_gui_passwords_open_picker();
+        CHECK(s_picker_prepare_calls == (int)i + 1);
+        CHECK(current_menu_is("Input Password"));
+
+        int input_before = s_picker_input_calls;
+        int action_before = s_picker_action_calls;
+        set_now_ms(base_ms + 1000u);
+        CHECK(menu_state_process_event(cases[i].event, cases[i].ch));
+        CHECK(s_picker_input_calls ==
+              input_before + (cases[i].input_called ? 1 : 0));
+        CHECK(s_picker_action_calls ==
+              action_before + (cases[i].action_called ? 1 : 0));
+        CHECK(current_menu_is("Input Password"));
+        check_timeout_after(base_ms + 1000u, "Input Password");
+        CHECK(s_picker_post_calls == (int)i + 1);
+    }
+}
+
+static void test_timeout_suspend_and_resume(void)
+{
+    s_picker_prepare_calls = 0;
+    s_picker_post_calls = 0;
+    s_picker_input_calls = 0;
+    s_picker_action_calls = 0;
+    s_prepare_delay_ms = 0;
+
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+
+    set_now_ms(1000000);
+    CHECK(menu_state_process_event(INPUT_EVENT_ENCODER_CW, 0));
+    CHECK(current_menu_is("Main Menu"));
+    CHECK(menu_state_accept_keys());
+
+    menu_state_suspend_timeout();
+    set_now_ms(1030000);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Main Menu"));
+    CHECK(menu_state_accept_keys());
+
+    menu_state_resume_timeout();
+    set_now_ms(1035000);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Main Menu"));
+    set_now_ms(1035001);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Keyboard Meter"));
+    CHECK(!menu_state_accept_keys());
+
+    /* Suspending while a password screen is active pauses timeout and
+     * resuming starts a fresh full window. */
+    set_now_ms(1100000);
+    keyboard_gui_passwords_open_picker();
+    CHECK(s_picker_prepare_calls == 1);
+    CHECK(current_menu_is("Input Password"));
+    menu_state_suspend_timeout();
+    set_now_ms(1120000);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Input Password"));
+    CHECK(s_picker_post_calls == 0);
+
+    menu_state_resume_timeout();
+    set_now_ms(1125000);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Input Password"));
+    set_now_ms(1125001);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Keyboard Meter"));
+    CHECK(!menu_state_accept_keys());
+    CHECK(s_picker_post_calls == 1);
+}
+
+static void test_update_rate_changed_timeout_transitions(void)
+{
+    /* nonzero -> 0 suspends; 0 -> nonzero restarts a full fresh window. */
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    set_now_ms(1000000);
+    CHECK(menu_state_process_event(INPUT_EVENT_ENCODER_CW, 0));
+    CHECK(current_menu_is("Main Menu"));
+
+    set_now_ms(1004500);
+    menu_state_update_rate_changed(250, 0);
+    set_now_ms(1010000);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Main Menu"));
+    CHECK(menu_state_accept_keys());
+
+    menu_state_update_rate_changed(0, 500);
+    set_now_ms(1015000);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Main Menu"));
+    CHECK(menu_state_accept_keys());
+    set_now_ms(1015001);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Keyboard Meter"));
+    CHECK(!menu_state_accept_keys());
+
+    /* nonzero -> nonzero must not refresh the existing inactivity window. */
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    set_now_ms(1100000);
+    CHECK(menu_state_process_event(INPUT_EVENT_ENCODER_CW, 0));
+    CHECK(current_menu_is("Main Menu"));
+
+    set_now_ms(1104500);
+    menu_state_update_rate_changed(250, 500);
+    set_now_ms(1105000);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Main Menu"));
+    CHECK(menu_state_accept_keys());
+    set_now_ms(1105001);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Keyboard Meter"));
+    CHECK(!menu_state_accept_keys());
+
+    /* 0 -> 0 must neither suspend nor touch an active timeout window. */
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    set_now_ms(1200000);
+    CHECK(menu_state_process_event(INPUT_EVENT_ENCODER_CW, 0));
+    CHECK(current_menu_is("Main Menu"));
+
+    set_now_ms(1204500);
+    menu_state_update_rate_changed(0, 0);
+    set_now_ms(1205001);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Keyboard Meter"));
+    CHECK(!menu_state_accept_keys());
+
+    /* 0 -> 0 while suspended must not resume; a later 0 -> nonzero resumes. */
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    set_now_ms(1300000);
+    CHECK(menu_state_process_event(INPUT_EVENT_ENCODER_CW, 0));
+    CHECK(current_menu_is("Main Menu"));
+
+    menu_state_update_rate_changed(250, 0);
+    set_now_ms(1305000);
+    menu_state_update_rate_changed(0, 0);
+    set_now_ms(1315000);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Main Menu"));
+    CHECK(menu_state_accept_keys());
+
+    menu_state_update_rate_changed(0, 250);
+    set_now_ms(1320000);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Main Menu"));
+    CHECK(menu_state_accept_keys());
+    set_now_ms(1320001);
+    menu_state_update_timeout();
+    CHECK(current_menu_is("Keyboard Meter"));
+    CHECK(!menu_state_accept_keys());
+}
+
 int main(void)
 {
     test_direct_picker_refreshes_activity_and_timeout();
+    test_every_input_event_resets_activity();
+    test_default_event_resets_activity();
+    test_slow_action_completion_refreshes_activity();
+    test_focus_navigation_refreshes_after_prepare();
+    test_direct_navigation_slow_prepare_refreshes_after_ready();
+    test_slow_navigation_prepare_refreshes_after_ready();
+    test_picker_prepare_and_navigation_timeouts();
+    test_picker_every_input_event_resets_activity();
+    test_timeout_suspend_and_resume();
+    test_update_rate_changed_timeout_transitions();
 
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);

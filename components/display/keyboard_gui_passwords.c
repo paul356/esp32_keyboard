@@ -12,6 +12,7 @@
 
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "lvgl.h"
 #include "display_hardware_info.h"
 #include "menu_state_machine.h"
@@ -102,6 +103,7 @@ typedef struct {
     size_t scroll_offset;
     bool list_loaded; /* true only after a successful name-list load */
     pm_picker_state_t picker;
+    int64_t typing_started_us;
 
     char status[PW_STATUS_BUF_SIZE];
 } password_gui_t;
@@ -111,6 +113,12 @@ static void password_gui_load_list(password_gui_t *gui);
 static void password_gui_load_picker(password_gui_t *gui);
 static void password_gui_load_select(password_gui_t *gui);
 static password_gui_t *s_active_input_gui = NULL;
+
+static unsigned long long password_gui_elapsed_ms(int64_t start_us)
+{
+    int64_t elapsed = esp_timer_get_time() - start_us;
+    return (unsigned long long)(elapsed > 0 ? elapsed / 1000 : 0);
+}
 
 static void password_gui_appendf(char *buf, size_t cap, size_t *len, const char *fmt, ...)
 {
@@ -247,6 +255,7 @@ static void password_gui_set_error(password_gui_t *gui, pm_status_t status)
 static void password_gui_reset_flow(password_gui_t *gui)
 {
     password_gui_wipe_secrets(gui);
+    gui->typing_started_us = 0;
     pm_setup_reset(&gui->setup);
 
     switch (gui->mode) {
@@ -577,6 +586,9 @@ static void password_gui_render(password_gui_t *gui)
 
     lv_label_set_text(gui->title_label, title);
     lv_label_set_text(gui->body_label, body);
+    /* Every rendered prompt starts a fresh inactivity window after the
+     * screen is fully updated. */
+    menu_state_touch_activity();
 }
 
 static esp_err_t password_gui_prepare(struct menu_item *self, password_gui_mode_t mode)
@@ -833,8 +845,11 @@ bool keyboard_gui_passwords_handle_input(void *user_ctx, input_event_e input_eve
 
 static void password_gui_add_save(password_gui_t *gui, const char *password, size_t password_len)
 {
+    int64_t start_us = esp_timer_get_time();
     pm_status_t st = password_manager_add(gui->name, gui->name_len,
                                           password, password_len);
+    ESP_LOGI(TAG, "add save: %llu ms status=%d",
+             password_gui_elapsed_ms(start_us), (int)st);
     if (st == PM_OK) {
         gui->state = ADD_STATE_DONE;
         gui->status[0] = '\0';
@@ -873,7 +888,10 @@ static void password_gui_action_add(password_gui_t *gui)
             snprintf(gui->status, sizeof(gui->status), "Mismatch, try again");
             break;
         }
+        int64_t setup_start_us = esp_timer_get_time();
         pm_status_t st = password_manager_setup_local(gui->pending_local, gui->pending_local_len);
+        ESP_LOGI(TAG, "setup local password: %llu ms status=%d",
+                 password_gui_elapsed_ms(setup_start_us), (int)st);
         pm_secure_zero(gui->input, sizeof(gui->input));
         pm_secure_zero(gui->pending_local, sizeof(gui->pending_local));
         gui->input_len = 0;
@@ -897,7 +915,10 @@ static void password_gui_action_add(password_gui_t *gui)
             return;
         }
         {
+            int64_t unlock_start_us = esp_timer_get_time();
             pm_status_t st = password_manager_unlock(gui->input, gui->input_len);
+            ESP_LOGI(TAG, "unlock: %llu ms status=%d",
+                     password_gui_elapsed_ms(unlock_start_us), (int)st);
             pm_secure_zero(gui->input, sizeof(gui->input));
             gui->input_len = 0;
             if (st == PM_OK) {
@@ -1040,11 +1061,21 @@ static bool password_gui_load_entries(password_gui_t *gui)
     return false;
 }
 
+static bool password_gui_load_entries_timed(password_gui_t *gui)
+{
+    int64_t start_us = esp_timer_get_time();
+    bool ok = password_gui_load_entries(gui);
+    ESP_LOGI(TAG, "list load: %llu ms entries=%u ok=%d",
+             password_gui_elapsed_ms(start_us), (unsigned)gui->entry_count,
+             ok ? 1 : 0);
+    return ok;
+}
+
 static void password_gui_load_list(password_gui_t *gui)
 {
     gui->state = LIST_STATE_ENTRIES;
     gui->scroll_offset = 0;
-    (void)password_gui_load_entries(gui);
+    (void)password_gui_load_entries_timed(gui);
 }
 
 static void password_gui_load_select(password_gui_t *gui)
@@ -1055,7 +1086,7 @@ static void password_gui_load_select(password_gui_t *gui)
         gui->state = INPUT_STATE_SELECT;
     }
     pm_picker_init(&gui->picker, 0, PW_LIST_VISIBLE_ITEMS);
-    if (!password_gui_load_entries(gui)) {
+    if (!password_gui_load_entries_timed(gui)) {
         return;
     }
     pm_picker_init(&gui->picker, gui->entry_count, PW_LIST_VISIBLE_ITEMS);
@@ -1065,7 +1096,7 @@ static void password_gui_load_picker(password_gui_t *gui)
 {
     gui->state = PICKER_STATE_LIST;
     pm_picker_init(&gui->picker, 0, PW_LIST_VISIBLE_ITEMS);
-    if (!password_gui_load_entries(gui)) {
+    if (!password_gui_load_entries_timed(gui)) {
         return;
     }
     pm_picker_init(&gui->picker, gui->entry_count, PW_LIST_VISIBLE_ITEMS);
@@ -1102,7 +1133,10 @@ static void password_gui_verify_and_type(password_gui_t *gui)
         return;
     }
 
+    int64_t unlock_start_us = esp_timer_get_time();
     pm_status_t st = password_manager_unlock(gui->input, gui->input_len);
+    ESP_LOGI(TAG, "unlock: %llu ms status=%d",
+             password_gui_elapsed_ms(unlock_start_us), (int)st);
     pm_secure_zero(gui->input, sizeof(gui->input));
     gui->input_len = 0;
     if (st != PM_OK) {
@@ -1129,9 +1163,11 @@ static void password_gui_verify_and_type(password_gui_t *gui)
     if (!valid) {
         snprintf(gui->status, sizeof(gui->status), "Record error");
     } else {
+        int64_t typing_start_us = esp_timer_get_time();
         pm_status_t out_status = password_manager_type_password_async(
             password, password_len);
         if (out_status == PM_OK) {
+            gui->typing_started_us = typing_start_us;
             password_gui_set_typing_state(gui);
             gui->status[0] = '\0';
         } else if (out_status == PM_ERR_BUSY) {
@@ -1234,6 +1270,12 @@ void keyboard_gui_passwords_poll(void)
 
     password_gui_set_result_state(gui, state == PM_OUTPUT_SUCCESS);
     gui->status[0] = '\0';
+    if (gui->typing_started_us > 0) {
+        ESP_LOGI(TAG, "typing job: %llu ms ok=%d",
+                 password_gui_elapsed_ms(gui->typing_started_us),
+                 state == PM_OUTPUT_SUCCESS ? 1 : 0);
+        gui->typing_started_us = 0;
+    }
     menu_state_touch_activity();
     password_gui_render(gui);
 }
@@ -1279,7 +1321,10 @@ static void password_gui_action_delete(password_gui_t *gui)
             return;
         }
         {
+            int64_t unlock_start_us = esp_timer_get_time();
             pm_status_t st = password_manager_unlock(gui->input, gui->input_len);
+            ESP_LOGI(TAG, "unlock: %llu ms status=%d",
+                     password_gui_elapsed_ms(unlock_start_us), (int)st);
             pm_secure_zero(gui->input, sizeof(gui->input));
             gui->input_len = 0;
             if (st == PM_OK) {
@@ -1300,7 +1345,10 @@ static void password_gui_action_delete(password_gui_t *gui)
         break;
 
     case DELETE_STATE_CONFIRM: {
+        int64_t delete_start_us = esp_timer_get_time();
         pm_status_t st = password_manager_delete(gui->name, gui->name_len);
+        ESP_LOGI(TAG, "delete save: %llu ms status=%d",
+                 password_gui_elapsed_ms(delete_start_us), (int)st);
         password_manager_lock();
         if (st == PM_OK) {
             gui->state = DELETE_STATE_DONE;
