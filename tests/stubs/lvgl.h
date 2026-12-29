@@ -31,7 +31,9 @@ typedef enum {
     LV_OBJ_FLAG_SCROLLABLE = (1u << 4),
 } lv_obj_flag_t;
 
-#define LV_STATE_CHECKED ((lv_state_t)0x0001u)
+#define LV_STATE_CHECKED ((lv_state_t)(1u << 2))
+#define LV_PART_MAIN 0x000000u
+#define LV_PART_INDICATOR 0x020000u
 
 typedef enum {
     LV_FLEX_FLOW_ROW = 0x00,

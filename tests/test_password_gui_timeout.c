@@ -92,6 +92,7 @@ struct _lv_obj_t {
     int32_t border_width;
     int32_t radius;
     int32_t pad_all;
+    int32_t pad_all_indicator;
     int32_t pad_row;
     int32_t pad_column;
     int32_t width;
@@ -167,6 +168,7 @@ static struct _lv_obj_t *lv_test_alloc(lv_obj_t *parent, bool is_label)
     memset(obj, 0, sizeof(*obj));
     obj->in_use = true;
     obj->is_label = is_label;
+    obj->pad_all_indicator = -1;
     /* LVGL's base object constructor starts with scrolling enabled. */
     obj->flags = LV_OBJ_FLAG_SCROLLABLE;
     obj->parent = parent;
@@ -259,19 +261,6 @@ static bool test_visible_text_exact(const char *text)
         }
     }
     return false;
-}
-
-static int test_count_visible_text_contains(const char *needle)
-{
-    int count = 0;
-    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
-        if (s_lv_pool[i].in_use && s_lv_pool[i].text[0] != '\0' &&
-            lv_obj_is_visible(&s_lv_pool[i]) &&
-            strstr(s_lv_pool[i].text, needle) != NULL) {
-            count++;
-        }
-    }
-    return count;
 }
 
 static bool test_any_text_contains(const char *needle)
@@ -481,9 +470,12 @@ void lv_obj_set_style_radius(lv_obj_t *obj, int32_t radius,
 void lv_obj_set_style_pad_all(lv_obj_t *obj, int32_t pad,
                               lv_style_selector_t selector)
 {
-    (void)selector;
     if (obj) {
-        obj->pad_all = pad;
+        if ((selector & LV_PART_INDICATOR) != 0u) {
+            obj->pad_all_indicator = pad;
+        } else {
+            obj->pad_all = pad;
+        }
     }
 }
 
@@ -824,12 +816,9 @@ uint32_t password_manager_lockout_remaining_s(void)
 
 pm_status_t password_manager_exists(const char *name, size_t name_len, bool *exists)
 {
-    if (!s_vault_initialized) {
-        if (exists) {
-            *exists = false;
-        }
-        return PM_ERR_NOT_INITIALIZED;
-    }
+    /* Matches password_manager_exists()/pm_vault_exists(): metadata lookup
+     * does not require an initialized vault; an uninitialized vault simply
+     * has no matching record (PM_OK with *exists=false). */
     if (!exists) {
         return PM_ERR_INVALID_ARG;
     }
@@ -1280,17 +1269,67 @@ static bool test_visible_text_object_bg(const char *text, uint32_t expected)
     return false;
 }
 
-static bool test_visible_masked_textarea(const char *needle)
+static bool test_checkbox_style_ok(const char *text)
 {
     for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
-        if (s_lv_pool[i].in_use && s_lv_pool[i].is_textarea &&
-            s_lv_pool[i].password_mode &&
-            lv_obj_is_visible(&s_lv_pool[i]) &&
-            strstr(s_lv_pool[i].text, needle) != NULL) {
-            return true;
+        if (s_lv_pool[i].in_use && s_lv_pool[i].is_checkbox &&
+            strcmp(s_lv_pool[i].text, text) == 0 &&
+            lv_obj_is_visible(&s_lv_pool[i])) {
+            return s_lv_pool[i].pad_all == 0 &&
+                   s_lv_pool[i].pad_all_indicator == 0;
         }
     }
     return false;
+}
+
+static bool test_visible_button_label(const char *text)
+{
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (!s_lv_pool[i].in_use || !s_lv_pool[i].is_button ||
+            !lv_obj_is_visible(&s_lv_pool[i])) {
+            continue;
+        }
+        for (const struct _lv_obj_t *child = s_lv_pool[i].first_child;
+             child; child = child->next_sibling) {
+            if (child->is_label && lv_obj_is_visible(child) &&
+                strcmp(child->text, text) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* LVGL renders password-mode lv_textarea text as LV_SYMBOL_BULLET glyphs;
+ * the host stub keeps the raw widget value. Assert password_mode plus the
+ * underlying placeholder length (one '*' per entered byte, no caret). */
+static int test_count_visible_masked_textareas_with_value_len(size_t expected_len)
+{
+    int count = 0;
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (!s_lv_pool[i].in_use || !s_lv_pool[i].is_textarea ||
+            !s_lv_pool[i].password_mode ||
+            !lv_obj_is_visible(&s_lv_pool[i]) ||
+            strlen(s_lv_pool[i].text) != expected_len) {
+            continue;
+        }
+        bool placeholder = true;
+        for (size_t j = 0; j < expected_len; j++) {
+            if (s_lv_pool[i].text[j] != '*') {
+                placeholder = false;
+                break;
+            }
+        }
+        if (placeholder) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static bool test_visible_masked_textarea_value_len(size_t expected_len)
+{
+    return test_count_visible_masked_textareas_with_value_len(expected_len) > 0;
 }
 
 static void press_event_n(void *ctx, input_event_e event, int count)
@@ -1345,9 +1384,11 @@ static void test_add_unlock_render_refreshes_after_slow_action(void)
     CHECK(test_visible_text_contains("Local password"));
     CHECK(test_visible_text_contains("Enter: unlock"));
     CHECK(test_visible_text_contains("Cancel"));
+    CHECK(test_visible_button_label("Unlock"));
+    CHECK(test_visible_button_label("Cancel"));
 
     type_string(item->user_ctx, "aaaaaaaa");
-    CHECK(test_visible_text_contains("********|"));
+    CHECK(test_visible_masked_textarea_value_len(8));
 
     /* Invoke the action directly (no event completion touch) with a slow
      * PBKDF2-like unlock to prove the render completion refreshes activity. */
@@ -1402,6 +1443,8 @@ static void test_delete_select_to_confirm_render_refresh(void)
     CHECK(test_visible_text_contains("Delete alpha?"));
     CHECK(test_visible_text_contains("Delete"));
     CHECK(test_visible_text_contains("Cancel"));
+    CHECK(test_visible_button_label("Delete"));
+    CHECK(test_visible_button_label("Cancel"));
     CHECK(s_unlock_calls == 0);
     CHECK(test_visible_text_contains("Local password") == false);
 
@@ -1475,7 +1518,12 @@ static void test_local_setup_two_fields_inline_mismatch_and_success(void)
 
     struct menu_item *item = current_pw_item();
     type_string(item->user_ctx, "site");
-    press_event_n(item->user_ctx, INPUT_EVENT_DOWN_ARROW, 7); /* Add row */
+    /* Enter on Name checks duplicate metadata even before vault setup; the
+     * uninitialized vault returns PM_OK with exists=false, not an error. */
+    press_enter(item->user_ctx);
+    CHECK(!test_visible_text_contains("Vault not set up"));
+    CHECK(test_visible_text_parent_border("Generate", 0xFFFFFF));
+    press_event_n(item->user_ctx, INPUT_EVENT_DOWN_ARROW, 6); /* Mode -> Add */
     press_enter(item->user_ctx);
 
     CHECK(test_visible_text_contains("Local password"));
@@ -1502,7 +1550,7 @@ static void test_local_setup_two_fields_inline_mismatch_and_success(void)
 
     press_backspace_n(item->user_ctx, 5);
     type_string(item->user_ctx, "secret12");
-    CHECK(test_visible_text_contains("********"));
+    CHECK(test_visible_masked_textarea_value_len(8));
     press_enter(item->user_ctx);
     CHECK(test_visible_text_parent_border("Confirm password", 0x00AAFF));
 
@@ -1514,7 +1562,7 @@ static void test_local_setup_two_fields_inline_mismatch_and_success(void)
     /* Both fields keep their masked contents for correction. */
     CHECK(test_visible_text_contains("Local password"));
     CHECK(test_visible_text_contains("Confirm password"));
-    CHECK(test_count_visible_text_contains("********") >= 2);
+    CHECK(test_count_visible_masked_textareas_with_value_len(8) >= 2);
 
     press_backspace_n(item->user_ctx, 1);
     type_string(item->user_ctx, "2");
@@ -1546,10 +1594,17 @@ static void test_add_form_generate_length_and_charset(void)
     CHECK(test_visible_textarea_text_contains(NULL, "|"));
     CHECK(test_visible_text_contains("Generate"));
     CHECK(test_visible_text_contains("Manual"));
+    CHECK(test_visible_button_label("Generate"));
+    CHECK(test_visible_button_label("Manual"));
+    CHECK(test_visible_button_label("Add password"));
     CHECK(test_checkbox_is("Upper", true));
     CHECK(test_checkbox_is("Lower", true));
     CHECK(test_checkbox_is("Digit", true));
     CHECK(test_checkbox_is("Symbol", true));
+    CHECK(test_checkbox_style_ok("Upper"));
+    CHECK(test_checkbox_style_ok("Lower"));
+    CHECK(test_checkbox_style_ok("Digit"));
+    CHECK(test_checkbox_style_ok("Symbol"));
     CHECK(test_visible_text_contains("Length 16"));
     CHECK(test_visible_text_contains("Add password"));
     CHECK(s_unlock_calls == 0);
@@ -1621,10 +1676,12 @@ static void test_add_form_generate_length_and_charset(void)
     CHECK(test_visible_text_contains("Local password"));
     CHECK(test_visible_text_contains("Unlock"));
     CHECK(test_visible_text_contains("Cancel"));
+    CHECK(test_visible_button_label("Unlock"));
+    CHECK(test_visible_button_label("Cancel"));
     CHECK(s_add_calls == 0);
     CHECK(s_unlock_calls == 0);
     type_string(item->user_ctx, "aaaaaaaa");
-    CHECK(test_visible_masked_textarea("********|"));
+    CHECK(test_visible_masked_textarea_value_len(8));
     press_enter(item->user_ctx);
     CHECK(s_unlock_calls == 1);
     CHECK(s_last_gen_length == 20);
@@ -1681,17 +1738,18 @@ static void test_add_form_manual_and_name_validation(void)
     press_enter(item->user_ctx);
     CHECK(test_visible_text_contains("Password"));
     CHECK(!test_visible_text_contains("Upper"));
+    CHECK(test_visible_button_label("Add password"));
     press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Manual field */
     CHECK(test_visible_text_parent_bg("Password", 0x0080FF));
 
     type_string(item->user_ctx, "short");
-    CHECK(test_visible_masked_textarea("*****|"));
+    CHECK(test_visible_masked_textarea_value_len(5));
     press_enter(item->user_ctx);
     CHECK(test_visible_text_contains("Password 8-64 no spaces"));
     CHECK(s_add_calls == 0);
 
     type_string(item->user_ctx, "123");
-    CHECK(test_visible_masked_textarea("********|"));
+    CHECK(test_visible_masked_textarea_value_len(8));
     press_enter(item->user_ctx); /* Manual password valid -> Add row */
     CHECK(test_visible_text_parent_bg("Add password", 0x0080FF));
     press_enter(item->user_ctx);
@@ -2064,7 +2122,7 @@ static void test_unlock_error_and_lockout_display(void)
     CHECK(s_unlock_calls == 1);
     CHECK(test_visible_text_contains("Wrong password"));
     CHECK(test_visible_text_contains("Locked 60s"));
-    CHECK(!test_visible_text_contains("********"));
+    CHECK(!test_visible_masked_textarea_value_len(8));
     CHECK(s_add_calls == 0);
     CHECK(s_lock_calls == 0);
 }
@@ -2184,7 +2242,7 @@ static void test_cancel_setup_returns_to_form(void)
     CHECK(test_visible_text_contains("Local password"));
     CHECK(test_visible_text_contains("Confirm password"));
     CHECK(!test_any_text_contains("secret12"));
-    CHECK(!test_visible_text_contains("********"));
+    CHECK(!test_visible_masked_textarea_value_len(8));
 }
 
 static void test_shared_visit_auth_across_submenus_and_lock(void)

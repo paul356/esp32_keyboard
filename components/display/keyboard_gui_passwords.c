@@ -287,9 +287,12 @@ static void password_gui_label_color(lv_obj_t *label, uint32_t rgb)
     lv_obj_set_style_text_color(label, lv_color_hex(rgb), 0);
 }
 
-/* Masked value: a bounded run of '*' plus a caret when active. The secret
- * bytes are never read into the display buffer. */
-static void password_gui_mask_text(char *out, size_t cap, size_t len, bool focused)
+/* Masked value: a bounded run of '*' with one placeholder per secret byte.
+ * The value is placed in an lv_textarea with password mode enabled, so LVGL
+ * renders each placeholder as LV_SYMBOL_BULLET instead of '*'. No synthetic
+ * caret is appended: focus is shown by the row highlight/border. Secret bytes
+ * are never read into this display buffer. */
+static void password_gui_mask_text(char *out, size_t cap, size_t len)
 {
     if (!out || cap == 0) {
         return;
@@ -301,9 +304,6 @@ static void password_gui_mask_text(char *out, size_t cap, size_t len, bool focus
     size_t pos = 0;
     while (pos < stars && pos + 1u < cap) {
         out[pos++] = '*';
-    }
-    if (focused && pos + 1u < cap) {
-        out[pos++] = '|';
     }
     out[pos] = '\0';
 }
@@ -400,6 +400,11 @@ static lv_obj_t *password_gui_make_checkbox(lv_obj_t *parent, int width, int hei
     lv_obj_set_style_border_width(cb, 0, 0);
     lv_obj_set_style_radius(cb, 2, 0);
     lv_obj_set_style_pad_all(cb, 0, 0);
+    /* The default theme gives LV_PART_INDICATOR 2 px padding at 130 DPI,
+     * making an 11 px font produce a 15 px marker and clipping it. Zeroing
+     * indicator padding keeps both marker and label at 11 px. */
+    lv_obj_set_style_pad_all(cb, 0, LV_PART_INDICATOR);
+    lv_obj_set_style_text_font(cb, &lv_font_montserrat_10, LV_PART_INDICATOR);
     lv_obj_set_style_pad_column(cb, 2, 0);
     lv_obj_set_style_text_color(cb, lv_color_hex(PW_COLOR_TEXT), 0);
     lv_obj_set_style_text_font(cb, &lv_font_montserrat_10, 0);
@@ -830,7 +835,8 @@ static password_gui_t *password_gui_create(void)
     };
     for (size_t i = 0; i < PM_SETUP_CHECKBOX_COUNT; i++) {
         lv_obj_t *row = password_gui_make_checkbox(charset_cols[i / 2u],
-                                                   PW_FORM_CHECKBOX_WIDTH_PX, 11,
+                                                   PW_FORM_CHECKBOX_WIDTH_PX,
+                                                   PW_FORM_CHECKBOX_HEIGHT_PX,
                                                    checkbox_names[i]);
         if (!row) {
             goto fail;
@@ -1138,7 +1144,7 @@ static void password_gui_render_field_row(lv_obj_t *row, lv_obj_t *label,
                                           size_t len, bool focused)
 {
     char masked[PW_MASK_MAX_STARS + 2];
-    password_gui_mask_text(masked, sizeof(masked), len, focused);
+    password_gui_mask_text(masked, sizeof(masked), len);
     lv_label_set_text(label, label_text);
     lv_textarea_set_text(value, masked);
     password_gui_field_focus(row, focused);
@@ -1273,7 +1279,7 @@ static void password_gui_render_form(password_gui_t *gui)
 
     bool manual_focus = focus == PM_SETUP_FOCUS_MANUAL;
     char masked[PW_MASK_MAX_STARS + 2];
-    password_gui_mask_text(masked, sizeof(masked), gui->input_len, manual_focus);
+    password_gui_mask_text(masked, sizeof(masked), gui->input_len);
     lv_label_set_text(gui->form_manual_field_label, "Password");
     lv_textarea_set_text(gui->form_manual_field_value, masked);
     password_gui_row_fill(gui->form_manual_row, PW_COLOR_CARD, manual_focus);
