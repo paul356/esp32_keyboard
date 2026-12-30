@@ -1120,6 +1120,11 @@ STUB_ICON(led_pattern_icon)
 STUB_ICON(wifi_setting_icon)
 STUB_ICON(keyboard_meter_icon)
 STUB_ICON(keyboard_meter_reset_icon)
+STUB_ICON(password_icon)
+STUB_ICON(password_add_icon)
+STUB_ICON(password_list_icon)
+STUB_ICON(password_input_icon)
+STUB_ICON(password_delete_icon)
 
 static bool current_menu_is(const char *text)
 {
