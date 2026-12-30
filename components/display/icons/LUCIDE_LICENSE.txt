@@ -52,27 +52,40 @@ Rendering transformation and generated assets
 Source presentation: Lucide 24x24 viewBox, fill="none",
 stroke="currentColor", stroke-width="2", stroke-linecap="round",
 stroke-linejoin="round". The root SVG color is set to #ffffff for
-rasterization; only the rendered alpha coverage is used.
+rasterization; the rasterized alpha coverage drives both the alpha plane
+and the procedural color shading.
 
-Rasterization pipeline (dev-only, not a firmware/build dependency):
+Rasterization and full-color shading pipeline (dev-only, not a
+firmware/build dependency):
   1. Rasterize the pinned SVG at 288x288 (4x supersampling of 72x72)
      using librsvg 2.54.7 (PyGObject gi.repository.Rsvg) and cairo
      1.20.1 with a transparent ARGB32 surface.
   2. Box-filter downsample 4x4 samples to 72x72 alpha coverage with
-     integer rounding; clamp alpha values below 8 to 0.
-  3. Place the 72x72 coverage centered on the 76x76 image canvas with
-     a 2 px transparent border on all sides (no rescaling), giving a
-     consistent margin inside the 72x72 menu icon area.
-  4. Emit LV_COLOR_FORMAT_A8, 76x76:
-     - one 8-bit alpha byte per pixel, 76 bytes per row and 5776 bytes
-       total (no RGB color plane and no embedded palette);
-     - alpha 0x00 is transparent and 0x08..0xFF is coverage; the stroke
-       color is supplied at draw time by lv_image_recolor (white in
-       keyboard_gui_nonleaf_menu.c), so the same mask works unfocused
-       and focused without any chroma data. This replaces the round-1
-       RGB565A8 representation (17328 bytes per icon), saving 11552
-       bytes per icon while preserving the exact alpha coverage and
-       the 0x202020/0x404040 menu look.
+     integer rounding; clamp alpha values below 8 to 0. This alpha
+     coverage is unchanged from the issue #76 A8 masks.
+  3. Derive stroke depth (chamfer distance from transparent space) and
+     diagonal bevel from that coverage, then shade every glyph pixel
+     with a shared four-stop palette treatment: a top-left-to-bottom-
+     right highlight/mid/shadow gradient, a darker stroke outline, and
+     opposing highlight/shadow bevels. Only the semantic palette differs
+     per icon:
+       password_icon (key-round)     golden key
+       password_add_icon (circle-plus) blue/cyan add badge (#00AAFF)
+       password_list_icon (list)     blue/white list sheet
+       password_input_icon (keyboard) gray/cyan keyboard keys
+       password_delete_icon (trash)  coral/red trash can
+  4. Place the 72x72 glyph centered on the 76x76 image canvas with a
+     2 px transparent border on all sides (no rescaling); transparent
+     pixels carry RGB565 0x0000 and alpha 0x00.
+  5. Emit LV_COLOR_FORMAT_RGB565A8, 76x76, 17328 bytes:
+     - 11552-byte little-endian RGB565 color plane (76*76*2 bytes,
+       row-major, low byte first) with multiple shaded tones per icon;
+     - followed by a 5776-byte A8 alpha plane (76*76 bytes) holding the
+       transparent background and antialiased glyph coverage.
+     At draw time the unfocused menu keeps the full-color RGB565 plane
+     (image_recolor_opa is transparent); the focused menu applies the
+     existing LV_OPA_30 white recolor over it. A8 masks for monochrome
+     icons remain separate files and keep their white image_recolor.
 
 Tool versions used for the committed arrays: Python 3.11.2, librsvg
 2.54.7, cairo 1.20.1.
@@ -80,13 +93,14 @@ Tool versions used for the committed arrays: Python 3.11.2, librsvg
 Regeneration:
   python3 tools/generate_password_icons.py
   Options: --source-dir DIR (use cached pinned icons/<name>.svg files),
-  --preview-dir DIR (write composite preview PNGs for both menu
-  backgrounds). The script verifies each pinned SHA-256 digest before
-  rendering and writes the five password_*_icon.c files as 76x76 A8
-  masks deterministically. The committed C arrays are the build
-  artifacts; idf.py build and the host tests do not run this script.
-  A8 recolor semantics and the existing-icon conversions are documented
-  in components/display/icons/ICON_STORAGE.md.
+  --preview-dir DIR (write composite preview PNGs for the unfocused
+  0x202020 and focused 0x404040 menu backgrounds plus stats.json with
+  per-icon color/alpha/luminance stats). The script verifies each pinned
+  SHA-256 digest before rendering and deterministically writes the five
+  password_*_icon.c files as 76x76 RGB565A8 images. The committed C
+  arrays are the build artifacts; idf.py build and the host tests do not
+  run this script. RGB565A8/A8 recolor semantics and the existing-icon
+  conversions are documented in components/display/icons/ICON_STORAGE.md.
 
 The five generated C files are:
   components/display/icons/password_icon.c
