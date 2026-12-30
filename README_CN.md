@@ -225,5 +225,7 @@ idf.py flash # 请按住 BOOT 键使 ESP32S3 进入下载模式
 
 在 `build` 目录下可找到固件文件 `esp32_keyboard.bin`，将其烧录到 ESP32S3 开发板即可。注意：本项目复用了 ESP32S3 的 TX0/RX0 引脚，默认情况下 UART0 不会输出调试日志。
 
+**Flash 布局迁移：** 固件现已面向 8 MB flash，提供两个 0x3f0000 的 OTA 应用分区（`ota_0` 位于 `0x10000`，`ota_1` 位于 `0x400000`）。此前使用旧 4 MB 布局（`ota_1` 位于 `0x200000`）烧录的键盘，必须通过 USB 完整重新烧录新的分区表和固件（按住 BOOT 键执行 `idf.py flash`）；仅从旧布局进行 OTA 更新不够。`nvs`、`otadata` 与 `phy_init` 的偏移保持不变，因此现有 NVS 数据仍位于原地址。完整重刷后，双 OTA 更新将在 8 MB 布局上正常工作。
+
 ### 许可证
 tmk_core 和 quantum 采用 GPL-2.0 或更高版本授权。新增代码采用 GPL-3.0 或更高版本授权。具体许可证信息请参阅各文件。

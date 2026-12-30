@@ -2304,6 +2304,107 @@ def _check_a8_icon(errors, icons_dir, symbol, filename, w, h, min_pixels):
     return data
 
 
+def check_board_flash_and_partition_invariants(root, errors):
+    defaults_path = root / "sdkconfig.defaults"
+    sdkconfig_path = root / "sdkconfig"
+    partitions_path = root / "partitions.csv"
+    for label, path in (
+        ("sdkconfig.defaults", defaults_path),
+        ("sdkconfig", sdkconfig_path),
+        ("partitions.csv", partitions_path),
+    ):
+        if not path.is_file():
+            errors.append(f"board layout: missing {label}")
+    if any(not path.is_file() for path in (defaults_path, sdkconfig_path, partitions_path)):
+        return
+
+    flash_size_selection = re.compile(
+        r"CONFIG_ESPTOOLPY_FLASHSIZE_(?:1MB|2MB|4MB|16MB|32MB|64MB|128MB)=y"
+    )
+
+    def reject_conflicting_flash_size(label, lines):
+        for line in sorted(lines):
+            if flash_size_selection.fullmatch(line):
+                errors.append(f"{label}: conflicting flash size selection {line!r}")
+            elif line.startswith('CONFIG_ESPTOOLPY_FLASHSIZE="') and line != (
+                'CONFIG_ESPTOOLPY_FLASHSIZE="8MB"'
+            ):
+                errors.append(f"{label}: conflicting flash size string {line!r}")
+
+    defaults_lines = set(defaults_path.read_text(encoding="utf-8").splitlines())
+    for line in (
+        "CONFIG_ESPTOOLPY_FLASHSIZE_4MB=",
+        "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y",
+        'CONFIG_ESPTOOLPY_FLASHSIZE="8MB"',
+        "CONFIG_ESPTOOLPY_FLASHSIZE_DETECT=y",
+    ):
+        if line not in defaults_lines:
+            errors.append(f"sdkconfig.defaults: missing {line!r}")
+    reject_conflicting_flash_size("sdkconfig.defaults", defaults_lines)
+
+    sdkconfig_lines = set(sdkconfig_path.read_text(encoding="utf-8").splitlines())
+    for line in (
+        "# CONFIG_ESPTOOLPY_FLASHSIZE_4MB is not set",
+        "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y",
+        'CONFIG_ESPTOOLPY_FLASHSIZE="8MB"',
+        "CONFIG_TINYUSB_HID_COUNT=2",
+    ):
+        if line not in sdkconfig_lines:
+            errors.append(f"sdkconfig: missing {line!r}")
+    reject_conflicting_flash_size("sdkconfig", sdkconfig_lines)
+
+    partitions = {}
+    for raw_line in partitions_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = [field.strip() for field in line.split(",")]
+        if len(fields) < 5:
+            errors.append(f"partitions.csv: malformed row {raw_line!r}")
+            continue
+        name, kind, subtype, offset_text, size_text = fields[:5]
+        try:
+            offset = int(offset_text, 0)
+            size = int(size_text, 0)
+        except ValueError:
+            errors.append(f"partitions.csv: non-numeric offset/size in {raw_line!r}")
+            continue
+        partitions[name] = (kind, subtype, offset, size)
+
+    expected = {
+        "nvs": ("data", "nvs", 0x9000, 0x4000),
+        "otadata": ("data", "ota", 0xD000, 0x2000),
+        "phy_init": ("data", "phy", 0xF000, 0x1000),
+        "ota_0": ("app", "ota_0", 0x10000, 0x3F0000),
+        "ota_1": ("app", "ota_1", 0x400000, 0x3F0000),
+    }
+    for name, (kind, subtype, offset, size) in expected.items():
+        actual = partitions.get(name)
+        if actual != (kind, subtype, offset, size):
+            errors.append(
+                f"partitions.csv: {name} is {actual!r}, expected "
+                f"{(kind, subtype, offset, size)!r}"
+            )
+    for name in sorted(set(partitions) - set(expected)):
+        errors.append(f"partitions.csv: unexpected partition {name!r}")
+
+    for name, (_kind, _subtype, offset, size) in partitions.items():
+        if offset % 0x1000 or size % 0x1000:
+            errors.append(f"partitions.csv: {name} is not 4KB aligned")
+        if offset + size > 0x800000:
+            errors.append(f"partitions.csv: {name} exceeds 8MB flash")
+
+    ordered = sorted(partitions.items(), key=lambda item: item[1][2])
+    for (first_name, (_, _, first_offset, first_size)), (
+        second_name,
+        (_, _, second_offset, _),
+    ) in zip(ordered, ordered[1:]):
+        if first_offset + first_size > second_offset:
+            errors.append(
+                f"partitions.csv: {first_name} overlaps {second_name}"
+            )
+
+
 def check_password_icon_invariants(root, errors):
     display_dir = root / "components" / "display"
     icons_dir = display_dir / "icons"
@@ -2623,6 +2724,7 @@ def main():
     check_ble_power_and_fsm_invariants(root, errors)
     check_menu_timeout_invariants(root, errors)
     check_password_icon_invariants(root, errors)
+    check_board_flash_and_partition_invariants(root, errors)
 
     if errors:
         for error in errors:
@@ -2640,7 +2742,8 @@ def main():
         "graphical widget (LVGL 9 textarea/checkbox/button/flag, checkbox indicator padding) "
         "and Password-visit entry/exit lock-branch invariants hold; "
         "password menu Lucide icon wiring, A8 mask format, regeneration provenance, recolor consumer coverage and distinct shapes hold; "
-        "monochrome display icons use A8 masks and colored icons keep their formats"
+        "monochrome display icons use A8 masks and colored icons keep their formats; "
+        "8MB flash defaults and 8MB dual-OTA partition layout (0x3f0000 slots, aligned, non-overlapping) hold"
     )
     return 0
 

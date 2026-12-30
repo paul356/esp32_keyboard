@@ -3,8 +3,10 @@
 The display icons are LVGL 9 image descriptors backed by const C arrays. The
 Password menu uses Lucide icons; the remaining icons are the existing project
 assets. This note records the storage audit and the conversion rules used to
-fit the Lucide icons inside the existing application partition without
-changing partition, flash, OTA or sdkconfig settings.
+fit the Lucide icons inside the then-current 0x1f0000 (2 MB) application
+partition without changing partition, flash, OTA or sdkconfig settings.
+Issue #77 later enabled 8 MB flash and expanded both OTA app slots to
+0x3f0000; the icon-compression history below is preserved as recorded.
 
 ## Supported compact format
 
@@ -71,8 +73,10 @@ All 32 `.c` icon files: **394,562 -> 326,976 bytes (-67,586 bytes)**.
 Linked firmware icon payload (all files actually pulled into the ELF):
 **348,354 -> 280,768 bytes (-67,586 bytes)** relative to round 1; versus the
 baseline linked payload of 261,714 bytes this is a net increase of 19,054
-bytes, leaving room under the 22,016-byte application budget. The three
-unlinked files account for 46,208 unchanged bytes not present in the ELF.
+bytes, leaving room under the 22,016-byte application budget of the
+then-current 0x1f0000 slot (issue #77 now provides a 0x3f0000 slot on 8 MB
+flash). The three unlinked files account for 46,208 unchanged bytes not
+present in the ELF.
 
 ## Conversion rules
 
