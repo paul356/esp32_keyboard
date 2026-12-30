@@ -13,7 +13,8 @@
  * Content rows:
  *   - list: 3 rows * 15 px + 2 * 1 px gaps = 47 px <= 48 px
  *   - setup: two 20 px masked field cards + 2 px gap = 42 px <= 48 px
- *   - add form: name 12 px + mode 14 px + options 22 px = 48 px
+ *   - add form: name 12 px + mode 14 px + options 22 px (2 x 11 px
+ *     checkbox rows with zero indicator padding) = 48 px
  *   - confirm: prompt 16 px + gap 2 px + buttons 18 px = 36 px <= 48 px
  */
 
@@ -61,8 +62,12 @@
     (PW_NAME_CARD_HEIGHT_PX + PW_FIELD_ROW_GAP_PX + PW_FIELD_ROW_HEIGHT_PX)
 
 #define PW_FORM_NAME_ROW_HEIGHT_PX    12u
+#define PW_FORM_NAME_LABEL_WIDTH_PX   34u
+#define PW_FORM_NAME_VALUE_WIDTH_PX \
+    (PW_CONTENT_WIDTH_PX - PW_FORM_NAME_LABEL_WIDTH_PX)
 #define PW_FORM_MODE_ROW_HEIGHT_PX    14u
-#define PW_FORM_OPTIONS_HEIGHT_PX     22u
+#define PW_FORM_CHECKBOX_HEIGHT_PX    11u
+#define PW_FORM_OPTIONS_HEIGHT_PX     (2u * PW_FORM_CHECKBOX_HEIGHT_PX)
 #define PW_FORM_HEIGHT_PX \
     (PW_FORM_NAME_ROW_HEIGHT_PX + PW_FORM_MODE_ROW_HEIGHT_PX + \
      PW_FORM_OPTIONS_HEIGHT_PX)
@@ -73,3 +78,5 @@
 #define PW_FORM_MANUAL_LABEL_WIDTH_PX 70u
 #define PW_FORM_MANUAL_VALUE_WIDTH_PX \
     (PW_CONTENT_WIDTH_PX - PW_FORM_MANUAL_LABEL_WIDTH_PX)
+#define PW_AUTH_HEIGHT_PX \
+    (PW_FIELD_ROW_HEIGHT_PX + PW_FIELD_ROW_GAP_PX + PW_CONFIRM_BUTTON_HEIGHT_PX)

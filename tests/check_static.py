@@ -1243,6 +1243,163 @@ def check_password_backup_invariants(root, errors):
         load_body = gui_functions.get("password_gui_load_entries")
         if load_body is None or "list_loaded = true" not in load_body:
             errors.append("keyboard_gui_passwords.c: load_entries must record successful loads")
+
+        # Graphical widget conventions: real textareas/checkboxes/buttons and
+        # masked password inputs, not text-only pseudo-dialogs.
+        for widget_call in ("lv_textarea_create", "lv_checkbox_create",
+                            "lv_button_create", "lv_textarea_set_password_mode"):
+            if widget_call not in gui:
+                errors.append(
+                    f"keyboard_gui_passwords.c: graphical forms must use {widget_call}"
+                )
+        field_row_body = _c_function_body(gui, "password_gui_make_field_row")
+        if field_row_body is None or "password_gui_make_textarea" not in field_row_body:
+            errors.append(
+                "keyboard_gui_passwords.c: masked field rows must use a real masked textarea"
+            )
+        checkbox_maker_body = gui_functions.get("password_gui_make_checkbox")
+        if (checkbox_maker_body is None or
+                not re.search(
+                    r"lv_obj_set_style_pad_all\s*\(\s*cb\s*,\s*0\s*,\s*"
+                    r"LV_PART_INDICATOR\s*\)",
+                    checkbox_maker_body)):
+            errors.append(
+                "keyboard_gui_passwords.c: checkbox indicator padding must be zero "
+                "(prevents a 15 px marker clipping in 11 px rows)"
+            )
+        if not re.search(
+                r"password_gui_make_checkbox\s*\([^;]*PW_FORM_CHECKBOX_HEIGHT_PX",
+                gui):
+            errors.append(
+                "keyboard_gui_passwords.c: charset checkbox rows must use "
+                "PW_FORM_CHECKBOX_HEIGHT_PX"
+            )
+
+        # Deferred auth: Add/Delete must open their form/list first.
+        reset_body = _c_function_body(gui, "password_gui_reset_flow")
+        if reset_body is None:
+            errors.append("keyboard_gui_passwords.c: missing password_gui_reset_flow")
+        else:
+            for forbidden_call in ("password_manager_unlock",
+                                   "password_manager_setup_local"):
+                if re.search(r"\b" + forbidden_call + r"\s*\(", reset_body):
+                    errors.append(
+                        "keyboard_gui_passwords.c: reset_flow must not authenticate eagerly"
+                    )
+            if not re.search(
+                    r"case\s+PW_GUI_ADD\s*:\s*gui->state\s*=\s*ADD_STATE_FORM\s*;",
+                    reset_body):
+                errors.append(
+                    "keyboard_gui_passwords.c: Add must start on the form, not auth"
+                )
+            if not re.search(
+                    r"case\s+PW_GUI_DELETE\s*:\s*gui->state\s*=\s*DELETE_STATE_SELECT\s*;",
+                    reset_body):
+                errors.append(
+                    "keyboard_gui_passwords.c: Delete must start on the record list, not auth"
+                )
+        load_select_body = _c_function_body(gui, "password_gui_load_select")
+        if load_select_body is None:
+            errors.append("keyboard_gui_passwords.c: missing password_gui_load_select")
+        else:
+            for forbidden_call in ("password_manager_unlock",
+                                   "password_manager_setup_local"):
+                if re.search(r"\b" + forbidden_call + r"\s*\(", load_select_body):
+                    errors.append(
+                        "keyboard_gui_passwords.c: load_select must not authenticate eagerly"
+                    )
+            if ("DELETE_STATE_UNLOCK" in load_select_body or
+                    not re.search(
+                        r"if\s*\(\s*gui->mode\s*==\s*PW_GUI_DELETE\s*\)\s*\{\s*"
+                        r"gui->state\s*=\s*DELETE_STATE_SELECT\s*;\s*\}\s*else\s*"
+                        r"\{\s*gui->state\s*=\s*INPUT_STATE_SELECT\s*;\s*\}",
+                        load_select_body)):
+                errors.append(
+                    "keyboard_gui_passwords.c: load_select must open the Delete "
+                    "selection list (DELETE_STATE_SELECT), not auth"
+                )
+        prepare_body = _c_function_body(gui, "password_gui_prepare")
+        if (prepare_body is None or "password_gui_load_select" not in prepare_body or
+                not re.search(r"PW_GUI_INPUT\s*\|\|\s*mode\s*==\s*PW_GUI_DELETE",
+                              prepare_body)):
+            errors.append(
+                "keyboard_gui_passwords.c: prepare must route Delete through load_select"
+            )
+        if "password_manager_is_unlocked" not in gui:
+            errors.append(
+                "keyboard_gui_passwords.c: vault operations must reuse visit unlock state"
+            )
+
+        # Lock audit: vault locking may only happen in the Password-visit
+        # navigation hook or an explicit lock helper called by it.
+        nav_name = "keyboard_gui_passwords_on_menu_navigate"
+        nav_hook_body = gui_functions.get(nav_name)
+        direct_lock_callers = {
+            name for name, body in gui_functions.items()
+            if re.search(r"\bpassword_manager_lock\s*\(", body)
+        }
+        if nav_hook_body is None:
+            errors.append(
+                "keyboard_gui_passwords.c: missing Password visit navigation hook"
+            )
+        else:
+            if "password_gui_item_in_visit" not in nav_hook_body:
+                errors.append(
+                    "keyboard_gui_passwords.c: visit navigation hook must classify "
+                    "Password screens"
+                )
+            lock_helpers = {
+                name for name in direct_lock_callers
+                if name != nav_name and
+                re.search(r"\b" + re.escape(name) + r"\s*\(", nav_hook_body)
+            }
+            stray_lock_callers = direct_lock_callers - {nav_name} - lock_helpers
+            if stray_lock_callers:
+                errors.append(
+                    "keyboard_gui_passwords.c: password_manager_lock may only run in "
+                    "keyboard_gui_passwords_on_menu_navigate or a helper it calls "
+                    "(found: " + ", ".join(sorted(stray_lock_callers)) + ")"
+                )
+            lock_targets = ["password_manager_lock"] + sorted(lock_helpers)
+
+            def nav_block_locks(body):
+                return any(
+                    re.search(r"\b" + re.escape(target) + r"\s*\(", body)
+                    for target in lock_targets
+                )
+
+            nav_blocks = _find_if_blocks(nav_hook_body)
+
+            def nav_cond(block):
+                return re.sub(r"\s+", "", block["cond"])
+
+            route_block = next(
+                (block for block in nav_blocks if nav_cond(block) == "to_in"),
+                None,
+            )
+            entry_block = None
+            if route_block is not None:
+                entry_block = next(
+                    (block for block in _find_if_blocks(route_block["then_body"])
+                     if nav_cond(block) == "!from_in"),
+                    None,
+                )
+            if (route_block is None or entry_block is None or
+                    not nav_block_locks(entry_block["then_body"])):
+                errors.append(
+                    "keyboard_gui_passwords.c: visit nav hook must lock when entering "
+                    "a Password visit"
+                )
+            exit_block = next(
+                (block for block in nav_blocks
+                 if nav_cond(block) == "from_in&&s_password_visit_active"),
+                None,
+            )
+            if exit_block is None or not nav_block_locks(exit_block["then_body"]):
+                errors.append(
+                    "keyboard_gui_passwords.c: visit nav hook must lock in the "
+                    "Password-menu exit branch (leave/timeout)"
+                )
     if not picker_src.is_file() or not picker_hdr.is_file():
         errors.append("missing password_picker_policy.c/.h")
     else:
@@ -1745,15 +1902,20 @@ def check_menu_timeout_invariants(root, errors):
     else:
         post_pos = nav_body.find("post_gui_func")
         target_pos = nav_body.find("s_menu_context.current_menu = target")
+        hook_pos = nav_body.find("keyboard_gui_passwords_on_menu_navigate")
         prepare_pos = nav_body.find("prepare_gui_func(target)")
         active_pos = nav_body.find("s_menu_context.menu_active =")
         touch_pos = nav_body.rfind("menu_state_touch_activity")
-        positions = [post_pos, target_pos, prepare_pos, active_pos, touch_pos]
+        positions = [post_pos, target_pos, hook_pos, prepare_pos, active_pos, touch_pos]
         if min(positions) < 0 or positions != sorted(positions):
             errors.append(
-                "menu_state_machine.c: menu_navigate_to must refresh activity "
-                "after post, target assignment, prepare_gui_func and menu_active"
+                "menu_state_machine.c: menu_navigate_to must notify the password visit "
+                "hook after post/target and refresh activity after prepare/menu_active"
             )
+    if event_body is None or "keyboard_gui_passwords_handle_escape" not in event_body:
+        errors.append(
+            "menu_state_machine.c: Escape must let password inner prompts cancel first"
+        )
 
     for func_name in ("menu_focus_next_child", "menu_focus_prev_child"):
         focus_body = _c_function_body(menu_code, func_name)
@@ -2104,7 +2266,9 @@ def main():
         "mouse report ID/descriptor and mouse-path routing invariants hold; "
         "encrypted vault backup/admin GATT, name-key and read-only invariants hold; "
         "BLE battery-idle deinit, pure-C FSM/sequencer, monotonic tokens, teardown sleep-safety and Report Target isolation invariants hold; "
-        "menu timeout event/navigation/render refresh, update-rate transitions, typing pause and password timing invariants hold"
+        "menu timeout event/navigation/render refresh, update-rate transitions, typing pause, password timing, "
+        "graphical widget (LVGL 9 textarea/checkbox/button/flag, checkbox indicator padding) "
+        "and Password-visit entry/exit lock-branch invariants hold"
     )
     return 0
 
