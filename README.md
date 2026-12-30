@@ -225,5 +225,7 @@ idf.py flash # Please hold BOOT low to put ESP32S3 in download mode
 
 In `build` directory you will find the bin file `esp32_keyboard.bin`. Flash this firmware to your ESP32S3 development board. Be aware I repurpose the TX0/RX0 ports of ESP32S3, UART0 won't output debug logs by default.
 
+**Flash layout migration:** Firmware now targets 8 MB flash with two 0x3f0000 OTA app slots (`ota_0` at `0x10000`, `ota_1` at `0x400000`). Existing keyboards flashed with the old 4 MB layout (`ota_1` at `0x200000`) must perform a full/USB re-flash of the new partition table and firmware (`idf.py flash` with BOOT held low); an OTA-only update from the old layout is not sufficient. The `nvs`, `otadata` and `phy_init` offsets are unchanged, so existing NVS data stays at its current address. After the full re-flash, dual-OTA updates work on the 8 MB layout.
+
 ### License
 tmk_core and quantum are licensed under GPL-2.0 or latter. The new code is licensed under GPL-3.0 and latter. Please refer to each file for adopted licenses.
