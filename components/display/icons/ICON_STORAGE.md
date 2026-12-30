@@ -6,11 +6,12 @@ assets. This note records the storage audit and conversion rules.
 
 Issue #76 compressed the monochrome display icons to A8 masks and temporarily
 replaced the five Password menu icons with A8 masks to fit the then-current
-0x1f0000 (2 MB) application partition; its history is recorded below. Issue #77
-enabled 8 MB flash and expanded both OTA app slots to 0x3f0000. Issue #79 uses
-that headroom to restore full-color RGB565A8 rendering for the five Password
-menu icons only, keeping the issue #76 A8 compressions for `bluetooth_target`,
-`bluetooth_on` and `plug_on` and keeping every other icon unchanged.
+0x1f0000 (2 MB) application partition; the inventory and conversion notes
+below record those changes. Issue #77 enabled 8 MB flash and expanded both OTA
+app slots to 0x3f0000. Issue #79 uses that headroom to restore full-color
+RGB565A8 rendering for the five Password menu icons only, keeping the issue #76
+A8 compressions for `bluetooth_target`, `bluetooth_on` and `plug_on` and
+keeping every other icon unchanged.
 
 ## Supported formats
 
@@ -155,7 +156,7 @@ white grid glyph is unchanged and tinted white by `create_menu_icon`.
 
 ## Provenance and licensing
 
-- The five Password icons are from Lucide 1.96.0 (tag
+- The five Password icons are from Lucide 1.96.0 (tag `1.96.0`, commit
   `92e9f3192b35c5ef10375626234e68bf29afde52`), pinned by SHA-256 in
   `tools/generate_password_icons.py` and `LUCIDE_LICENSE.txt`. The Lucide ISC
   license and Feather-derived MIT notice are copied verbatim in
