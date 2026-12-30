@@ -1,17 +1,24 @@
 # Display icon storage
 
 The display icons are LVGL 9 image descriptors backed by const C arrays. The
-Password menu uses Lucide icons; the remaining icons are the existing project
-assets. This note records the storage audit and conversion rules.
+five Password menu icons are original project matte palette-block rounded-tile
+pictograms (Variant B, GPL-3.0-or-later); the remaining icons are the existing
+project assets. This note records the storage audit, style and conversion
+rules.
 
 Issue #76 compressed the monochrome display icons to A8 masks and temporarily
 replaced the five Password menu icons with A8 masks to fit the then-current
 0x1f0000 (2 MB) application partition; the inventory and conversion notes
 below record those changes. Issue #77 enabled 8 MB flash and expanded both OTA
-app slots to 0x3f0000. Issue #79 uses that headroom to restore full-color
-RGB565A8 rendering for the five Password menu icons only, keeping the issue #76
-A8 compressions for `bluetooth_target`, `bluetooth_on` and `plug_on` and
-keeping every other icon unchanged.
+app slots to 0x3f0000. Issue #79 used that headroom to restore full-color
+RGB565A8 rendering for the five Password menu icons only, keeping the issue
+#76 A8 compressions for `bluetooth_target`, `bluetooth_on` and `plug_on` and
+keeping every other icon unchanged. Issue #81 restyled only the five Password
+icons as matte palette-block rounded-tile pictograms matching the existing
+menu icon family; their dimensions, RGB565A8 format and 17328-byte size are
+unchanged. Variant B is the reversible default selected after preview review
+pending user confirmation; Variant A (unified midnight/navy tile) was the
+alternative direction and can be substituted by regenerating the five icons.
 
 ## Supported formats
 
@@ -55,12 +62,13 @@ pre-existing RGB565A8 format.
 
 ## Inventory
 
-The current inventory below is issue #79. The only change from issue #76 is
-the five Password icons: each went from A8 76x76 5776 bytes to RGB565A8 76x76
-17328 bytes (+11552 bytes, +57760 bytes total). Every other file is unchanged
-from issue #76. `Linked` means the map is present in the baseline
-`esp32_keyboard.elf`; unlinked files are kept intact because they are still
-declared in `menu_icons.h` and are referenced by commented-out menu entries.
+The current inventory below is issue #81. All icon formats and byte sizes are
+unchanged from issue #79/#80; issue #81 only replaces the pixel content and
+provenance of the five Password icons (still RGB565A8, 76x76, 17328 bytes
+each). Every other file is unchanged from issue #76. `Linked` means the map
+is present in the baseline `esp32_keyboard.elf`; unlinked files are kept
+intact because they are still declared in `menu_icons.h` and are referenced
+by commented-out menu entries.
 
 | File | Symbol | Current format, dims, bytes | Delta vs #76 | Linked / consumer |
 | --- | --- | --- | ---: | --- |
@@ -83,11 +91,11 @@ declared in `menu_icons.h` and are referenced by commented-out menu entries.
 | `led_icon.c` | `led_icon` | RGB565, 76x76, 11552 | 0 | Menu LED |
 | `led_pattern_icon.c` | `led_pattern_icon` | RGB565A8, 76x76, 17328 | 0 | Menu LED Pattern |
 | `lower_case_letter.c` | `lower_case_letter` | RGB565, 45x45, 4050 | 0 | Keyboard info caps status |
-| `password_add_icon.c` | `password_add_icon` | RGB565A8, 76x76, 17328 | **+11552** | Menu Add Password; Lucide `circle-plus`; full-color |
-| `password_delete_icon.c` | `password_delete_icon` | RGB565A8, 76x76, 17328 | **+11552** | Menu Delete Password; Lucide `trash`; full-color |
-| `password_icon.c` | `password_icon` | RGB565A8, 76x76, 17328 | **+11552** | Menu Passwords; Lucide `key-round`; full-color |
-| `password_input_icon.c` | `password_input_icon` | RGB565A8, 76x76, 17328 | **+11552** | Menu Input Password; Lucide `keyboard`; full-color |
-| `password_list_icon.c` | `password_list_icon` | RGB565A8, 76x76, 17328 | **+11552** | Menu List Passwords; Lucide `list`; full-color |
+| `password_add_icon.c` | `password_add_icon` | RGB565A8, 76x76, 17328 | **+11552** | Menu Add Password; custom matte palette-block tile, azure plus |
+| `password_delete_icon.c` | `password_delete_icon` | RGB565A8, 76x76, 17328 | **+11552** | Menu Delete Password; custom matte palette-block tile, coral trash can |
+| `password_icon.c` | `password_icon` | RGB565A8, 76x76, 17328 | **+11552** | Menu Passwords; custom matte palette-block tile, golden key |
+| `password_input_icon.c` | `password_input_icon` | RGB565A8, 76x76, 17328 | **+11552** | Menu Input Password; custom matte palette-block tile, mint keyboard |
+| `password_list_icon.c` | `password_list_icon` | RGB565A8, 76x76, 17328 | **+11552** | Menu List Passwords; custom matte palette-block tile, navy list |
 | `plug_on.c` | `plug_on` | A8, 45x45, 2025 | 0 | Keyboard info power status; white `image_recolor` |
 | `snake_icon.c` | `snake_icon` | RGB565, 76x76, 11552 | 0 | Menu Snake |
 | `switch_icon.c` | `switch_icon` | RGB565A8, 76x76, 17328 | 0 | Menu Toggle Bluetooth/WiFi/LED; toggle screens |
@@ -104,39 +112,116 @@ unlinked files account for 46,208 unchanged bytes not present in the ELF. All
 five Password icons are linked from the Password menu entries in
 `menu_state_machine.c`; no text fallback is used.
 
-Firmware application binary after issue #79: **2,088,608 bytes (0x1fdea0)**
+Firmware application binary after issue #81: **2,088,608 bytes (0x1fdea0)**
 against the expanded `0x3f0000` (4,128,768-byte) `ota_0`/`ota_1` slots, with
 **2,040,160 bytes (0x1f2160, 49%) free**. Issue #77's base binary was 2,030,848
 bytes (0x1efd00, 2,097,920 bytes free); the restored Password icon payload
-consumes 57,760 bytes of that headroom.
+consumes 57,760 bytes of that headroom. Issue #81 changes only icon pixel
+content/provenance, so the linked icon payload size is unchanged. The ELF
+contains all five `password_*_icon` descriptors and their 17328-byte
+`password_*_icon_map` arrays (each `0x43b0` bytes).
 
-## Password Lucide icons
+## Password matte palette-block icons (Variant B)
 
-`tools/generate_password_icons.py` rasterizes the pinned Lucide 1.96.0 SVGs
-with 4x supersampling (288x288), box-downsamples to 72x72 alpha coverage with
-integer rounding, clamps alpha below 8 to 0, and centers the 72x72 glyph on the
-76x76 canvas with a 2 px transparent border. This alpha coverage is unchanged
-from the issue #76 A8 masks.
+`tools/generate_password_icons.py` draws the five Password icons as original
+filled color SVG layers embedded in the generator (project
+GPL-3.0-or-later). The Variant B design matches the existing menu icon
+family:
 
-The RGB565 color plane is derived procedurally from that geometry: a chamfer
-distance transform gives stroke depth, a shared top-left-to-bottom-right
-gradient selects highlight/mid/shadow palette stops, an outer stroke outline
-uses the palette edge color, and diagonal bevels add light/shadow accents.
-All five icons use the same stroke weight, margin, bevel and outline finish;
-only the semantic palette differs:
+- **Shared rounded-square tile/backplate**: a full 76x76 tile with corner radius 9 px
+  and transparent rounded corners (matching the rounded-square
+  tile footprint of `games_icon`, `info_icon`, `keyboard_icon`, `wifi_icon`
+  and `switch_icon`, and the measured `switch_icon` corner profile). Each tile
+  is a single flat matte color block (`#35546F` slate, `#29BAD6` azure,
+  `#1E3A5C` navy, `#5FC7AA` mint, `#D24A3D` coral) with no gradient, sheen,
+  rim or glossy bevel. At the 72x72 menu widget size the image scales 76 ->
+  72 and keeps its full-tile optical footprint.
+- **Shared contour and lighting**: every glyph has a thick dark-navy contour
+  (`#122334`, 2.7-2.8 px stroke), the same top-left light direction, flat
+  highlight/shade accents and a small tight shadow (blurred glyph alpha,
+  5x5 Gaussian with sigma 0.8 px, offset 1.2 px right / 1.5 px down, 22% dark
+  navy). Every glyph uses 2-4 flat tonal values plus highlight/shadow accents
+  and is centered with consistent padding inside the tile.
+- **Coherent semantic palette**: the shared radius, contour, lighting and
+  palette discipline unify the set; each tile/glyph stays semantically colored
+  rather than repeating one flat hue:
 
-| Icon | Lucide name | Semantic look | Palette roles |
-| --- | --- | --- | --- |
-| `password_icon` | `key-round` | golden key | light gold highlight, gold body, dark gold shadow, brown edge |
-| `password_add_icon` | `circle-plus` | blue/cyan add badge | pale cyan highlight, `#00AAFF` accent body, deep blue shadow, navy edge |
-| `password_list_icon` | `list` | blue/white list sheet | near-white highlight, pale blue body, accent blue shadow, deep blue edge |
-| `password_input_icon` | `keyboard` | gray/cyan keyboard keys | pale cyan highlight, gray-cyan body, deep teal shadow, dark slate edge |
-| `password_delete_icon` | `trash` | coral/red trash can | light coral rim highlight, coral-red body, dark red shadow, maroon edge |
+| Icon | Tile | Shape / semantic look | Glyph palette roles | Embedded SVG SHA-256 |
+| --- | --- | --- | --- | --- |
+| `password_icon` | `#35546F` slate | golden diagonal key (round bow, shaft, two teeth) | `#F7C13A`/`#FFE88A`/`#D18A14` gold, `#122334` contour | `ba3df8d15063f910c9b4b7e449750edaf360c30ed348bfb9e546d04bc0f7cbd5` |
+| `password_add_icon` | `#29BAD6` azure | chunky white add plus with navy contour | `#FFFFFF` plus, `#BFE7F5` shade, `#122334` contour | `03b15847c0fd78763d7d9d2f2531098f13b6c59e712471cebfaef138c2f87505` |
+| `password_list_icon` | `#1E3A5C` navy | cream list sheet with three blue bullet rows | `#FCF8EC` page, `#1F7FC4` header/bars, `#155E98` shade, `#122334` contour | `8963bc859f6cbfd88a1ed23d844e67c45c0b16dc34cac14831a3ef22e36351a5` |
+| `password_input_icon` | `#5FC7AA` mint | dark-navy keyboard with white keys and spacebar | `#1E3955`/`#31577A`/`#12273B` body, `#FFFFFF`/`#D0ECF8` keys, `#122334` contour | `3e6a0266b19178e06916f610a5373cf47313e100a9a57cf777d5567f2b9c3837` |
+| `password_delete_icon` | `#D24A3D` coral | cream/white trash can with lid, handle and coral ribs | `#FFF6F0`/`#FFFFFF`/`#FFCFC4` body, `#D24A3D` ribs, `#122334` contour | `bf221484089978f918fef312ad2c00cf4b2b5c5d3300907bfeb69e3ce4f7c5a2` |
 
-Transparent pixels keep RGB565 `0x0000`; glyph pixels contain dozens of unique
-non-grayscale colors and a wide luminance range so the icons remain legible
-and colorful on both the 0x202020 unfocused and 0x404040 focused menu
-backgrounds.
+At 72x72 all five remain high-contrast with flat-tile multi-tone luminance
+ranges (about 197-222 levels in the source plane), 66-185 unique colors, a
+dark contour count of 476-710 pixels (plus dark navy tiles where applicable),
+and glyph bounding boxes 50-60 px wide/tall centered in the tile. On the
+focused menu the existing `LV_OPA_30` white recolor lightens the color plane
+by 30%; measured 72x72 focus retention keeps 98-102% of the luminance range
+and 46-66% of mean saturation, comparable to the existing menu icons, so the
+gold key, white plus, cream/blue list, dark-navy/white keyboard and
+cream/coral trash remain legible and colorful.
+
+## Rendering pipeline and provenance
+
+`tools/generate_password_icons.py` is a dev-only deterministic tool (not a
+firmware or host-test dependency). Requirements: Python 3, PyGObject with
+Rsvg 2.0 and pycairo.
+
+1. The tile and glyph SVG layers are embedded in the script (no network
+   access, no third-party icon source) and rasterized with librsvg/cairo at
+   4x supersampling (304x304) on a transparent ARGB32 surface, then box
+   downsampled to 76x76 straight RGBA.
+2. A small tight shadow is computed from the glyph alpha with a 5x5 Gaussian
+   kernel (sigma 0.8 px), offset (1.2, 1.5) px and blended over the tile at
+   22% opacity, clipped by the tile alpha so the rounded corners stay
+   transparent.
+3. The glyph layer is alpha-composited over the shadowed tile; alpha values
+   below 8 are clamped to 0; transparent pixels carry RGB565 `0x0000` and
+   alpha `0x00`.
+4. The 76x76 RGBA result is quantized to RGB565 (5-6-5) and emitted as
+   `LV_COLOR_FORMAT_RGB565A8`, 76x76, 17328 bytes (11552-byte RGB565 plane
+   followed by 5776-byte A8 alpha plane).
+5. Each generated C header records the SHA-256 of the embedded tile + glyph
+   SVG layers (`Embedded SVG SHA-256`), pinning the artwork to the generator
+   source and allowing static tests to verify the committed arrays and
+   provenance without external files.
+
+The generator writes the committed build artifacts; IDF builds and host tests
+never run it. The five generated C files are `password_icon.c`,
+`password_add_icon.c`, `password_list_icon.c`, `password_input_icon.c` and
+`password_delete_icon.c`.
+
+Regeneration (dev-only):
+
+```
+python3 tools/generate_password_icons.py
+```
+
+Optional `--output-dir DIR` selects the output directory and
+`--preview-dir DIR` writes unfocused (0x202020) and focused (0x404040, 1 px
+white border, LV_OPA_30 white recolor) 72x72 preview PNGs plus `stats.json`
+with per-icon format, alpha/coverage, SVG SHA-256, unique/non-gray colors,
+luminance range and semantic palette counts. Normal firmware builds and host
+tests never run this script.
+
+## Provenance and licensing
+
+- The five Password icons are original project artwork authored for issue
+  #81 directly in `tools/generate_password_icons.py` and generated into the
+  five `password_*_icon.c` files, licensed
+  GPL-3.0-or-later (see the repository `LICENSE`). Variant B (matte
+  palette-block tiles) is the reversible default pending user visual
+  confirmation; Variant A was the alternative unified midnight-tile design.
+  No third-party icon assets, fonts or emoji sets are used; the previous
+  third-party notice for Password icons was removed because no assets from it
+  remain. The embedded SVG SHA-256 digests above pin the exact artwork.
+- Existing icon files retain their original preambles and assets. Unchanged
+  color icons keep their exact arrays; the three monochrome conversions keep
+  the original file header and symbol names, with a comment documenting the
+  A8 conversion. No existing license notices or attributions were removed.
 
 ## Existing monochrome A8 conversions (preserved from issue #76)
 
@@ -153,31 +238,3 @@ composited pixels are unchanged. `bluetooth_target` is displayed in the menu
 container (`0x202020` unfocused, `0x404040` focused); its old opaque black
 background is now transparent and shows the container background, while the
 white grid glyph is unchanged and tinted white by `create_menu_icon`.
-
-## Provenance and licensing
-
-- The five Password icons are from Lucide 1.96.0 (tag `1.96.0`, commit
-  `92e9f3192b35c5ef10375626234e68bf29afde52`), pinned by SHA-256 in
-  `tools/generate_password_icons.py` and `LUCIDE_LICENSE.txt`. The Lucide ISC
-  license and Feather-derived MIT notice are copied verbatim in
-  `LUCIDE_LICENSE.txt`; the icon sources and the full-color rendering
-  transformation are documented there as well.
-- Existing icon files retain their original preambles and assets. Unchanged
-  color icons keep their exact arrays; the three monochrome conversions keep
-  the original file header and symbol names, with a comment documenting the
-  A8 conversion. No existing license notices or attributions were removed.
-
-## Regeneration
-
-- Password icons (dev-only; requires system Python 3 with PyGObject/Rsvg and
-  pycairo, not a firmware or host-test dependency):
-  `python3 tools/generate_password_icons.py`
-  Optional `--source-dir` uses cached pinned `icons/<name>.svg` files and
-  `--preview-dir` writes unfocused/focused contact-sheet PNGs plus `stats.json`
-  (per-icon bytes, unique/non-gray colors, alpha coverage, luminance range).
-  The script verifies all pinned SHA-256 digests and deterministically writes
-  the five `password_*_icon.c` files as RGB565A8 images. The committed C arrays
-  are the build artifacts; normal builds and tests never run this script.
-- Monochrome existing icons are one-time conversions using the rule above
-  (white pixel -> `0xFF`, black pixel -> `0x00`, same dimensions). They are
-  committed build artifacts; normal builds and tests do not regenerate them.
