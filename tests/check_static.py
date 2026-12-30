@@ -2208,6 +2208,375 @@ def check_menu_timeout_invariants(root, errors):
                 )
 
 
+_PASSWORD_ICON_ITEMS = (
+    ("Passwords", "password_icon"),
+    ("Add Password", "password_add_icon"),
+    ("List Passwords", "password_list_icon"),
+    ("Input Password", "password_input_icon"),
+    ("Delete Password", "password_delete_icon"),
+)
+
+
+_EXPECTED_ICON_FORMATS = {
+    "advanced_icon.c": ("LV_COLOR_FORMAT_RGB565", 76, 76, 5776 * 2),
+    "battery_charge.c": ("LV_COLOR_FORMAT_RGB565", 45, 45, 2025 * 2),
+    "battery_normal.c": ("LV_COLOR_FORMAT_RGB565", 45, 45, 2025 * 2),
+    "bluetooth_icon.c": ("LV_COLOR_FORMAT_RGB565", 76, 76, 5776 * 2),
+    "bluetooth_off.c": ("LV_COLOR_FORMAT_RGB565", 45, 45, 2025 * 2),
+    "bluetooth_on.c": ("LV_COLOR_FORMAT_A8", 45, 45, 2025),
+    "bluetooth_pc_pair_icon.c": ("LV_COLOR_FORMAT_RGB565A8", 76, 76, 5776 * 3),
+    "bluetooth_target.c": ("LV_COLOR_FORMAT_A8", 76, 76, 5776),
+    "games_icon.c": ("LV_COLOR_FORMAT_RGB565", 76, 76, 5776 * 2),
+    "info_icon.c": ("LV_COLOR_FORMAT_RGB565", 76, 76, 5776 * 2),
+    "keyboard_icon.c": ("LV_COLOR_FORMAT_RGB565", 76, 76, 5776 * 2),
+    "keyboard_lock_icon.c": ("LV_COLOR_FORMAT_RGB565A8", 76, 76, 5776 * 3),
+    "keyboard_logging_icon.c": ("LV_COLOR_FORMAT_RGB565A8", 76, 76, 5776 * 3),
+    "keyboard_meter_icon.c": ("LV_COLOR_FORMAT_RGB565A8", 76, 76, 5776 * 3),
+    "keyboard_reset_meter_banner.c": ("LV_COLOR_FORMAT_RGB565", 228, 76, 17328 * 2),
+    "keyboard_reset_meter_icon.c": ("LV_COLOR_FORMAT_RGB565A8", 76, 76, 5776 * 3),
+    "led_icon.c": ("LV_COLOR_FORMAT_RGB565", 76, 76, 5776 * 2),
+    "led_pattern_icon.c": ("LV_COLOR_FORMAT_RGB565A8", 76, 76, 5776 * 3),
+    "lower_case_letter.c": ("LV_COLOR_FORMAT_RGB565", 45, 45, 2025 * 2),
+    "password_add_icon.c": ("LV_COLOR_FORMAT_A8", 76, 76, 5776),
+    "password_delete_icon.c": ("LV_COLOR_FORMAT_A8", 76, 76, 5776),
+    "password_icon.c": ("LV_COLOR_FORMAT_A8", 76, 76, 5776),
+    "password_input_icon.c": ("LV_COLOR_FORMAT_A8", 76, 76, 5776),
+    "password_list_icon.c": ("LV_COLOR_FORMAT_A8", 76, 76, 5776),
+    "plug_on.c": ("LV_COLOR_FORMAT_A8", 45, 45, 2025),
+    "snake_icon.c": ("LV_COLOR_FORMAT_RGB565", 76, 76, 5776 * 2),
+    "switch_icon.c": ("LV_COLOR_FORMAT_RGB565A8", 76, 76, 5776 * 3),
+    "upper_case_letter.c": ("LV_COLOR_FORMAT_RGB565", 45, 45, 2025 * 2),
+    "wifi_icon.c": ("LV_COLOR_FORMAT_RGB565", 76, 76, 5776 * 2),
+    "wifi_off.c": ("LV_COLOR_FORMAT_RGB565", 45, 45, 2025 * 2),
+    "wifi_on.c": ("LV_COLOR_FORMAT_RGB565", 45, 45, 2025 * 2),
+    "wifi_setting_icon.c": ("LV_COLOR_FORMAT_RGB565", 76, 76, 5776 * 2),
+}
+
+
+def _parse_icon_array(code, symbol):
+    match = re.search(
+        r"uint8_t\s+" + symbol + r"_map\[\]\s*=\s*\{(.*?)\n\};",
+        code,
+        re.S,
+    )
+    if match is None:
+        return None
+    return bytes(
+        int(hex_byte, 16)
+        for hex_byte in re.findall(r"0x([0-9a-fA-F]{2})", match.group(1))
+    )
+
+
+def _check_a8_icon(errors, icons_dir, symbol, filename, w, h, min_pixels):
+    icon_path = icons_dir / filename
+    if not icon_path.is_file():
+        errors.append(f"icons: missing icons/{filename}")
+        return None
+    code = strip_c(icon_path.read_text(encoding="utf-8"))
+    expected = (
+        (r"const\s+lv_image_dsc_t\s+" + symbol + r"\s*=", "image descriptor"),
+        (r"\.header\.cf\s*=\s*LV_COLOR_FORMAT_A8\s*,", "A8 color format"),
+        (r"\.header\.magic\s*=\s*LV_IMAGE_HEADER_MAGIC\s*,", "image header magic"),
+        (r"\.header\.w\s*=\s*" + str(w) + r"\s*,", f"width {w}"),
+        (r"\.header\.h\s*=\s*" + str(h) + r"\s*,", f"height {h}"),
+        (r"\.data_size\s*=\s*" + str(w * h) + r"\s*,", f"data_size {w * h}"),
+        (r"\.data\s*=\s*" + symbol + r"_map\s*,", "map data pointer"),
+    )
+    for pattern, description in expected:
+        if not re.search(pattern, code):
+            errors.append(f"{filename}: missing {description}")
+    data = _parse_icon_array(code, symbol)
+    if data is None:
+        errors.append(f"{filename}: missing {symbol}_map array")
+        return None
+    if len(data) != w * h:
+        errors.append(f"{filename}: expected {w * h} bytes, found {len(data)}")
+        return None
+    nonzero = [value for value in data if value]
+    if len(nonzero) < min_pixels:
+        errors.append(
+            f"{filename}: alpha mask appears blank or too small ({len(nonzero)} pixels)"
+        )
+    if any(0 < value < 8 for value in data):
+        errors.append(f"{filename}: alpha below threshold 8 remains in A8 mask")
+    if max(data) != 255:
+        errors.append(f"{filename}: expected full-opacity mask pixels")
+    return data
+
+
+def check_password_icon_invariants(root, errors):
+    display_dir = root / "components" / "display"
+    icons_dir = display_dir / "icons"
+    cmake_path = display_dir / "CMakeLists.txt"
+    icons_hdr_path = display_dir / "private_include" / "menu_icons.h"
+    menu_path = display_dir / "menu_state_machine.c"
+    nonleaf_path = display_dir / "keyboard_gui_nonleaf_menu.c"
+    license_path = icons_dir / "LUCIDE_LICENSE.txt"
+    storage_path = icons_dir / "ICON_STORAGE.md"
+    generator_path = root / "tools" / "generate_password_icons.py"
+    info_path = display_dir / "keyboard_gui_keyboard_info.c"
+
+    required_files = (
+        ("components/display/CMakeLists.txt", cmake_path),
+        ("components/display/private_include/menu_icons.h", icons_hdr_path),
+        ("components/display/menu_state_machine.c", menu_path),
+        ("components/display/keyboard_gui_keyboard_info.c", info_path),
+        ("components/display/icons/LUCIDE_LICENSE.txt", license_path),
+        ("components/display/icons/ICON_STORAGE.md", storage_path),
+        ("tools/generate_password_icons.py", generator_path),
+    )
+    missing = False
+    for label, path in required_files:
+        if not path.is_file():
+            errors.append(f"password icons: missing {label}")
+            missing = True
+    if missing:
+        return
+
+    cmake = cmake_path.read_text(encoding="utf-8")
+    header = strip_c(icons_hdr_path.read_text(encoding="utf-8"))
+    menu = menu_path.read_text(encoding="utf-8")
+    license_text = license_path.read_text(encoding="utf-8")
+    storage_text = storage_path.read_text(encoding="utf-8")
+    info = strip_c(info_path.read_text(encoding="utf-8"))
+    generator = generator_path.read_text(encoding="utf-8")
+
+    for token in ("ISC License", "The MIT License (MIT)", "1.96.0"):
+        if token not in license_text:
+            errors.append(f"LUCIDE_LICENSE.txt: missing {token!r}")
+    if "generate_password_icons.py" not in license_text:
+        errors.append("LUCIDE_LICENSE.txt: must document the regeneration script")
+    if "1.96.0" not in generator or "f8cdea843754ed360e36b04bf6aa2c2b3610935dd39ffc685a36c4d0a05be248" not in generator:
+        errors.append(
+            "generate_password_icons.py: must pin the Lucide tag and source checksums"
+        )
+    for token in (
+        "A8",
+        "bluetooth_target",
+        "bluetooth_on",
+        "plug_on",
+        "password_icon",
+        "generate_password_icons.py",
+    ):
+        if token not in storage_text:
+            errors.append(f"ICON_STORAGE.md: missing {token!r}")
+
+    if nonleaf_path.is_file():
+        nonleaf = strip_c(nonleaf_path.read_text(encoding="utf-8"))
+        if "lv_label_create" not in nonleaf or "icon_img" not in nonleaf:
+            errors.append(
+                "keyboard_gui_nonleaf_menu.c: text fallback for icon-less items must remain"
+            )
+        nonleaf_functions = _extract_functions(nonleaf)
+        create_menu_icon = nonleaf_functions.get("create_menu_icon", "")
+        if not re.search(
+            r"lv_image_set_src\(\s*img\s*,\s*icon_img\s*\)\s*;\s*"
+            r"lv_obj_set_style_image_recolor\(\s*img\s*,\s*lv_color_white\(\)\s*,\s*0\s*\)\s*;",
+            create_menu_icon,
+        ):
+            errors.append(
+                "keyboard_gui_nonleaf_menu.c: menu icons must set white "
+                "image_recolor unconditionally for A8 masks"
+            )
+        if not re.search(
+            r"lv_obj_set_style_image_recolor_opa\(\s*img\s*,\s*LV_OPA_30\s*,\s*0\s*\)\s*;",
+            create_menu_icon,
+        ):
+            errors.append(
+                "keyboard_gui_nonleaf_menu.c: focused menu icon recolor_opa behavior must remain"
+            )
+    else:
+        errors.append("missing components/display/keyboard_gui_nonleaf_menu.c")
+
+    if not re.search(
+        r"lv_image_set_src\(\s*gui->ble_status_img\s*,\s*&bluetooth_off\s*\)\s*;\s*"
+        r"lv_obj_set_style_image_recolor\(\s*gui->ble_status_img\s*,\s*lv_color_white\(\)\s*,\s*0\s*\)\s*;",
+        info,
+    ):
+        errors.append(
+            "keyboard_gui_keyboard_info.c: ble_status_img must set white image_recolor for bluetooth_on A8 mask"
+        )
+    if not re.search(
+        r"lv_image_set_src\(\s*gui->power_status_img\s*,\s*&battery_normal\s*\)\s*;\s*"
+        r"lv_obj_set_style_image_recolor\(\s*gui->power_status_img\s*,\s*lv_color_white\(\)\s*,\s*0\s*\)\s*;",
+        info,
+    ):
+        errors.append(
+            "keyboard_gui_keyboard_info.c: power_status_img must set white image_recolor for plug_on A8 mask"
+        )
+    if not re.search(
+        r"lv_image_set_src\(\s*gui->ble_status_img\s*,\s*&bluetooth_on\s*\)", info
+    ):
+        errors.append(
+            "keyboard_gui_keyboard_info.c: bluetooth_on status icon usage must remain"
+        )
+    if not re.search(
+        r"lv_image_set_src\(\s*gui->power_status_img\s*,\s*&plug_on\s*\)", info
+    ):
+        errors.append(
+            "keyboard_gui_keyboard_info.c: plug_on status icon usage must remain"
+        )
+
+    if not re.search(r'menu_item_create\(\s*"Main Menu"\s*,\s*NULL\s*,', menu):
+        errors.append(
+            "menu_state_machine.c: root menu must remain icon-less (text fallback)"
+        )
+
+    alpha_planes = {}
+    for item_text, symbol in _PASSWORD_ICON_ITEMS:
+        if not re.search(
+            r"\bextern\s+const\s+lv_image_dsc_t\s+" + symbol + r"\s*;", header
+        ):
+            errors.append(f"menu_icons.h: missing extern declaration for {symbol}")
+        if not re.search(r'"icons/' + symbol + r'\.c"', cmake):
+            errors.append(f"CMakeLists.txt: missing icons/{symbol}.c source")
+        item_pattern = (
+            r'menu_item_create\(\s*"'
+            + re.escape(item_text)
+            + r'"\s*,\s*&'
+            + symbol
+            + r"\s*,"
+        )
+        if not re.search(item_pattern, menu):
+            errors.append(
+                f"menu_state_machine.c: {item_text} must use &{symbol} instead of NULL"
+            )
+
+        icon_path = icons_dir / f"{symbol}.c"
+        if not icon_path.is_file():
+            errors.append(f"password icons: missing icons/{symbol}.c")
+            continue
+        code = icon_path.read_text(encoding="utf-8")
+        if "SPDX-License-Identifier: GPL-3.0-or-later" not in code:
+            errors.append(f"{symbol}.c: missing GPL-3.0-or-later SPDX header")
+        descriptor_checks = (
+            (r"const\s+lv_image_dsc_t\s+" + symbol + r"\s*=", "image descriptor"),
+            (r"\.header\.cf\s*=\s*LV_COLOR_FORMAT_A8\s*,", "A8 alpha-only format"),
+            (r"\.header\.magic\s*=\s*LV_IMAGE_HEADER_MAGIC\s*,", "image header magic"),
+            (r"\.header\.w\s*=\s*76\s*,", "width 76"),
+            (r"\.header\.h\s*=\s*76\s*,", "height 76"),
+            (r"\.data_size\s*=\s*5776\s*,", "data_size 5776"),
+            (r"\.data\s*=\s*" + symbol + r"_map\s*,", "map data pointer"),
+        )
+        for pattern, description in descriptor_checks:
+            if not re.search(pattern, code):
+                errors.append(f"{symbol}.c: missing {description}")
+        data = _parse_icon_array(code, symbol)
+        if data is None:
+            errors.append(f"{symbol}.c: missing {symbol}_map array")
+            continue
+        if len(data) != 76 * 76:
+            errors.append(
+                f"{symbol}.c: expected {76 * 76} bytes, found {len(data)}"
+            )
+            continue
+        alpha = data
+        alpha_planes[symbol] = alpha
+        points = []
+        pixel_error = False
+        for index, alpha_value in enumerate(alpha):
+            x = index % 76
+            y = index // 76
+            if alpha_value == 0:
+                continue
+            if alpha_value < 8:
+                errors.append(
+                    f"{symbol}.c: alpha below threshold 8 remains at pixel ({x}, {y})"
+                )
+                pixel_error = True
+                break
+            points.append((x, y))
+        if pixel_error:
+            continue
+        if len(points) < 600:
+            errors.append(
+                f"{symbol}.c: icon appears blank or too small ({len(points)} pixels)"
+            )
+            continue
+        if max(alpha) != 255:
+            errors.append(f"{symbol}.c: expected full-opacity stroke coverage")
+        xs = [x for x, _ in points]
+        ys = [y for _, y in points]
+        bbox = (min(xs), min(ys), max(xs), max(ys))
+        if bbox[0] < 2 or bbox[1] < 2 or bbox[2] > 73 or bbox[3] > 73:
+            errors.append(
+                f"{symbol}.c: glyph bbox {bbox} violates the 2px transparent margin"
+            )
+        if bbox[2] - bbox[0] < 40 or bbox[3] - bbox[1] < 40:
+            errors.append(f"{symbol}.c: glyph bbox {bbox} is too small at 76x76")
+        center_x = (bbox[0] + bbox[2]) / 2
+        center_y = (bbox[1] + bbox[3]) / 2
+        if abs(center_x - 37.5) > 4 or abs(center_y - 37.5) > 4:
+            errors.append(
+                f"{symbol}.c: glyph is off-center (bbox center {center_x}, {center_y})"
+            )
+
+    for filename, (expected_cf, expected_w, expected_h, expected_bytes) in sorted(
+        _EXPECTED_ICON_FORMATS.items()
+    ):
+        icon_path = icons_dir / filename
+        if not icon_path.is_file():
+            errors.append(f"icons: missing icons/{filename}")
+            continue
+        code = strip_c(icon_path.read_text(encoding="utf-8"))
+        match = re.search(
+            r"const\s+lv_image_dsc_t\s+(\w+)\s*=\s*\{(.*?)\};", code, re.S
+        )
+        if match is None:
+            errors.append(f"{filename}: missing image descriptor")
+            continue
+        descriptor = match.group(2)
+        for pattern, description in (
+            (r"\.header\.cf\s*=\s*" + expected_cf, f"format {expected_cf}"),
+            (r"\.header\.magic\s*=\s*LV_IMAGE_HEADER_MAGIC", "image header magic"),
+            (r"\.header\.w\s*=\s*" + str(expected_w), f"width {expected_w}"),
+            (r"\.header\.h\s*=\s*" + str(expected_h), f"height {expected_h}"),
+        ):
+            if not re.search(pattern, descriptor):
+                errors.append(f"{filename}: missing {description}")
+                break
+        size_match = re.search(r"\.data_size\s*=\s*([0-9\s\*]+)\s*,", descriptor)
+        if size_match is None:
+            errors.append(f"{filename}: missing data_size")
+        else:
+            data_size = 1
+            for factor in size_match.group(1).split("*"):
+                data_size *= int(factor.strip())
+            if data_size != expected_bytes:
+                errors.append(
+                    f"{filename}: data_size {data_size} != expected {expected_bytes}"
+                )
+    for symbol, filename, w, h, min_pixels in (
+        ("bluetooth_target", "bluetooth_target.c", 76, 76, 600),
+        ("bluetooth_on", "bluetooth_on.c", 45, 45, 300),
+        ("plug_on", "plug_on.c", 45, 45, 200),
+    ):
+        _check_a8_icon(errors, icons_dir, symbol, filename, w, h, min_pixels)
+
+    symbols = [symbol for _, symbol in _PASSWORD_ICON_ITEMS]
+    if len(alpha_planes) == len(symbols):
+        for index, first in enumerate(symbols):
+            for second in symbols[index + 1 :]:
+                alpha_first = alpha_planes[first]
+                alpha_second = alpha_planes[second]
+                if alpha_first == alpha_second:
+                    errors.append(
+                        f"password icons: {first} and {second} alpha planes are identical"
+                    )
+                    continue
+                intersection = sum(
+                    1
+                    for a, b in zip(alpha_first, alpha_second)
+                    if a and b
+                )
+                union = sum(1 for a, b in zip(alpha_first, alpha_second) if a or b)
+                if union and intersection / union > 0.75:
+                    errors.append(
+                        f"password icons: {first} and {second} shapes are too similar "
+                        f"(IoU {intersection / union:.2f})"
+                    )
+
+
 def main():
     root = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
         pathlib.Path(__file__).resolve().parent.parent
@@ -2253,6 +2622,7 @@ def main():
     check_password_backup_invariants(root, errors)
     check_ble_power_and_fsm_invariants(root, errors)
     check_menu_timeout_invariants(root, errors)
+    check_password_icon_invariants(root, errors)
 
     if errors:
         for error in errors:
@@ -2268,7 +2638,9 @@ def main():
         "BLE battery-idle deinit, pure-C FSM/sequencer, monotonic tokens, teardown sleep-safety and Report Target isolation invariants hold; "
         "menu timeout event/navigation/render refresh, update-rate transitions, typing pause, password timing, "
         "graphical widget (LVGL 9 textarea/checkbox/button/flag, checkbox indicator padding) "
-        "and Password-visit entry/exit lock-branch invariants hold"
+        "and Password-visit entry/exit lock-branch invariants hold; "
+        "password menu Lucide icon wiring, A8 mask format, regeneration provenance, recolor consumer coverage and distinct shapes hold; "
+        "monochrome display icons use A8 masks and colored icons keep their formats"
     )
     return 0
 

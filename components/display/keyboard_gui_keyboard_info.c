@@ -211,10 +211,15 @@ static keyboard_info_gui_t* create_keyboard_info_gui(void)
     // BLE status icon - fourth item
     gui->ble_status_img = lv_image_create(gui->main_container);
     lv_image_set_src(gui->ble_status_img, &bluetooth_off);
+    // bluetooth_on is an A8 alpha mask; A8 images use image_recolor as their
+    // glyph color, so keep it white for both the mask and color status icons.
+    lv_obj_set_style_image_recolor(gui->ble_status_img, lv_color_white(), 0);
 
     // Power status icon - fifth item
     gui->power_status_img = lv_image_create(gui->main_container);
     lv_image_set_src(gui->power_status_img, &battery_normal);
+    // plug_on is an A8 alpha mask and needs the same white image_recolor.
+    lv_obj_set_style_image_recolor(gui->power_status_img, lv_color_white(), 0);
 
     // Battery percentage label - follows power status
     gui->battery_percent_label = lv_label_create(gui->main_container);

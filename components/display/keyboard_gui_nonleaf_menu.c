@@ -90,6 +90,9 @@ static lv_obj_t* create_menu_icon(lv_obj_t *parent, struct menu_item *menu_item,
         // Create image widget
         lv_obj_t *img = lv_image_create(icon_container);
         lv_image_set_src(img, icon_img);
+        // A8 mask icons take their glyph color from image_recolor even when
+        // unfocused; color images ignore it while recolor_opa is transparent.
+        lv_obj_set_style_image_recolor(img, lv_color_white(), 0);
 
         // Size the image to use most of the container space (leave no padding)
         lv_obj_set_size(img, MENU_ICON_WIDTH, MENU_ICON_HEIGHT);
