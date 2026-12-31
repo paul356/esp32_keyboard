@@ -373,12 +373,13 @@ esp_err_t keyboard_gui_snake_action(void *user_ctx)
     snake_gui_t *g = (snake_gui_t *)user_ctx;
     if (!g) return ESP_ERR_INVALID_ARG;
 
-    if (g->state == SNAKE_STATE_INIT || g->state == SNAKE_STATE_GAME_OVER) {
-        snake_reset(g);
-        update_score_label(g);
-        lv_obj_add_flag(g->message_label, LV_OBJ_FLAG_HIDDEN);
-        g->state = SNAKE_STATE_PLAYING;
-        lv_obj_invalidate(g->game_area);
+    if (g->state != SNAKE_STATE_INIT && g->state != SNAKE_STATE_GAME_OVER) {
+        return ESP_ERR_INVALID_STATE;
     }
+    snake_reset(g);
+    update_score_label(g);
+    lv_obj_add_flag(g->message_label, LV_OBJ_FLAG_HIDDEN);
+    g->state = SNAKE_STATE_PLAYING;
+    lv_obj_invalidate(g->game_area);
     return ESP_OK;
 }

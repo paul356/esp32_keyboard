@@ -35,6 +35,9 @@
 #include "lcd_hardware_internal.h"
 #include "menu_state_machine.h"
 #include "keyboard_gui_widgets.h"
+#include "keyboard_gui_internal.h"
+#include "gui_refresh_scheduler.h"
+#include "menu_enter_feedback.h"
 #include "function_key.h"
 
 #define UPDATE_LVGL_PERIOD_MS  250  // Update LVGL every second
@@ -65,6 +68,7 @@ ESP_EVENT_DEFINE_BASE(KEYBOARD_GUI_EVENTS);
 static bool s_gui_initialized = false;
 static esp_timer_handle_t s_update_timer = NULL;
 static uint32_t s_current_update_period_ms = UPDATE_LVGL_PERIOD_MS;
+static gui_refresh_scheduler_t s_refresh_scheduler;
 static void *volatile s_input_bypass_owner = NULL;
 
 static void update_lvgl_timer_func(void *arg)
@@ -78,6 +82,30 @@ static void update_lvgl_timer_func(void *arg)
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to post LVGL update event: %s", esp_err_to_name(ret));
     }
+}
+
+static esp_err_t update_lvgl_timer_apply(void *arg, uint32_t period_ms)
+{
+    (void)arg;
+    if (s_update_timer == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t ret = esp_timer_stop(s_update_timer);
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "Failed to stop update timer: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    if (period_ms == 0) {
+        return ESP_OK;
+    }
+
+    ret = esp_timer_start_periodic(s_update_timer, (uint64_t)period_ms * 1000);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start LVGL update timer: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    return ESP_OK;
 }
 
 static void update_lvgl_event_handler(void *arg, esp_event_base_t base, int32_t id, void *event_data)
@@ -132,7 +160,11 @@ static esp_err_t start_gui_routine_task(void)
     };
 
     ESP_RETURN_ON_ERROR(esp_timer_create(&update_timer_args, &s_update_timer), TAG, "Failed to create LVGL update timer");
-    ESP_RETURN_ON_ERROR(esp_timer_start_periodic(s_update_timer, UPDATE_LVGL_PERIOD_MS * 1000), TAG, "Failed to start LVGL update timer");
+    gui_refresh_scheduler_init(&s_refresh_scheduler, update_lvgl_timer_apply, NULL,
+                               UPDATE_LVGL_PERIOD_MS, GUI_REFRESH_FAST_PERIOD_MS);
+    ESP_RETURN_ON_ERROR(gui_refresh_scheduler_set_base(&s_refresh_scheduler,
+                                                       UPDATE_LVGL_PERIOD_MS),
+                        TAG, "Failed to start LVGL update timer");
 
     return ESP_OK;
 }
@@ -346,6 +378,22 @@ esp_err_t keyboard_gui_display_on_off(bool on)
     return lcd_hardware_display_on_off(on);
 }
 
+esp_err_t keyboard_gui_begin_transient_refresh(void)
+{
+    if (!s_gui_initialized || s_update_timer == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return gui_refresh_scheduler_begin_fast(&s_refresh_scheduler);
+}
+
+void keyboard_gui_end_transient_refresh(void)
+{
+    if (!s_gui_initialized || s_update_timer == NULL) {
+        return;
+    }
+    (void)gui_refresh_scheduler_end_fast(&s_refresh_scheduler);
+}
+
 esp_err_t keyboard_gui_set_update_rate(uint32_t period_ms)
 {
     if (!s_gui_initialized) {
@@ -358,31 +406,24 @@ esp_err_t keyboard_gui_set_update_rate(uint32_t period_ms)
         return ESP_ERR_INVALID_STATE;
     }
 
-    // Stop the current timer
-    esp_err_t ret = esp_timer_stop(s_update_timer);
-    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "Failed to stop update timer: %s", esp_err_to_name(ret));
-        return ret;
-    }
-
     uint32_t old_period_ms = s_current_update_period_ms;
-
-    // If period is 0, keep timer stopped (suspend updates)
-    if (period_ms == 0) {
-        ESP_LOGI(TAG, "LVGL updates suspended");
-        s_current_update_period_ms = 0;
-        menu_state_update_rate_changed(old_period_ms, 0);
-        return ESP_OK;
-    }
-
-    // Start timer with new period
-    ret = esp_timer_start_periodic(s_update_timer, period_ms * 1000);
+    esp_err_t ret = gui_refresh_scheduler_set_base(&s_refresh_scheduler, period_ms);
     if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to start update timer: %s", esp_err_to_name(ret));
         return ret;
     }
 
     s_current_update_period_ms = period_ms;
+
+    // If period is 0, keep timer stopped (suspend updates) and abort any
+    // active transient pulse; the logical update rate is never altered by
+    // the pulse's faster cadence.
+    if (period_ms == 0) {
+        menu_enter_feedback_cancel();
+        ESP_LOGI(TAG, "LVGL updates suspended");
+        menu_state_update_rate_changed(old_period_ms, 0);
+        return ESP_OK;
+    }
+
     menu_state_update_rate_changed(old_period_ms, period_ms);
     ESP_LOGI(TAG, "LVGL update rate set to %lu ms (%lu Hz)",
              (unsigned long)period_ms, (unsigned long)(1000 / period_ms));

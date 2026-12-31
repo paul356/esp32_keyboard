@@ -1838,6 +1838,321 @@ def check_ble_power_and_fsm_invariants(root, errors):
             errors.append(f"tests/Makefile: {target} must run in test target")
 
 
+def check_menu_enter_feedback_invariants(root, errors):
+    display_dir = root / "components" / "display"
+    helper_path = display_dir / "menu_enter_feedback.c"
+    header_path = display_dir / "private_include" / "menu_enter_feedback.h"
+    menu_path = display_dir / "menu_state_machine.c"
+    pw_path = display_dir / "keyboard_gui_passwords.c"
+    cmake_path = display_dir / "CMakeLists.txt"
+    makefile_path = root / "tests" / "Makefile"
+    for label, path in (
+        ("menu_enter_feedback.c", helper_path),
+        ("menu_enter_feedback.h", header_path),
+        ("menu_state_machine.c", menu_path),
+        ("keyboard_gui_passwords.c", pw_path),
+        ("display/CMakeLists.txt", cmake_path),
+        ("tests/Makefile", makefile_path),
+    ):
+        if not path.is_file():
+            errors.append(f"missing menu Enter feedback file {label}")
+            return
+
+    helper_raw = helper_path.read_text(encoding="utf-8")
+    helper = strip_c(helper_raw)
+    header = strip_c(header_path.read_text(encoding="utf-8"))
+    menu = strip_c(menu_path.read_text(encoding="utf-8"))
+    pw = strip_c(pw_path.read_text(encoding="utf-8"))
+    cmake = cmake_path.read_text(encoding="utf-8")
+    makefile = makefile_path.read_text(encoding="utf-8")
+
+    if "menu_enter_feedback.c" not in cmake:
+        errors.append("display/CMakeLists.txt: shared menu_enter_feedback.c source missing")
+    if "test_menu_enter_feedback" not in makefile or \
+            "./test_menu_enter_feedback" not in makefile:
+        errors.append("tests/Makefile: menu Enter feedback host test missing from test target")
+    if makefile.count("menu_enter_feedback.c") < 3:
+        errors.append("tests/Makefile: menu feedback helper must be linked into menu tests")
+
+    def header_value(name):
+        match = re.search(r"#define\s+" + re.escape(name) + r"\s+(0x[0-9A-Fa-f]+|\d+)u?\b",
+                          header)
+        return int(match.group(1), 0) if match else None
+
+    border_width = header_value("MENU_ENTER_FEEDBACK_BORDER_WIDTH_PX")
+    color_hex = header_value("MENU_ENTER_FEEDBACK_COLOR_HEX")
+    hold_ms = header_value("MENU_ENTER_FEEDBACK_HOLD_MS")
+    fade_ms = header_value("MENU_ENTER_FEEDBACK_FADE_MS")
+    if border_width != 2:
+        errors.append("menu_enter_feedback.h: border width must be 2 px")
+    if color_hex != 0x00AAFF:
+        errors.append("menu_enter_feedback.h: accent border color must be 0x00AAFF")
+    if hold_ms is None or fade_ms is None or not (120 <= hold_ms + fade_ms <= 180):
+        errors.append("menu_enter_feedback.h: pulse+fade duration must be 120-180 ms")
+
+    if not re.search(r"\blv_layer_top\s*\(\s*\)", helper):
+        errors.append("menu_enter_feedback.c: overlay must use lv_layer_top()")
+    if re.search(r"\b(?:malloc|calloc|realloc|free|heap_caps_malloc|"
+                 r"heap_caps_calloc|heap_caps_free)\s*\(", helper):
+        errors.append("menu_enter_feedback.c: helper must not allocate per press")
+    if not re.search(r"\bstatic\s+lv_obj_t\s*\*\s*s_overlay\b", helper):
+        errors.append("menu_enter_feedback.c: overlay object must be static and reused")
+    if not re.search(r"\bstatic\s+lv_timer_t\s*\*\s*s_timer\b", helper):
+        errors.append("menu_enter_feedback.c: timer must be static and reused")
+    if len(re.findall(r"\blv_obj_create\s*\(", helper)) != 1:
+        errors.append("menu_enter_feedback.c: overlay object must be lazy-created once")
+    if len(re.findall(r"\blv_timer_create\s*\(", helper)) != 1:
+        errors.append("menu_enter_feedback.c: timer must be lazy-created once")
+    if not re.search(r"\blv_obj_set_size\s*\(\s*overlay\s*,\s*LCD_WIDTH\s*,\s*"
+                     r"LCD_HEIGHT\s*\)", helper):
+        errors.append("menu_enter_feedback.c: overlay must cover the full 284x76 screen")
+    if not re.search(r"\blv_obj_set_pos\s*\(\s*overlay\s*,\s*0\s*,\s*0\s*\)", helper):
+        errors.append("menu_enter_feedback.c: overlay must be positioned at 0,0")
+    if not re.search(r"\blv_obj_set_style_bg_opa\s*\(\s*overlay\s*,\s*"
+                     r"LV_OPA_TRANSP", helper):
+        errors.append("menu_enter_feedback.c: overlay fill must be transparent")
+    if not re.search(r"\blv_obj_set_style_border_width\s*\(\s*overlay\s*,\s*"
+                     r"MENU_ENTER_FEEDBACK_BORDER_WIDTH_PX", helper):
+        errors.append("menu_enter_feedback.c: overlay must set the shared border width")
+    if not re.search(r"\blv_obj_set_style_border_color\s*\(\s*overlay\s*,\s*"
+                     r"lv_color_hex\s*\(\s*MENU_ENTER_FEEDBACK_COLOR_HEX\s*\)", helper):
+        errors.append("menu_enter_feedback.c: overlay must set the shared border color")
+    for flag in ("LV_OBJ_FLAG_SCROLLABLE", "LV_OBJ_FLAG_CLICKABLE"):
+        if not re.search(r"\blv_obj_(?:remove|clear)_flag\s*\(\s*overlay\s*,\s*"
+                         + flag, helper):
+            errors.append(
+                f"menu_enter_feedback.c: overlay must clear {flag} for input pass-through")
+    if not re.search(r"\blv_obj_add_flag\s*\(\s*overlay\s*,\s*LV_OBJ_FLAG_HIDDEN",
+                     helper):
+        errors.append("menu_enter_feedback.c: overlay must start hidden")
+
+    trigger_body = _c_function_body(helper, "menu_enter_feedback_trigger")
+    cancel_body = _c_function_body(helper, "menu_enter_feedback_cancel")
+    reset_body = _c_function_body(helper, "menu_enter_feedback_reset")
+    timer_body = _c_function_body(helper, "menu_enter_feedback_timer_cb")
+    if trigger_body is None or cancel_body is None or reset_body is None or timer_body is None:
+        errors.append("menu_enter_feedback.c: missing trigger/cancel/reset/timer functions")
+    else:
+        if "LV_OBJ_FLAG_HIDDEN" not in trigger_body or \
+                "LV_OPA_COVER" not in trigger_body or \
+                "lv_timer_reset" not in trigger_body or \
+                "lv_timer_resume" not in trigger_body:
+            errors.append(
+                "menu_enter_feedback.c: trigger must show full-bright pulse and restart timer")
+        if "lv_timer_pause" not in cancel_body or "LV_OBJ_FLAG_HIDDEN" not in cancel_body:
+            errors.append("menu_enter_feedback.c: cancel must pause timer and hide overlay")
+        if "lv_timer_delete" not in reset_body or "lv_obj_delete" not in reset_body:
+            errors.append("menu_enter_feedback.c: reset must delete static timer/overlay")
+        if "lv_tick_get" not in timer_body or "MENU_ENTER_FEEDBACK_DURATION_MS" not in timer_body \
+                or "menu_enter_feedback_cancel" not in timer_body:
+            errors.append("menu_enter_feedback.c: timer must fade to cancel at configured duration")
+
+    # Common menu Enter path only: trigger only on handled Enter, after the
+    # action/navigation, and never from other events or per-screen code.
+    if menu.count("menu_enter_feedback_trigger") != 2:
+        errors.append(
+            "menu_state_machine.c: Enter feedback trigger must appear exactly twice "
+            "(navigation + accepted action) in the common path")
+    event_body = _c_function_body(menu, "menu_state_process_event")
+    if event_body is None:
+        errors.append("menu_state_machine.c: missing menu_state_process_event")
+    else:
+        enter_pos = event_body.find("case INPUT_EVENT_ENTER:")
+        esc_pos = event_body.find("case INPUT_EVENT_ESC:")
+        if enter_pos < 0 or esc_pos < 0 or esc_pos <= enter_pos:
+            errors.append("menu_state_machine.c: missing ENTER/ESC cases")
+        else:
+            enter_case = event_body[enter_pos:esc_pos]
+            if enter_case.count("menu_enter_feedback_trigger") != 2:
+                errors.append(
+                    "menu_state_machine.c: feedback trigger must live only in ENTER case")
+            if not re.search(
+                    r"if\s*\([^)]*action_ret\s*==\s*ESP_OK[^)]*\)\s*\{"
+                    r"[^}]*menu_enter_feedback_trigger\s*\(\s*\)\s*;",
+                    enter_case, re.S):
+                errors.append(
+                    "menu_state_machine.c: action feedback must be gated on ESP_OK accepted result")
+            if not re.search(
+                    r"if\s*\([^)]*menu_active[^)]*\)\s*\{"
+                    r"[^}]*menu_enter_feedback_trigger\s*\(\s*\)\s*;",
+                    enter_case, re.S):
+                errors.append(
+                    "menu_state_machine.c: navigation feedback must be gated on active menu screen")
+            action_call = enter_case.find("user_action(")
+            nav_call = enter_case.find("menu_navigate_to(target)")
+            trigger_positions = [m.start() for m in
+                                 re.finditer(r"menu_enter_feedback_trigger\s*\(", enter_case)]
+            if action_call < 0 or nav_call < 0 or len(trigger_positions) != 2 or \
+                    trigger_positions[0] < nav_call or trigger_positions[1] < action_call:
+                errors.append(
+                    "menu_state_machine.c: feedback trigger must run after action/navigation")
+
+    nav_body = _c_function_body(menu, "menu_navigate_to")
+    if nav_body is None or "menu_enter_feedback_cancel" not in nav_body:
+        errors.append("menu_state_machine.c: menu_navigate_to must cancel feedback")
+    elif nav_body.find("menu_enter_feedback_cancel") > nav_body.find("prepare_gui_func(target)"):
+        errors.append("menu_state_machine.c: navigation cancel must precede target prepare")
+    return_body = _c_function_body(menu, "menu_return_to_keyboard_mode")
+    if return_body is None or "menu_enter_feedback_cancel" not in return_body:
+        errors.append("menu_state_machine.c: menu_return_to_keyboard_mode must cancel feedback")
+    init_body = _c_function_body(menu, "menu_state_init")
+    if init_body is None or "menu_enter_feedback_reset" not in init_body:
+        errors.append("menu_state_machine.c: menu_state_init must reset feedback state")
+
+    for display_path in sorted(display_dir.glob("*.c")):
+        if display_path.name in ("menu_state_machine.c", "menu_enter_feedback.c"):
+            continue
+        code = strip_c(display_path.read_text(encoding="utf-8"))
+        if "menu_enter_feedback_trigger" in code:
+            errors.append(
+                f"{display_path.name}: feedback trigger must stay in common menu Enter path")
+
+    pw_action = _c_function_body(pw, "keyboard_gui_passwords_action")
+    if pw_action is None:
+        errors.append("keyboard_gui_passwords.c: missing keyboard_gui_passwords_action")
+    else:
+        if not re.search(r"\bbool\s+handled\s*=", pw_action):
+            errors.append("keyboard_gui_passwords.c: password action must track handled state")
+        if not re.search(r"return\s+handled\s*\?\s*ESP_OK\s*:\s*ESP_ERR_INVALID_STATE",
+                         pw_action):
+            errors.append(
+                "keyboard_gui_passwords.c: rejected/no-op password Enter must return non-OK")
+        for mode in ("add", "list", "input", "picker", "delete"):
+            if not re.search(r"handled\s*=\s*password_gui_action_" + mode +
+                             r"\s*\(\s*gui\s*\)", pw_action):
+                errors.append(
+                    f"keyboard_gui_passwords.c: {mode} action must report handled result")
+    for func in ("add", "list", "input", "picker", "delete", "form"):
+        if not re.search(r"static\s+bool\s+password_gui_action_" + func +
+                         r"\s*\(\s*password_gui_t\s*\*gui\s*\)", pw):
+            errors.append(
+                f"keyboard_gui_passwords.c: password_gui_action_{func} must return handled bool")
+    input_body = _c_function_body(pw, "password_gui_action_input")
+    picker_body = _c_function_body(pw, "password_gui_action_picker")
+    if input_body is None or picker_body is None:
+        errors.append("keyboard_gui_passwords.c: missing input/picker action handlers")
+    else:
+        for label, body, state in (("input", input_body, "INPUT_STATE_TYPING"),
+                                   ("picker", picker_body, "PICKER_STATE_TYPING")):
+            if not re.search(r"case\s+" + state + r"\s*:.*?return\s+false\s*;",
+                             body, re.S):
+                errors.append(
+                    f"keyboard_gui_passwords.c: {label} typing state must suppress Enter")
+            if "password_gui_handle_unselected_list" not in body:
+                errors.append(
+                    f"keyboard_gui_passwords.c: {label} empty-list Enter must be rejected")
+    if not re.search(r"static\s+bool\s+password_gui_perform_delete\s*\(", pw):
+        errors.append("keyboard_gui_passwords.c: delete result must distinguish failure")
+
+    sched_path = display_dir / "gui_refresh_scheduler.c"
+    sched_h_path = display_dir / "private_include" / "gui_refresh_scheduler.h"
+    gui_path = display_dir / "keyboard_gui.c"
+    for label, path in (
+        ("gui_refresh_scheduler.c", sched_path),
+        ("gui_refresh_scheduler.h", sched_h_path),
+        ("keyboard_gui.c", gui_path),
+    ):
+        if not path.is_file():
+            errors.append(f"missing menu Enter feedback cadence file {label}")
+            return
+    sched = strip_c(sched_path.read_text(encoding="utf-8"))
+    sched_h = strip_c(sched_h_path.read_text(encoding="utf-8"))
+    gui = strip_c(gui_path.read_text(encoding="utf-8"))
+    if "gui_refresh_scheduler.c" not in cmake:
+        errors.append("display/CMakeLists.txt: gui_refresh_scheduler.c source missing")
+    if "gui_refresh_scheduler.c" not in makefile:
+        errors.append("tests/Makefile: cadence scheduler must be linked into host feedback tests")
+    fast_match = re.search(
+        r"#define\s+GUI_REFRESH_FAST_PERIOD_MS\s+(\d+)u?\b", sched_h)
+    if fast_match is None or not (20 <= int(fast_match.group(1)) <= 30):
+        errors.append("gui_refresh_scheduler.h: transient cadence must be ~20-30 ms")
+
+    effective_body = _c_function_body(sched, "gui_refresh_scheduler_effective")
+    set_base_body = _c_function_body(sched, "gui_refresh_scheduler_set_base")
+    begin_body = _c_function_body(sched, "gui_refresh_scheduler_begin_fast")
+    end_body = _c_function_body(sched, "gui_refresh_scheduler_end_fast")
+    if any(body is None for body in (effective_body, set_base_body, begin_body, end_body)):
+        errors.append("gui_refresh_scheduler.c: missing scheduler state functions")
+    else:
+        if "base_period_ms == 0" not in effective_body or \
+                "fast_period_ms < scheduler->base_period_ms" not in effective_body:
+            errors.append(
+                "gui_refresh_scheduler.c: effective period must layer fast cadence "
+                "over a nonzero base and stop at base 0"
+            )
+        if not re.search(r"if\s*\(\s*base_period_ms\s*==\s*0\s*\)\s*\{"
+                         r"[^}]*fast_active\s*=\s*false", set_base_body, re.S):
+            errors.append(
+                "gui_refresh_scheduler.c: base rate 0 must clear transient fast state"
+            )
+        if "base_period_ms == 0" not in begin_body or \
+                "ESP_ERR_INVALID_STATE" not in begin_body:
+            errors.append(
+                "gui_refresh_scheduler.c: begin_fast must refuse to wake a suspended (0) base rate"
+            )
+        if "fast_active = false" not in end_body or \
+                "gui_refresh_scheduler_apply" not in end_body:
+            errors.append(
+                "gui_refresh_scheduler.c: end_fast must clear fast state and restore base cadence"
+            )
+
+    if "menu_state_update_rate_changed" in sched:
+        errors.append(
+            "gui_refresh_scheduler.c: transient cadence must not change menu timeout rate state"
+        )
+    begin_gui_body = _c_function_body(gui, "keyboard_gui_begin_transient_refresh")
+    end_gui_body = _c_function_body(gui, "keyboard_gui_end_transient_refresh")
+    if begin_gui_body is None or "gui_refresh_scheduler_begin_fast" not in begin_gui_body:
+        errors.append("keyboard_gui.c: missing begin transient refresh hook")
+    if end_gui_body is None or "gui_refresh_scheduler_end_fast" not in end_gui_body:
+        errors.append("keyboard_gui.c: missing end transient refresh hook")
+    for func in ("keyboard_gui_begin_transient_refresh",
+                 "keyboard_gui_end_transient_refresh",
+                 "update_lvgl_timer_apply"):
+        body = _c_function_body(gui, func)
+        if body and "menu_state_update_rate_changed" in body:
+            errors.append(
+                f"keyboard_gui.c: {func} must not alter menu timeout rate state"
+            )
+        if body and "s_current_update_period_ms" in body:
+            errors.append(
+                f"keyboard_gui.c: {func} must not mutate the logical update period"
+            )
+
+    if "keyboard_gui_begin_transient_refresh" not in trigger_body:
+        errors.append(
+            "menu_enter_feedback.c: trigger must request transient fast GUI cadence")
+    elif not re.search(r"keyboard_gui_begin_transient_refresh\s*\(\s*\)\s*!=\s*ESP_OK",
+                       trigger_body):
+        errors.append(
+            "menu_enter_feedback.c: trigger must abort pulse when fast cadence is refused")
+    if "keyboard_gui_end_transient_refresh" not in cancel_body:
+        errors.append(
+            "menu_enter_feedback.c: cancel must restore base GUI cadence")
+    if "menu_enter_feedback_cancel" not in reset_body:
+        errors.append(
+            "menu_enter_feedback.c: reset must cancel and restore base GUI cadence")
+
+    bt_path = display_dir / "keyboard_gui_bluetooth.c"
+    snake_path = display_dir / "keyboard_gui_snake.c"
+    if bt_path.is_file():
+        bt_body = _c_function_body(strip_c(bt_path.read_text(encoding="utf-8")),
+                                   "keyboard_gui_bt_pair_kb_action")
+        if bt_body is None or "ESP_ERR_INVALID_STATE" not in bt_body:
+            errors.append(
+                "keyboard_gui_bluetooth.c: passkey Enter without prompt/input must be a rejected no-op")
+    else:
+        errors.append("missing display source keyboard_gui_bluetooth.c")
+    if snake_path.is_file():
+        snake_body = _c_function_body(strip_c(snake_path.read_text(encoding="utf-8")),
+                                      "keyboard_gui_snake_action")
+        if snake_body is None or "ESP_ERR_INVALID_STATE" not in snake_body:
+            errors.append(
+                "keyboard_gui_snake.c: Enter while already playing must be a rejected no-op")
+    else:
+        errors.append("missing display source keyboard_gui_snake.c")
+
+
 def check_menu_timeout_invariants(root, errors):
     menu_path = root / "components" / "display" / "menu_state_machine.c"
     gui_path = root / "components" / "display" / "keyboard_gui.c"
@@ -2137,6 +2452,7 @@ def check_menu_timeout_invariants(root, errors):
                 "keyboard_gui.c: keyboard_gui_update must pause timeout while password typing"
             )
     rate_body = _c_function_body(gui_code, "keyboard_gui_set_update_rate")
+    apply_body = _c_function_body(gui_code, "update_lvgl_timer_apply")
     if rate_body is None:
         errors.append("keyboard_gui.c: missing keyboard_gui_set_update_rate")
     else:
@@ -2146,15 +2462,14 @@ def check_menu_timeout_invariants(root, errors):
                 "keyboard_gui.c: update-rate transitions must route through "
                 "menu_state_update_rate_changed"
             )
-        stop_call = re.search(r"\besp_timer_stop\s*\(\s*s_update_timer\s*\)", rate_body)
         old_period = re.search(
             r"\bold_period_ms\s*=\s*s_current_update_period_ms\b", rate_body
         )
-        start_call = re.search(
-            r"\besp_timer_start_periodic\s*\(\s*s_update_timer\s*,", rate_body
+        set_base_call = re.search(
+            r"\bgui_refresh_scheduler_set_base\s*\(\s*&s_refresh_scheduler\s*,"
+            r"\s*period_ms\s*\)", rate_body
         )
-        zero_update = re.search(r"\bs_current_update_period_ms\s*=\s*0\b", rate_body)
-        nonzero_update = re.search(
+        period_update = re.search(
             r"\bs_current_update_period_ms\s*=\s*period_ms\b", rate_body
         )
         zero_change = re.search(
@@ -2166,48 +2481,92 @@ def check_menu_timeout_invariants(root, errors):
             rate_body,
         )
         required = (
-            stop_call, old_period, start_call, zero_update, nonzero_update,
+            old_period, set_base_call, period_update,
             zero_change, nonzero_change,
         )
         if any(match is None for match in required):
             errors.append(
-                "keyboard_gui.c: keyboard_gui_set_update_rate must capture old period "
-                "and call menu_state_update_rate_changed after timer transitions"
+                "keyboard_gui.c: keyboard_gui_set_update_rate must capture old period, "
+                "apply the base rate via the scheduler and call "
+                "menu_state_update_rate_changed after timer transitions"
             )
         else:
-            if stop_call.start() >= old_period.start():
+            if not (old_period.start() < set_base_call.start() <
+                    period_update.start() < zero_change.start()):
                 errors.append(
-                    "keyboard_gui.c: old update period must be captured after timer stop succeeds"
-                )
-            if not (stop_call.start() < zero_update.start() < zero_change.start()):
-                errors.append(
-                    "keyboard_gui.c: suspend transition must run after current period updates to 0"
+                    "keyboard_gui.c: suspend transition must run after current period "
+                    "update and scheduler apply"
                 )
             if not (
-                old_period.start() < start_call.start() < nonzero_update.start()
+                old_period.start() < set_base_call.start() < period_update.start()
                 < nonzero_change.start()
             ):
                 errors.append(
                     "keyboard_gui.c: resume/rate transition must run after timer restart "
                     "and current period update"
                 )
+            failure_guard = re.search(
+                r"\bif\s*\([^)]*ret\s*!=\s*ESP_OK[^)]*\)\s*\{"
+                r"[^{}]*return\s+ret\s*;\s*\}",
+                rate_body[set_base_call.end():period_update.start()],
+            )
+            if failure_guard is None:
+                errors.append(
+                    "keyboard_gui.c: update period must not change when timer apply fails"
+                )
+            zero_branch = rate_body[period_update.start():zero_change.start()]
+            if "menu_enter_feedback_cancel" not in zero_branch:
+                errors.append(
+                    "keyboard_gui.c: suspending updates (rate 0) must cancel active feedback"
+                )
+        if re.search(r"\besp_timer_(?:stop|start_periodic)\s*\(", rate_body):
+            errors.append(
+                "keyboard_gui.c: timer stop/start must stay in the shared scheduler apply hook"
+            )
+    if apply_body is None:
+        errors.append("keyboard_gui.c: missing update_lvgl_timer_apply")
+    else:
+        stop_call = re.search(r"\besp_timer_stop\s*\(\s*s_update_timer\s*\)", apply_body)
+        start_call = re.search(
+            r"\besp_timer_start_periodic\s*\(\s*s_update_timer\s*,", apply_body
+        )
+        if stop_call is None or start_call is None:
+            errors.append(
+                "keyboard_gui.c: update_lvgl_timer_apply must stop/start s_update_timer"
+            )
+        else:
             stop_guard = re.search(
-                r"\bif\s*\([^)]*ret\s*!=\s*ESP_OK[^)]*\)\s*\{[^{}]*return\s+ret\s*;\s*\}",
-                rate_body[stop_call.end():old_period.start()],
+                r"\bif\s*\([^)]*ret\s*!=\s*ESP_OK[^)]*\)\s*\{"
+                r"[^{}]*return\s+ret\s*;\s*\}",
+                apply_body[stop_call.end():start_call.start()],
             )
-            if stop_guard is None:
-                errors.append(
-                    "keyboard_gui.c: update period must not change when timer stop fails"
-                )
             start_guard = re.search(
-                r"\bif\s*\(\s*ret\s*!=\s*ESP_OK\s*\)\s*\{[^{}]*return\s+ret\s*;\s*\}",
-                rate_body[start_call.end():nonzero_update.start()],
+                r"\bif\s*\(",
+                apply_body[start_call.end():],
             )
-            if start_guard is None:
+            if stop_guard is None or start_guard is None:
                 errors.append(
-                    "keyboard_gui.c: update period must not change when timer restart fails"
+                    "keyboard_gui.c: timer apply must guard stop/start failures"
                 )
-
+    get_rate_body = _c_function_body(gui_code, "keyboard_gui_get_update_rate")
+    if get_rate_body is None or "s_current_update_period_ms" not in get_rate_body:
+        errors.append(
+            "keyboard_gui.c: keyboard_gui_get_update_rate must return the logical base period"
+        )
+    for func in ("keyboard_gui_begin_transient_refresh",
+                 "keyboard_gui_end_transient_refresh"):
+        body = _c_function_body(gui_code, func)
+        if body is None:
+            errors.append(f"keyboard_gui.c: missing {func}")
+        elif func.endswith("begin_transient_refresh"):
+            if "gui_refresh_scheduler_begin_fast" not in body:
+                errors.append(
+                    "keyboard_gui.c: begin transient refresh must use the shared scheduler"
+                )
+        elif "gui_refresh_scheduler_end_fast" not in body:
+            errors.append(
+                "keyboard_gui.c: end transient refresh must restore via the shared scheduler"
+            )
 
 _PASSWORD_ICON_ITEMS = (
     ("Passwords", "password_icon"),
@@ -3385,6 +3744,7 @@ def main():
     check_password_backup_invariants(root, errors)
     check_ble_power_and_fsm_invariants(root, errors)
     check_menu_timeout_invariants(root, errors)
+    check_menu_enter_feedback_invariants(root, errors)
     check_password_icon_invariants(root, errors)
     check_board_flash_and_partition_invariants(root, errors)
 
