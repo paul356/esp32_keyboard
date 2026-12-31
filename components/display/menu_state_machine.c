@@ -571,11 +571,9 @@ static void menu_setup_tree(void)
     // Create Passwords menu and its sub-items
     struct menu_item *passwords_menu = menu_item_create("Passwords", &password_icon, keyboard_gui_prepare_nonleaf_item, keyboard_gui_post_nonleaf_item, NULL, NULL);
     struct menu_item *pw_add = menu_item_create("Add Password", &password_add_icon, keyboard_gui_prepare_passwords_add, keyboard_gui_post_passwords, keyboard_gui_passwords_handle_input, keyboard_gui_passwords_action);
-    struct menu_item *pw_list = menu_item_create("List Passwords", &password_list_icon, keyboard_gui_prepare_passwords_list, keyboard_gui_post_passwords, keyboard_gui_passwords_handle_input, keyboard_gui_passwords_action);
     struct menu_item *pw_input = menu_item_create("Input Password", &password_input_icon, keyboard_gui_prepare_passwords_input, keyboard_gui_post_passwords, keyboard_gui_passwords_handle_input, keyboard_gui_passwords_action);
     struct menu_item *pw_delete = menu_item_create("Delete Password", &password_delete_icon, keyboard_gui_prepare_passwords_delete, keyboard_gui_post_passwords, keyboard_gui_passwords_handle_input, keyboard_gui_passwords_action);
     menu_item_add_child(passwords_menu, pw_add);
-    menu_item_add_child(passwords_menu, pw_list);
     menu_item_add_child(passwords_menu, pw_input);
     menu_item_add_child(passwords_menu, pw_delete);
 

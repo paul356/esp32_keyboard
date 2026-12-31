@@ -51,7 +51,6 @@ extern const lv_image_dsc_t lower_case_letter;
 // Password menu icons (custom matte palette-block tile pictograms, see icons/ICON_STORAGE.md)
 extern const lv_image_dsc_t password_icon;
 extern const lv_image_dsc_t password_add_icon;
-extern const lv_image_dsc_t password_list_icon;
 extern const lv_image_dsc_t password_input_icon;
 extern const lv_image_dsc_t password_delete_icon;
 

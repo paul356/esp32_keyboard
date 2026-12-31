@@ -1247,7 +1247,6 @@ STUB_ICON(keyboard_meter_icon)
 STUB_ICON(keyboard_meter_reset_icon)
 STUB_ICON(password_icon)
 STUB_ICON(password_add_icon)
-STUB_ICON(password_list_icon)
 STUB_ICON(password_input_icon)
 STUB_ICON(password_delete_icon)
 
@@ -1281,10 +1280,10 @@ static void goto_password_screen(const char *child_text)
     CHECK(current_menu_is("Passwords"));
 
     const char *children[] = {
-        "Add Password", "List Passwords", "Input Password", "Delete Password"
+        "Add Password", "Input Password", "Delete Password"
     };
     int target_index = -1;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 3; i++) {
         if (strcmp(children[i], child_text) == 0) {
             target_index = i;
             break;
@@ -1292,7 +1291,7 @@ static void goto_password_screen(const char *child_text)
     }
     CHECK(target_index >= 0);
     struct menu_item *pw_menu = menu_state_get_current_menu();
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 3; i++) {
         pw_menu = menu_state_get_current_menu();
         if (pw_menu && pw_menu->focused_child &&
             strcmp(pw_menu->focused_child->text, child_text) == 0) {
@@ -1732,7 +1731,7 @@ static void switch_password_child(const char *target)
     }
     CHECK(current_menu_is("Passwords"));
     bool found = false;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 3; i++) {
         struct menu_item *pw = menu_state_get_current_menu();
         if (pw && pw->focused_child &&
             strcmp(pw->focused_child->text, target) == 0) {
@@ -2294,13 +2293,13 @@ static void test_continuous_delete_flow(void)
     CHECK(!password_manager_is_unlocked());
 }
 
-static void test_list_empty_error_and_paging(void)
+static void test_input_list_empty_error_and_paging(void)
 {
     reset_pm_stubs();
     lv_test_reset();
     menu_state_init();
     menu_return_to_keyboard_mode();
-    goto_password_screen("List Passwords");
+    goto_password_screen("Input Password");
     CHECK(test_visible_text_contains("No saved passwords"));
     CHECK(test_list_row_card("No saved passwords", false, true));
     CHECK(test_visible_text_contains("0/0"));
@@ -2312,7 +2311,7 @@ static void test_list_empty_error_and_paging(void)
     lv_test_reset();
     menu_state_init();
     menu_return_to_keyboard_mode();
-    goto_password_screen("List Passwords");
+    goto_password_screen("Input Password");
     CHECK(test_visible_text_contains("Load failed"));
     CHECK(test_list_row_card("Load failed", false, true));
     CHECK(test_visible_text_contains("Storage error"));
@@ -2324,7 +2323,7 @@ static void test_list_empty_error_and_paging(void)
     lv_test_reset();
     menu_state_init();
     menu_return_to_keyboard_mode();
-    goto_password_screen("List Passwords");
+    goto_password_screen("Input Password");
     CHECK(test_visible_text_exact("alpha"));
     CHECK(test_visible_text_exact("beta"));
     CHECK(test_visible_text_exact("gamma"));
@@ -2407,16 +2406,14 @@ static void test_password_gui_single_active_context_across_modes(void)
     lv_test_reset();
     struct menu_item *add_item =
         create_test_pw_item(keyboard_gui_prepare_passwords_add);
-    struct menu_item *list_item =
-        create_test_pw_item(keyboard_gui_prepare_passwords_list);
     struct menu_item *input_item =
         create_test_pw_item(keyboard_gui_prepare_passwords_input);
     struct menu_item *delete_item =
         create_test_pw_item(keyboard_gui_prepare_passwords_delete);
     struct menu_item *picker_item =
         create_test_pw_item(keyboard_gui_passwords_prepare_picker);
-    CHECK(add_item && list_item && input_item && delete_item && picker_item);
-    if (!add_item || !list_item || !input_item || !delete_item || !picker_item) {
+    CHECK(add_item && input_item && delete_item && picker_item);
+    if (!add_item || !input_item || !delete_item || !picker_item) {
         return;
     }
 
@@ -2441,7 +2438,6 @@ static void test_password_gui_single_active_context_across_modes(void)
         esp_err_t (*prepare)(struct menu_item *);
     } modes[] = {
         { add_item, keyboard_gui_prepare_passwords_add },
-        { list_item, keyboard_gui_prepare_passwords_list },
         { input_item, keyboard_gui_prepare_passwords_input },
         { delete_item, keyboard_gui_prepare_passwords_delete },
         { picker_item, keyboard_gui_passwords_prepare_picker },
@@ -2460,11 +2456,10 @@ static void test_password_gui_single_active_context_across_modes(void)
     }
 
     menu_item_destroy(add_item);
-    menu_item_destroy(list_item);
     menu_item_destroy(input_item);
     menu_item_destroy(delete_item);
     menu_item_destroy(picker_item);
-    printf("Password GUI device lifecycle: all five modes keep one tree of "
+    printf("Password GUI device lifecycle: all four modes keep one tree of "
            "%zu objects and return to 0 live objects after post\n",
            widget_count);
 }
@@ -3155,13 +3150,13 @@ static void test_enter_feedback_password_acceptance(void)
     CHECK(press_menu_enter()); /* Done -> fresh form accepted */
     CHECK(test_visible_text_contains("Name:"));
 
-    /* List Passwords: empty/list-error refresh suppressed, populated refresh
-     * accepted. */
+    /* Input Password select list: empty/list-error selection suppressed,
+     * populated selection accepted. */
     reset_pm_stubs();
     lv_test_reset();
     menu_state_init();
     menu_return_to_keyboard_mode();
-    goto_password_screen("List Passwords");
+    goto_password_screen("Input Password");
     menu_enter_feedback_cancel();
     item = current_pw_item();
     CHECK(!press_menu_enter());
@@ -3172,7 +3167,7 @@ static void test_enter_feedback_password_acceptance(void)
     lv_test_reset();
     menu_state_init();
     menu_return_to_keyboard_mode();
-    goto_password_screen("List Passwords");
+    goto_password_screen("Input Password");
     menu_enter_feedback_cancel();
     item = current_pw_item();
     CHECK(!press_menu_enter());
@@ -3184,10 +3179,11 @@ static void test_enter_feedback_password_acceptance(void)
     lv_test_reset();
     menu_state_init();
     menu_return_to_keyboard_mode();
-    goto_password_screen("List Passwords");
+    goto_password_screen("Input Password");
     menu_enter_feedback_cancel();
     item = current_pw_item();
-    CHECK(press_menu_enter()); /* refresh with entries accepted */
+    CHECK(press_menu_enter()); /* select entry accepted */
+    CHECK(test_visible_text_contains("Local password"));
 
     /* Input Password: select, rejected local password/unlock, typing start,
      * typing-state suppression, done -> new flow. */
@@ -3386,7 +3382,7 @@ int main(void)
     test_add_form_generate_length_and_charset();
     test_add_form_manual_and_name_validation();
     test_continuous_delete_flow();
-    test_list_empty_error_and_paging();
+    test_input_list_empty_error_and_paging();
     test_unlock_error_and_lockout_display();
     test_lockout_status_priority_and_width();
     test_input_local_lockout_and_inline_error();
