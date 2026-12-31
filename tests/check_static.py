@@ -513,8 +513,70 @@ def _c_if_conditions(body):
     return conditions
 
 
+def _strip_outer_parens(expression):
+    while len(expression) >= 2 and expression[0] == "(" and expression[-1] == ")":
+        depth = 0
+        wraps = False
+        for index, char in enumerate(expression):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            if depth == 0:
+                wraps = index == len(expression) - 1
+                break
+        if not wraps:
+            break
+        expression = expression[1:-1]
+    return expression
+
+
 def _norm_c_condition(condition):
-    return re.sub(r"\s+", "", condition)
+    return _strip_outer_parens(re.sub(r"\s+", "", condition))
+
+
+def _norm_c_call_guard(condition):
+    """Return the normalized call/ESP_OK comparison, or None if the
+    condition contains logical operators, extra operands, or another form.
+    Redundant parentheses around the call or whole condition are allowed."""
+    expression = _strip_outer_parens(re.sub(r"\s+", "", condition))
+    depth = 0
+    comparison = -1
+    index = 0
+    while index < len(expression):
+        char = expression[index]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif depth == 0:
+            if expression.startswith("!=", index):
+                if comparison >= 0:
+                    return None
+                comparison = index
+                index += 1
+            elif expression.startswith("==", index) or \
+                    char in "&|!?:,+-*/%<>=":
+                return None
+        index += 1
+    if depth != 0 or comparison < 0:
+        return None
+
+    def _is_call(operand):
+        if any(char in operand for char in "&|!?:,+-*/%<>="):
+            return False
+        return _strip_outer_parens(operand) == "keyboard_gui_begin_transient_refresh()"
+
+    def _is_esp_ok(operand):
+        return _strip_outer_parens(operand) == "ESP_OK"
+
+    left = expression[:comparison]
+    right = expression[comparison + 2:]
+    if _is_call(left) and _is_esp_ok(right):
+        return "keyboard_gui_begin_transient_refresh()!=ESP_OK"
+    if _is_esp_ok(left) and _is_call(right):
+        return "ESP_OK!=keyboard_gui_begin_transient_refresh()"
+    return None
 
 
 def _require_call_order(label, code, func_name, markers, errors):
@@ -2110,6 +2172,33 @@ def check_menu_enter_feedback_invariants(root, errors):
                      r".*?return\s+reload_ok\s*;", pw, re.S):
         errors.append(
             "keyboard_gui_passwords.c: delete success must propagate reload result")
+    if not re.search(r"static\s+bool\s+password_gui_delete_cancel\s*\(", pw):
+        errors.append(
+            "keyboard_gui_passwords.c: delete cancel must report reload success")
+    delete_cancel_body = _c_function_body(pw, "password_gui_delete_cancel")
+    if delete_cancel_body is None:
+        errors.append("keyboard_gui_passwords.c: missing password_gui_delete_cancel")
+    else:
+        final_return = re.search(r"\breturn\b([^;]*);\s*$",
+                                 delete_cancel_body.strip(), re.S)
+        final_expr = (_strip_outer_parens(re.sub(r"\s+", "", final_return.group(1)))
+                      if final_return else None)
+        if final_expr != "password_gui_load_select(gui)" or \
+                delete_cancel_body.count("password_gui_load_select") != 1:
+            errors.append(
+                "keyboard_gui_passwords.c: delete cancel must return the "
+                "password_gui_load_select result, not discard it")
+    delete_action_body = _c_function_body(pw, "password_gui_action_delete")
+    if delete_action_body is None:
+        errors.append("keyboard_gui_passwords.c: missing password_gui_action_delete")
+    elif not re.search(
+            r"case\s+DELETE_STATE_CONFIRM\s*:.*?"
+            r"if\s*\(\s*gui->delete_confirm_cancel\s*\)\s*\{\s*"
+            r"return\s+password_gui_delete_cancel\s*\(\s*gui\s*\)\s*;\s*\}",
+            delete_action_body, re.S):
+        errors.append(
+            "keyboard_gui_passwords.c: DELETE_STATE_CONFIRM cancel branch must "
+            "return password_gui_delete_cancel result")
 
     sched_path = display_dir / "gui_refresh_scheduler.c"
     sched_h_path = display_dir / "private_include" / "gui_refresh_scheduler.h"
@@ -2214,7 +2303,7 @@ def check_menu_enter_feedback_invariants(root, errors):
                 f"keyboard_gui.c: {func} must not mutate the logical update period"
             )
 
-    trigger_conditions = [_norm_c_condition(c)
+    trigger_conditions = [_norm_c_call_guard(c)
                           for c in _c_if_conditions(trigger_body)]
     cadence_guard = any(
         c in ("keyboard_gui_begin_transient_refresh()!=ESP_OK",
