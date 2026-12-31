@@ -22,6 +22,7 @@
  * @brief This file is a wrapper for the BLE-HID example of Espressif.
  */
 #include <string.h>
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "hal_ble.h"
@@ -333,9 +334,10 @@ esp_err_t ble_get_connection_count(uint32_t *count)
         return ESP_ERR_INVALID_STATE;
     }
 
-    esp_hidd_conn_info_t connections[4];
+    esp_hidd_conn_info_t connections[CONFIG_BT_ACL_CONNECTIONS];
     size_t connected = 0;
-    esp_err_t ret = esp_hidd_dev_get_connections(hid_dev, connections, 4, &connected);
+    esp_err_t ret = esp_hidd_dev_get_connections(
+        hid_dev, connections, CONFIG_BT_ACL_CONNECTIONS, &connected);
     ble_hid_unlock();
     if (ret != ESP_OK) {
         return ret;
@@ -363,9 +365,10 @@ esp_err_t ble_update_conn_params(bool fast)
         return ESP_ERR_INVALID_STATE;
     }
 
-    esp_hidd_conn_info_t connections[4];
+    esp_hidd_conn_info_t connections[CONFIG_BT_ACL_CONNECTIONS];
     size_t count = 0;
-    esp_err_t ret = esp_hidd_dev_get_connections(hid_dev, connections, 4, &count);
+    esp_err_t ret = esp_hidd_dev_get_connections(
+        hid_dev, connections, CONFIG_BT_ACL_CONNECTIONS, &count);
     ble_hid_unlock();
     if (ret != ESP_OK || count == 0) {
         return ret;
