@@ -28,12 +28,11 @@ static void test_reset_and_focus_navigation(void)
     CHECK(state.gen_len == PM_GEN_DEFAULT_LEN);
     CHECK(state.gen_len == 16u);
     CHECK(state.saved_gen_len == 16u);
-    CHECK(!pm_setup_add_focused(&state));
     CHECK(pm_setup_checkboxes_visible(&state));
     CHECK(pm_setup_focused_charset(&state) == 0u);
 
     /* Down / encoder CW cycles through visible Generate controls:
-     * Name -> Mode -> Upper -> Lower -> Digits -> Symbols -> Length -> Add. */
+     * Name -> Mode -> Upper -> Lower -> Digits -> Symbols -> Length -> Name. */
     const uint8_t expected[] = {
         PM_SETUP_FOCUS_MODE,
         PM_SETUP_FOCUS_UPPER,
@@ -41,7 +40,7 @@ static void test_reset_and_focus_navigation(void)
         PM_SETUP_FOCUS_DIGITS,
         PM_SETUP_FOCUS_SYMBOLS,
         PM_SETUP_FOCUS_LENGTH,
-        PM_SETUP_FOCUS_ADD,
+        PM_SETUP_FOCUS_NAME,
     };
     const uint8_t bits[] = {
         0u,
@@ -56,16 +55,11 @@ static void test_reset_and_focus_navigation(void)
         CHECK(pm_setup_move_focus(&state, 1));
         CHECK(state.focus == expected[i]);
         CHECK(pm_setup_focused_charset(&state) == bits[i]);
-        CHECK(pm_setup_add_focused(&state) == (i == 6u));
     }
     CHECK(!pm_setup_move_focus(&state, 0));
-    CHECK(state.focus == PM_SETUP_FOCUS_ADD);
-
-    /* Wrap forward to Name and backward through the same visible ring. */
-    CHECK(pm_setup_move_focus(&state, 1));
     CHECK(state.focus == PM_SETUP_FOCUS_NAME);
-    CHECK(pm_setup_move_focus(&state, -1));
-    CHECK(state.focus == PM_SETUP_FOCUS_ADD);
+
+    /* Wrap backward through the same visible ring. */
     CHECK(pm_setup_move_focus(&state, -1));
     CHECK(state.focus == PM_SETUP_FOCUS_LENGTH);
     CHECK(pm_setup_move_focus(&state, -1));
@@ -79,8 +73,6 @@ static void test_toggle_and_last_set_rejection(void)
     pm_setup_state_t state;
     pm_setup_reset(&state);
 
-    /* Add focus is the continue action, not a toggle. */
-    CHECK(pm_setup_control_visible(&state, PM_SETUP_FOCUS_ADD));
     CHECK(!pm_setup_control_visible(&state, PM_SETUP_FOCUS_MANUAL));
     CHECK(pm_setup_move_focus(&state, 1)); /* Mode */
     CHECK(pm_setup_move_focus(&state, 1)); /* Upper */
@@ -107,7 +99,6 @@ static void test_toggle_and_last_set_rejection(void)
 
     /* Re-enable another set, then the last one can be turned off. */
     CHECK(pm_setup_move_focus(&state, 1)); /* Length */
-    CHECK(pm_setup_move_focus(&state, 1)); /* Add */
     CHECK(pm_setup_move_focus(&state, 1)); /* Name */
     CHECK(pm_setup_move_focus(&state, 1)); /* Mode */
     CHECK(pm_setup_move_focus(&state, 1)); /* Upper */
@@ -172,8 +163,6 @@ static void test_mode_switch_and_reset(void)
     CHECK(pm_setup_move_focus(&state, 1));
     CHECK(state.focus == PM_SETUP_FOCUS_MANUAL);
     CHECK(pm_setup_move_focus(&state, 1));
-    CHECK(state.focus == PM_SETUP_FOCUS_ADD);
-    CHECK(pm_setup_move_focus(&state, 1));
     CHECK(state.focus == PM_SETUP_FOCUS_NAME);
 
     /* Manual visible ring skips checkboxes and the length selector. */
@@ -214,7 +203,6 @@ static void test_null_safety(void)
     CHECK(!pm_setup_move_focus(NULL, 1));
     CHECK(pm_setup_toggle_focus(NULL) == PM_SETUP_TOGGLE_NONE);
     CHECK(!pm_setup_adjust_length(NULL, 1));
-    CHECK(!pm_setup_add_focused(NULL));
     pm_setup_reset(NULL);
     pm_setup_set_manual(NULL, true);
     CHECK(!pm_setup_checkboxes_visible(NULL));

@@ -1336,7 +1336,10 @@ def check_password_backup_invariants(root, errors):
                     f"keyboard_gui_passwords.c: graphical forms must use {widget_call}"
                 )
         field_row_body = _c_function_body(gui, "password_gui_make_field_row")
-        if field_row_body is None or "password_gui_make_textarea" not in field_row_body:
+        input_box_body = _c_function_body(gui, "password_gui_make_input_box")
+        if (field_row_body is None or input_box_body is None or
+                "password_gui_make_input_box" not in field_row_body or
+                "password_gui_make_textarea" not in input_box_body):
             errors.append(
                 "keyboard_gui_passwords.c: masked field rows must use a real masked textarea"
             )
@@ -1483,6 +1486,215 @@ def check_password_backup_invariants(root, errors):
                     "keyboard_gui_passwords.c: visit nav hook must lock in the "
                     "Password-menu exit branch (leave/timeout)"
                 )
+
+        # #85 layout/UI redesign invariants: no permanent footer hint,
+        # contextual status, compact mode-only buttons, Enter/Esc semantics,
+        # separated label/input blocks and composed list row cards.
+        layout_path = root / "components" / "display" / "include" / "password_layout.h"
+        layout_raw = layout_path.read_text(encoding="utf-8") if layout_path.is_file() else ""
+        if not layout_raw:
+            errors.append("missing password_layout.h")
+        if "PW_FOOTER" in layout_raw or "PW_FOOTER" in gui:
+            errors.append("password UI: permanent footer budget/constant must be removed")
+        if "footer_label" in gui or "footer_label" in gui_raw:
+            errors.append("keyboard_gui_passwords.c: permanent footer label must be removed")
+        hint_re = re.compile(r'"[^"]*(?:Enter:|Esc:|Up/Dn|Tab:|Backspace:)[^"]*"')
+        if hint_re.search(gui_raw):
+            errors.append("keyboard_gui_passwords.c: static key-hint footer strings must be removed")
+        if not re.search(r"lv_label_set_text\s*\(\s*gui->status_label\s*,", gui):
+            errors.append("keyboard_gui_passwords.c: header status/page label must be rendered")
+        format_status_body = gui_functions.get("password_gui_format_status", "")
+        lockout_status_body = gui_functions.get("password_gui_format_lockout_status", "")
+        if ("password_manager_lockout_remaining_s" not in format_status_body and
+                "password_manager_lockout_remaining_s" not in lockout_status_body):
+            errors.append("keyboard_gui_passwords.c: contextual status must include lockout remaining")
+        if re.search(r'"[^"]*%s[^"]*Locked', gui_raw):
+            errors.append(
+                "keyboard_gui_passwords.c: lockout status must never be concatenated "
+                "onto an error string"
+            )
+        if "inline_error_label" not in gui:
+            errors.append(
+                "keyboard_gui_passwords.c: single-field auth prompts need the inline "
+                "error line while the header carries lockout"
+            )
+        for layout_token in ("PW_INLINE_ERROR_HEIGHT_PX",
+                             "PW_INPUT_LOCAL_GAP_PX",
+                             "PW_AUTH_WITH_ERROR_HEIGHT_PX"):
+            if layout_token not in layout_raw:
+                errors.append(
+                    "password_layout.h: inline-error/local-stack budget constant missing: "
+                    + layout_token
+                )
+        create_body = gui_functions.get("password_gui_create", "")
+        if "PW_INLINE_ERROR_HEIGHT_PX" not in create_body:
+            errors.append(
+                "keyboard_gui_passwords.c: inline error label must use "
+                "PW_INLINE_ERROR_HEIGHT_PX"
+            )
+        selected_local_body = gui_functions.get("password_gui_render_selected_local", "")
+        if ("PW_INPUT_LOCAL_GAP_PX" not in selected_local_body or
+                "lv_obj_set_style_pad_row" not in selected_local_body):
+            errors.append(
+                "keyboard_gui_passwords.c: Input/Picker local stack must use the "
+                "compact 2 px gap"
+            )
+        for status_token in ("Wrong password", "Vault not set up", "Storage error",
+                             "Locked %us", "Please wait", "Failed", "Saved",
+                             "Deleted %s", "Typing %s failed"):
+            if status_token not in gui_raw:
+                errors.append(
+                    f"keyboard_gui_passwords.c: contextual status string missing: {status_token}"
+                )
+        render_body = gui_functions.get("password_gui_render", "")
+        if "password_gui_format_status" not in render_body:
+            errors.append("keyboard_gui_passwords.c: render must surface contextual status")
+        if "password_gui_render_inline_error" not in render_body:
+            errors.append(
+                "keyboard_gui_passwords.c: unlock render must surface inline errors"
+            )
+        for state_name in ("ADD_STATE_UNLOCK", "DELETE_STATE_UNLOCK",
+                           "INPUT_STATE_LOCAL", "PICKER_STATE_LOCAL"):
+            state_match = re.search(
+                rf"case\s+{state_name}:(.*?)break;", render_body, re.S
+            )
+            if (state_match is None or
+                    "password_gui_render_inline_error" not in state_match.group(1)):
+                errors.append(
+                    "keyboard_gui_passwords.c: single-field state must render the "
+                    "inline error: " + state_name
+                )
+        perform_delete_body = gui_functions.get("password_gui_perform_delete", "")
+        perform_delete_raw = _extract_functions(gui_raw).get(
+            "password_gui_perform_delete", ""
+        )
+        marker_re = re.compile(
+            r"deleted\[cut\]\s*=\s*'\.';\s*"
+            r"deleted\[cut\s*\+\s*1u?\]\s*=\s*'\.';"
+        )
+        if ("PW_DELETED_NAME_MAX_CHARS" not in perform_delete_body or
+                marker_re.search(perform_delete_raw) is None):
+            errors.append(
+                "keyboard_gui_passwords.c: long deleted names must show an explicit "
+                "truncation marker within the header budget"
+            )
+        if "deleted[9]" in perform_delete_body:
+            errors.append(
+                "keyboard_gui_passwords.c: silent 9-byte Deleted truncation must be replaced"
+            )
+        if "password_gui_format_list_page" not in gui:
+            errors.append("keyboard_gui_passwords.c: list header must carry the page/position cue")
+
+        for forbidden in ("confirm_buttons", "auth_buttons", "confirm_delete_btn",
+                          "confirm_cancel_btn", "auth_primary_btn", "auth_cancel_btn",
+                          "form_add_row", "form_manual_add_row",
+                          "password_gui_render_auth_buttons", "auth_focus",
+                          "delete_confirm_cancel", "PM_SETUP_FOCUS_ADD",
+                          "PW_CONFIRM_BUTTON_HEIGHT_PX"):
+            if forbidden in gui or forbidden in gui_raw:
+                errors.append(
+                    "keyboard_gui_passwords.c: removed action-button/legacy state remains: "
+                    + forbidden
+                )
+        action_label_re = re.compile(
+            r'lv_label_set_text\s*\([^;]*"(?:Add password|Save|Unlock|Cancel|Continue)"'
+        )
+        if action_label_re.search(gui_raw):
+            errors.append("keyboard_gui_passwords.c: action button labels must be removed")
+        button_calls = re.findall(r"password_gui_make_button\s*\(([^;]*?)\)\s*;", gui, re.S)
+        if len(button_calls) != 2:
+            errors.append("keyboard_gui_passwords.c: only the two mode selector buttons may remain")
+        for args in button_calls:
+            if ("PW_CONTENT_WIDTH_PX" in args or
+                    "PW_FORM_MODE_SEG_WIDTH_PX" not in args or
+                    "PW_FORM_MODE_SEG_HEIGHT_PX" not in args):
+                errors.append(
+                    "keyboard_gui_passwords.c: buttons must be compact mode segments, "
+                    "not full-width"
+                )
+        if len(_call_matches(gui, "lv_button_create")) != 1:
+            errors.append(
+                "keyboard_gui_passwords.c: button creation must stay centralized/compact"
+            )
+        if "PW_FORM_MODE_GAP_PX" not in create_body or "PW_FORM_MODE_SEG_WIDTH_PX" not in create_body:
+            errors.append(
+                "keyboard_gui_passwords.c: mode selector must be a balanced segmented control"
+            )
+
+        form_action_body = gui_functions.get("password_gui_action_form", "")
+        if ("password_gui_prepare_name" not in form_action_body or
+                "password_gui_commit_add" not in form_action_body):
+            errors.append("keyboard_gui_passwords.c: Enter must submit the Add form")
+        if "switch" in form_action_body or "PM_SETUP_FOCUS_ADD" in form_action_body:
+            errors.append(
+                "keyboard_gui_passwords.c: Add form Enter must submit, not focus-toggle"
+            )
+        escape_body = gui_functions.get("keyboard_gui_passwords_handle_escape", "")
+        if ("ADD_STATE_FORM" not in escape_body or
+                "DELETE_STATE_CONFIRM" not in escape_body or
+                "password_gui_reset_flow" not in escape_body or
+                "password_gui_delete_cancel" not in escape_body):
+            errors.append(
+                "keyboard_gui_passwords.c: Escape must discard form edits and "
+                "cancel delete confirmation"
+            )
+        form_input_body = gui_functions.get("password_gui_handle_form_input", "")
+        if ("pm_setup_toggle_focus" not in form_input_body or
+                "pm_setup_adjust_length" not in form_input_body):
+            errors.append(
+                "keyboard_gui_passwords.c: form navigation must keep checkbox/length controls"
+            )
+        setup_policy_path = root / "components" / "password_manager" / "password_setup_policy.c"
+        setup_policy_hdr = root / "components" / "password_manager" / "include" / "password_setup_policy.h"
+        if ("PM_SETUP_FOCUS_ADD" in setup_policy_path.read_text(encoding="utf-8") or
+                "PM_SETUP_FOCUS_ADD" in setup_policy_hdr.read_text(encoding="utf-8")):
+            errors.append("password_setup_policy: dead Add action-row focus must be removed")
+
+        label_cell_body = gui_functions.get("password_gui_make_label_cell", "")
+        if (field_row_body is None or
+                "password_gui_make_label_cell" not in field_row_body or
+                "password_gui_make_input_box" not in field_row_body or
+                "LV_OPA_TRANSP" not in field_row_body):
+            errors.append(
+                "keyboard_gui_passwords.c: field rows must separate label cell and inset input box"
+            )
+        if ("PW_COLOR_CARD" not in label_cell_body or
+                "PW_FIELD_BORDER_PX" not in input_box_body or
+                "password_gui_make_textarea" not in input_box_body):
+            errors.append(
+                "keyboard_gui_passwords.c: label/input visual separation styling missing"
+            )
+        if "PW_FIELD_LABEL_GAP_PX" not in gui:
+            errors.append("keyboard_gui_passwords.c: label/input gap constant must be used")
+
+        list_row_body = gui_functions.get("password_gui_make_list_row", "")
+        style_list_body = gui_functions.get("password_gui_style_list_row", "")
+        for token in ("PW_LIST_ROW_RADIUS_PX", "PW_LIST_ROW_ACCENT_WIDTH_PX",
+                      "PW_LIST_ROW_CUE_WIDTH_PX", "PW_LIST_ROW_INNER_GAP_PX",
+                      "PW_LIST_ROW_INNER_WIDTH_PX", "PW_LIST_LABEL_WIDTH_PX"):
+            if token not in list_row_body:
+                errors.append(f"keyboard_gui_passwords.c: list row card must use {token}")
+        if ("list_row_accents" not in style_list_body or
+                "list_row_cues" not in style_list_body or
+                "PW_COLOR_TEXT" not in style_list_body or
+                "PW_COLOR_ACCENT" not in style_list_body):
+            errors.append(
+                "keyboard_gui_passwords.c: list selected/leading/right-cue styling missing"
+            )
+        if not re.search(
+                r"#define\s+PW_CONTENT_HEIGHT_PX[\s\S]*?"
+                r"LCD_HEIGHT\s*-\s*2u\s*\*\s*PW_SCREEN_PAD_PX\s*-\s*"
+                r"PW_HEADER_HEIGHT_PX",
+                layout_raw):
+            errors.append(
+                "password_layout.h: content height must reclaim the footer space "
+                "(LCD - pads - header)"
+            )
+        if "_Static_assert(PW_CONTENT_HEIGHT_PX == 59u" not in layout_raw:
+            errors.append("password_layout.h: content height must be 59 px")
+        if "PW_FIELD_LABEL_GAP_PX >= 4u" not in layout_raw:
+            errors.append("password_layout.h: label/input gap must be at least 4 px")
+
     if not picker_src.is_file() or not picker_hdr.is_file():
         errors.append("missing password_picker_policy.c/.h")
     else:
@@ -2193,12 +2405,20 @@ def check_menu_enter_feedback_invariants(root, errors):
         errors.append("keyboard_gui_passwords.c: missing password_gui_action_delete")
     elif not re.search(
             r"case\s+DELETE_STATE_CONFIRM\s*:.*?"
-            r"if\s*\(\s*gui->delete_confirm_cancel\s*\)\s*\{\s*"
-            r"return\s+password_gui_delete_cancel\s*\(\s*gui\s*\)\s*;\s*\}",
+            r"if\s*\(\s*password_manager_is_unlocked\s*\(\s*\)\s*\)\s*\{\s*"
+            r"return\s+password_gui_perform_delete\s*\(\s*gui\s*\)\s*;\s*\}",
             delete_action_body, re.S):
         errors.append(
-            "keyboard_gui_passwords.c: DELETE_STATE_CONFIRM cancel branch must "
-            "return password_gui_delete_cancel result")
+            "keyboard_gui_passwords.c: DELETE_STATE_CONFIRM Enter must return "
+            "the delete result")
+    escape_handler_body = _c_function_body(pw, "keyboard_gui_passwords_handle_escape")
+    input_handler_body = _c_function_body(pw, "keyboard_gui_passwords_handle_input")
+    if (escape_handler_body is None or input_handler_body is None or
+            "password_gui_delete_cancel" not in escape_handler_body or
+            "password_gui_delete_cancel" not in input_handler_body):
+        errors.append(
+            "keyboard_gui_passwords.c: delete confirm cancel paths (Esc/Backspace) "
+            "must invoke password_gui_delete_cancel and preserve its reload result")
 
     sched_path = display_dir / "gui_refresh_scheduler.c"
     sched_h_path = display_dir / "private_include" / "gui_refresh_scheduler.h"
@@ -2498,13 +2718,16 @@ def check_menu_timeout_invariants(root, errors):
         errors.append("keyboard_gui_passwords.c: missing password_gui_render")
     else:
         title_pos = render_body.find("lv_label_set_text(gui->title_label")
-        label_pos = render_body.find("lv_label_set_text(gui->footer_label")
+        status_pos = render_body.find("lv_label_set_text(gui->status_label")
         touch_pos = render_body.rfind("menu_state_touch_activity")
-        if min(title_pos, label_pos) < 0 or touch_pos < title_pos or touch_pos < label_pos:
+        if (min(title_pos, status_pos) < 0 or touch_pos < title_pos or
+                touch_pos < status_pos):
             errors.append(
                 "keyboard_gui_passwords.c: password_gui_render must refresh activity "
-                "after updating LVGL header/footer labels"
+                "after updating LVGL header title/status labels"
             )
+        if "footer_label" in render_body:
+            errors.append("keyboard_gui_passwords.c: footer hint must stay removed from render")
     gui_raw_pw = pw_path.read_text(encoding="utf-8")
     if "PW_BODY_BUF_SIZE" in gui_raw_pw:
         errors.append("keyboard_gui_passwords.c: text-blob body renderer must stay removed")

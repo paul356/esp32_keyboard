@@ -41,7 +41,6 @@ bool pm_setup_control_visible(const pm_setup_state_t *state, uint8_t control)
         return state->manual_mode;
     case PM_SETUP_FOCUS_NAME:
     case PM_SETUP_FOCUS_MODE:
-    case PM_SETUP_FOCUS_ADD:
     default:
         return true;
     }
@@ -153,9 +152,4 @@ bool pm_setup_adjust_length(pm_setup_state_t *state, int delta)
     state->gen_len = (uint8_t)next;
     state->saved_gen_len = state->gen_len;
     return true;
-}
-
-bool pm_setup_add_focused(const pm_setup_state_t *state)
-{
-    return state && state->focus == PM_SETUP_FOCUS_ADD;
 }

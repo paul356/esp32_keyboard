@@ -21,6 +21,7 @@
 #include "menu_state_machine.h"
 #include "password_manager.h"
 #include "password_policy.h"
+#include "password_layout.h"
 
 static int failures;
 
@@ -1395,6 +1396,44 @@ static bool test_visible_textarea_text_contains(const char *text, const char *ne
     return false;
 }
 
+static bool test_visible_textarea_password_mode(const char *value, bool expected_mode)
+{
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (s_lv_pool[i].in_use && s_lv_pool[i].is_textarea &&
+            lv_obj_is_visible(&s_lv_pool[i]) &&
+            strcmp(s_lv_pool[i].text, value) == 0 &&
+            s_lv_pool[i].password_mode == expected_mode) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ASCII advance widths in px for LVGL 9's bundled lv_font_montserrat_10,
+ * derived from glyph_dsc[].adv_w via (adv_w + 8) >> 4. Summing advances
+ * without kerning is conservative for the header status strings (kerning is
+ * zero or negative after LVGL rounding for these characters) and matches the
+ * measured bundled widths. */
+static int test_montserrat_10_width(const char *text)
+{
+    static const uint8_t adv_px[95] = {
+        3, 3, 4, 7, 6, 8, 7, 2, 3, 3, 4, 6, 2, 4, 2, 4,
+        7, 4, 6, 6, 7, 6, 6, 6, 6, 6, 2, 2, 6, 6, 6, 6,
+        10, 7, 8, 7, 8, 7, 6, 8, 8, 3, 5, 7, 6, 10, 8, 8,
+        7, 8, 7, 6, 6, 8, 7, 11, 7, 7, 7, 3, 4, 3, 6, 5,
+        6, 6, 7, 6, 7, 6, 4, 7, 7, 3, 3, 6, 3, 11, 7, 6,
+        7, 7, 4, 5, 4, 7, 6, 9, 6, 6, 5, 4, 3, 4, 6
+    };
+    int width = 0;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        if (*p < 32u || *p > 126u) {
+            return -1;
+        }
+        width += adv_px[*p - 32u];
+    }
+    return width;
+}
+
 static bool test_visible_text_object_bg(const char *text, uint32_t expected)
 {
     for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
@@ -1440,6 +1479,216 @@ static bool test_visible_button_label(const char *text)
     return false;
 }
 
+static struct _lv_obj_t *test_find_visible_label(const char *text)
+{
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (s_lv_pool[i].in_use && s_lv_pool[i].is_label &&
+            lv_obj_is_visible(&s_lv_pool[i]) &&
+            strcmp(s_lv_pool[i].text, text) == 0) {
+            return &s_lv_pool[i];
+        }
+    }
+    return NULL;
+}
+
+static bool test_list_row_card(const char *name, bool selected, bool muted)
+{
+    struct _lv_obj_t *label = test_find_visible_label(name);
+    if (!label || !label->parent || !label->parent->parent) {
+        return false;
+    }
+    struct _lv_obj_t *inner = label->parent;
+    struct _lv_obj_t *row = inner->parent;
+    uint32_t expected_bg = selected ? 0x0080FFu : 0x202020u;
+    uint32_t expected_border = selected ? 0xFFFFFFu : 0x404040u;
+    uint32_t expected_accent = selected ? 0xFFFFFFu
+                                        : (muted ? 0x808080u : 0x00AAFFu);
+    uint32_t expected_text = muted ? 0x808080u : 0xFFFFFFu;
+    if (row->radius < 4 || row->border_width <= 0 ||
+        row->width != (int32_t)PW_CONTENT_WIDTH_PX ||
+        row->height != (int32_t)PW_LIST_ROW_HEIGHT_PX ||
+        row->bg_opa != LV_OPA_COVER ||
+        row->bg_color.value != expected_bg ||
+        row->border_color.value != expected_border ||
+        inner->pad_column < (int32_t)PW_LIST_ROW_INNER_GAP_PX ||
+        label->text_color.value != expected_text) {
+        return false;
+    }
+    bool accent_ok = false;
+    bool cue_ok = false;
+    for (struct _lv_obj_t *child = inner->first_child; child;
+         child = child->next_sibling) {
+        if (child == label) {
+            continue;
+        }
+        if (!child->is_label && child->bg_opa == LV_OPA_COVER &&
+            child->width == (int32_t)PW_LIST_ROW_ACCENT_WIDTH_PX &&
+            child->height == (int32_t)PW_LIST_ROW_ACCENT_HEIGHT_PX &&
+            child->bg_color.value == expected_accent) {
+            accent_ok = true;
+        }
+        if (child->is_label && strcmp(child->text, ">") == 0) {
+            if (muted) {
+                cue_ok = (child->flags & LV_OBJ_FLAG_HIDDEN) != 0u;
+            } else {
+                cue_ok = lv_obj_is_visible(child) &&
+                         child->text_color.value ==
+                             (selected ? 0xFFFFFFu : 0x808080u);
+            }
+        }
+    }
+    return accent_ok && cue_ok;
+}
+
+static bool test_unlock_stack_geometry(const char *error_text)
+{
+    struct _lv_obj_t *field_label = test_find_visible_label("Local password");
+    struct _lv_obj_t *error_label = test_find_visible_label(error_text);
+    if (!field_label || !error_label || !field_label->parent ||
+        !field_label->parent->parent || !field_label->parent->parent->parent) {
+        return false;
+    }
+    struct _lv_obj_t *field_row = field_label->parent->parent;
+    struct _lv_obj_t *content = field_row->parent;
+    if (error_label->parent != content ||
+        content->height != (int32_t)PW_CONTENT_HEIGHT_PX ||
+        content->pad_row != (int32_t)PW_FIELD_ROW_GAP_PX ||
+        field_row->height != (int32_t)PW_FIELD_ROW_HEIGHT_PX ||
+        error_label->height != (int32_t)PW_INLINE_ERROR_HEIGHT_PX) {
+        return false;
+    }
+    int total = field_row->height + content->pad_row + error_label->height;
+    return total == (int)PW_AUTH_WITH_ERROR_HEIGHT_PX &&
+           total <= (int)PW_CONTENT_HEIGHT_PX;
+}
+
+static bool test_local_stack_geometry(const char *name_text,
+                                      const char *error_text)
+{
+    struct _lv_obj_t *name_label = test_find_visible_label(name_text);
+    struct _lv_obj_t *field_label = test_find_visible_label("Local password");
+    struct _lv_obj_t *error_label = test_find_visible_label(error_text);
+    if (!name_label || !field_label || !error_label ||
+        !name_label->parent || !name_label->parent->parent ||
+        !field_label->parent || !field_label->parent->parent) {
+        return false;
+    }
+    struct _lv_obj_t *name_card = name_label->parent->parent;
+    struct _lv_obj_t *field_row = field_label->parent->parent;
+    struct _lv_obj_t *content = name_card->parent;
+    if (!content || field_row->parent != content ||
+        error_label->parent != content ||
+        content->width != (int32_t)PW_CONTENT_WIDTH_PX ||
+        content->height != (int32_t)PW_CONTENT_HEIGHT_PX ||
+        content->pad_row != (int32_t)PW_INPUT_LOCAL_GAP_PX ||
+        name_card->width != (int32_t)PW_NAME_CARD_WIDTH_PX ||
+        name_card->height != (int32_t)PW_NAME_CARD_HEIGHT_PX ||
+        field_row->width != (int32_t)PW_CONTENT_WIDTH_PX ||
+        field_row->height != (int32_t)PW_FIELD_ROW_HEIGHT_PX ||
+        error_label->width != (int32_t)PW_CONTENT_WIDTH_PX ||
+        error_label->height != (int32_t)PW_INLINE_ERROR_HEIGHT_PX) {
+        return false;
+    }
+    int total = name_card->height + content->pad_row +
+                field_row->height + content->pad_row + error_label->height;
+    return total == (int)PW_INPUT_LOCAL_HEIGHT_PX &&
+           total <= (int)PW_CONTENT_HEIGHT_PX;
+}
+
+static bool test_field_row_separated(const char *label_text, bool focused)
+{
+    struct _lv_obj_t *label = test_find_visible_label(label_text);
+    if (!label || !label->parent || !label->parent->parent) {
+        return false;
+    }
+    struct _lv_obj_t *cell = label->parent;
+    struct _lv_obj_t *row = cell->parent;
+    if (row->bg_opa == LV_OPA_COVER || row->border_width != 0 ||
+        row->pad_column < 4 ||
+        cell->bg_opa != LV_OPA_COVER ||
+        cell->bg_color.value != 0x202020u ||
+        label->text_color.value != 0x808080u) {
+        return false;
+    }
+    for (struct _lv_obj_t *child = row->first_child; child;
+         child = child->next_sibling) {
+        if (child == cell || child->is_label) {
+            continue;
+        }
+        if (child->border_width <= 0 || child->bg_opa != LV_OPA_COVER) {
+            continue;
+        }
+        uint32_t expected_border = focused ? 0x00AAFFu : 0x404040u;
+        uint32_t expected_bg = focused ? 0x404040u : 0x333333u;
+        return child->border_color.value == expected_border &&
+               child->bg_color.value == expected_bg &&
+               child->bg_color.value != cell->bg_color.value;
+    }
+    return false;
+}
+
+static bool test_no_footer_hints_visible(void)
+{
+    static const char *forbidden[] = {
+        "Enter:", "Esc:", "Up/Dn", "Tab:", "Backspace:", "Enter: ", "Esc: "
+    };
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (!s_lv_pool[i].in_use || s_lv_pool[i].text[0] == '\0' ||
+            !lv_obj_is_visible(&s_lv_pool[i])) {
+            continue;
+        }
+        for (size_t j = 0; j < sizeof(forbidden) / sizeof(forbidden[0]); j++) {
+            if (strstr(s_lv_pool[i].text, forbidden[j]) != NULL) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool test_only_compact_mode_buttons_visible(void)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (!s_lv_pool[i].in_use || !s_lv_pool[i].is_button ||
+            !lv_obj_is_visible(&s_lv_pool[i])) {
+            continue;
+        }
+        count++;
+        if (s_lv_pool[i].width != (int32_t)PW_FORM_MODE_SEG_WIDTH_PX ||
+            s_lv_pool[i].height != (int32_t)PW_FORM_MODE_SEG_HEIGHT_PX ||
+            s_lv_pool[i].width >= (int32_t)PW_CONTENT_WIDTH_PX ||
+            !s_lv_pool[i].parent ||
+            s_lv_pool[i].parent->pad_column != (int32_t)PW_FORM_MODE_GAP_PX) {
+            return false;
+        }
+        bool label_ok = false;
+        for (const struct _lv_obj_t *child = s_lv_pool[i].first_child;
+             child; child = child->next_sibling) {
+            if (child->is_label &&
+                (strcmp(child->text, "Generate") == 0 ||
+                 strcmp(child->text, "Manual") == 0)) {
+                label_ok = true;
+            }
+        }
+        if (!label_ok) {
+            return false;
+        }
+    }
+    return count == 2u;
+}
+
+static bool test_no_action_buttons_visible(void)
+{
+    return !test_visible_button_label("Add password") &&
+           !test_visible_button_label("Save") &&
+           !test_visible_button_label("Add") &&
+           !test_visible_button_label("Unlock") &&
+           !test_visible_button_label("Cancel") &&
+           !test_visible_button_label("Continue") &&
+           !test_visible_button_label("Delete");
+}
+
 /* LVGL renders password-mode lv_textarea text as LV_SYMBOL_BULLET glyphs;
  * the host stub keeps the raw widget value. Assert password_mode plus the
  * underlying placeholder length (one '*' per entered byte, no caret). */
@@ -1472,17 +1721,13 @@ static bool test_visible_masked_textarea_value_len(size_t expected_len)
     return test_count_visible_masked_textareas_with_value_len(expected_len) > 0;
 }
 
-static void press_event_n(void *ctx, input_event_e event, int count)
-{
-    for (int i = 0; i < count; i++) {
-        press_event(ctx, event);
-    }
-}
-
 static void switch_password_child(const char *target)
 {
-    struct menu_item *cur = menu_state_get_current_menu();
-    if (!cur || strcmp(cur->text, "Passwords") != 0) {
+    for (int i = 0; i < 3; i++) {
+        struct menu_item *cur = menu_state_get_current_menu();
+        if (cur && cur->text && strcmp(cur->text, "Passwords") == 0) {
+            break;
+        }
         CHECK(menu_state_process_event(INPUT_EVENT_ESC, 0));
     }
     CHECK(current_menu_is("Passwords"));
@@ -1513,19 +1758,21 @@ static void test_add_unlock_render_refreshes_after_slow_action(void)
     CHECK(!test_visible_text_contains("Local password"));
     CHECK(s_unlock_calls == 0);
     CHECK(s_setup_calls == 0);
+    CHECK(test_only_compact_mode_buttons_visible());
+    CHECK(test_no_action_buttons_visible());
+    CHECK(test_no_footer_hints_visible());
+    CHECK(test_field_row_separated("Name:", true));
 
     struct menu_item *item = current_pw_item();
     type_string(item->user_ctx, "site");
-    press_event_n(item->user_ctx, INPUT_EVENT_DOWN_ARROW, 7); /* Add row */
     set_now_ms(100000);
-    press_enter(item->user_ctx); /* Save -> auth needed */
+    press_enter(item->user_ctx); /* Enter submits the form -> auth needed */
     CHECK(s_add_calls == 0);
     CHECK(s_unlock_calls == 0);
     CHECK(test_visible_text_contains("Local password"));
-    CHECK(test_visible_text_contains("Enter: unlock"));
-    CHECK(test_visible_text_contains("Cancel"));
-    CHECK(test_visible_button_label("Unlock"));
-    CHECK(test_visible_button_label("Cancel"));
+    CHECK(test_no_action_buttons_visible());
+    CHECK(test_no_footer_hints_visible());
+    CHECK(test_field_row_separated("Local password", true));
 
     type_string(item->user_ctx, "aaaaaaaa");
     CHECK(test_visible_masked_textarea_value_len(8));
@@ -1539,6 +1786,8 @@ static void test_add_unlock_render_refreshes_after_slow_action(void)
     CHECK(s_add_calls == 1);
     CHECK(s_now_us / 1000 == 104900);
     CHECK(test_visible_text_contains("Saved: site"));
+    CHECK(test_visible_text_contains("Saved"));
+    CHECK(test_no_footer_hints_visible());
     check_timeout_after(104900, "Add Password");
     CHECK(s_lock_calls >= 1);
     CHECK(!password_manager_is_unlocked());
@@ -1554,12 +1803,20 @@ static void test_input_select_to_local_render_refresh(void)
     menu_return_to_keyboard_mode();
     goto_password_screen("Input Password");
     CHECK(test_visible_text_contains("beta"));
+    CHECK(test_list_row_card("beta", true, false));
+    CHECK(test_visible_text_contains("1/1"));
+    CHECK(test_no_footer_hints_visible());
 
     struct menu_item *item = current_pw_item();
     set_now_ms(200000);
     CHECK(keyboard_gui_passwords_action(item->user_ctx) == ESP_OK);
     CHECK(test_visible_text_contains("Name: beta"));
     CHECK(test_visible_text_contains("Local password"));
+    CHECK(test_field_row_separated("Local password", true));
+    type_string(item->user_ctx, "aaaaaaaa");
+    CHECK(test_visible_textarea_password_mode("********", true));
+    CHECK(test_no_action_buttons_visible());
+    CHECK(test_no_footer_hints_visible());
     check_timeout_after(200000, "Input Password");
 }
 
@@ -1574,17 +1831,17 @@ static void test_delete_select_to_confirm_render_refresh(void)
     goto_password_screen("Delete Password");
     /* Delete opens its selection list without auth. */
     CHECK(test_visible_text_contains("alpha"));
+    CHECK(test_list_row_card("alpha", true, false));
     CHECK(!test_visible_text_contains("Local password"));
     CHECK(s_unlock_calls == 0);
+    CHECK(test_no_footer_hints_visible());
 
     struct menu_item *item = current_pw_item();
     set_now_ms(300000);
     CHECK(keyboard_gui_passwords_action(item->user_ctx) == ESP_OK);
     CHECK(test_visible_text_contains("Delete alpha?"));
-    CHECK(test_visible_text_contains("Delete"));
-    CHECK(test_visible_text_contains("Cancel"));
-    CHECK(test_visible_button_label("Delete"));
-    CHECK(test_visible_button_label("Cancel"));
+    CHECK(test_no_action_buttons_visible());
+    CHECK(test_no_footer_hints_visible());
     CHECK(s_unlock_calls == 0);
     CHECK(test_visible_text_contains("Local password") == false);
 
@@ -1592,7 +1849,7 @@ static void test_delete_select_to_confirm_render_refresh(void)
     set_now_ms(400000);
     CHECK(keyboard_gui_passwords_action(item->user_ctx) == ESP_OK);
     CHECK(test_visible_text_contains("Local password"));
-    CHECK(test_visible_text_contains("Unlock"));
+    CHECK(test_no_action_buttons_visible());
     type_string(item->user_ctx, "aaaaaaaa");
     CHECK(keyboard_gui_passwords_action(item->user_ctx) == ESP_OK);
     CHECK(s_unlock_calls == 1);
@@ -1625,6 +1882,8 @@ static void test_typing_pause_and_poll_completion_refresh(void)
     CHECK(keyboard_gui_passwords_action(item->user_ctx) == ESP_OK);
     CHECK(keyboard_gui_passwords_is_typing());
     CHECK(test_visible_text_contains("Typing beta to host..."));
+    CHECK(test_visible_text_contains("Please wait"));
+    CHECK(test_no_footer_hints_visible());
 
     /* While typing, no completion poll yet. */
     set_now_ms(520000);
@@ -1637,6 +1896,7 @@ static void test_typing_pause_and_poll_completion_refresh(void)
     keyboard_gui_passwords_poll();
     CHECK(!keyboard_gui_passwords_is_typing());
     CHECK(test_visible_text_contains("Typed beta to host"));
+    CHECK(test_visible_text_contains("Done"));
     check_timeout_after(530000, "Input Password");
 }
 
@@ -1651,34 +1911,35 @@ static void test_local_setup_two_fields_inline_mismatch_and_success(void)
 
     /* Add opens the form first; uninitialized setup is deferred to Save. */
     CHECK(test_visible_text_contains("Name:"));
-    CHECK(test_visible_text_contains("Add password"));
+    CHECK(!test_visible_text_contains("Add password"));
+    CHECK(test_no_action_buttons_visible());
+    CHECK(test_only_compact_mode_buttons_visible());
+    CHECK(test_no_footer_hints_visible());
     CHECK(!test_visible_text_contains("Local password"));
     CHECK(!test_visible_text_contains("Confirm password"));
     CHECK(s_setup_calls == 0);
 
     struct menu_item *item = current_pw_item();
     type_string(item->user_ctx, "site");
-    /* Enter on Name checks duplicate metadata even before vault setup; the
-     * uninitialized vault returns PM_OK with exists=false, not an error. */
+    /* Enter submits the form; the uninitialized vault opens setup. */
     press_enter(item->user_ctx);
     CHECK(!test_visible_text_contains("Vault not set up"));
-    CHECK(test_visible_text_parent_border("Generate", 0xFFFFFF));
-    press_event_n(item->user_ctx, INPUT_EVENT_DOWN_ARROW, 6); /* Mode -> Add */
-    press_enter(item->user_ctx);
 
     CHECK(test_visible_text_contains("Local password"));
     CHECK(test_visible_text_contains("Confirm password"));
-    CHECK(test_visible_text_parent_border("Local password", 0x00AAFF));
-    CHECK(test_visible_text_parent_border("Confirm password", 0x404040));
+    CHECK(test_field_row_separated("Local password", true));
+    CHECK(test_field_row_separated("Confirm password", false));
+    CHECK(test_no_action_buttons_visible());
+    CHECK(test_no_footer_hints_visible());
     CHECK(s_setup_calls == 0);
 
     /* Tab/arrow switches the active field between the two same-screen rows. */
     press_event(item->user_ctx, INPUT_EVENT_TAB);
-    CHECK(test_visible_text_parent_border("Local password", 0x404040));
-    CHECK(test_visible_text_parent_border("Confirm password", 0x00AAFF));
+    CHECK(test_field_row_separated("Local password", false));
+    CHECK(test_field_row_separated("Confirm password", true));
     press_event(item->user_ctx, INPUT_EVENT_TAB);
-    CHECK(test_visible_text_parent_border("Local password", 0x00AAFF));
-    CHECK(test_visible_text_parent_border("Confirm password", 0x404040));
+    CHECK(test_field_row_separated("Local password", true));
+    CHECK(test_field_row_separated("Confirm password", false));
 
     /* Too-short local password is rejected inline without setup. */
     type_string(item->user_ctx, "short");
@@ -1690,9 +1951,10 @@ static void test_local_setup_two_fields_inline_mismatch_and_success(void)
 
     press_backspace_n(item->user_ctx, 5);
     type_string(item->user_ctx, "secret12");
+    CHECK(test_visible_textarea_password_mode("********", true));
     CHECK(test_visible_masked_textarea_value_len(8));
     press_enter(item->user_ctx);
-    CHECK(test_visible_text_parent_border("Confirm password", 0x00AAFF));
+    CHECK(test_field_row_separated("Confirm password", true));
 
     type_string(item->user_ctx, "secret13");
     CHECK(test_visible_text_contains("Mismatch"));
@@ -1736,7 +1998,10 @@ static void test_add_form_generate_length_and_charset(void)
     CHECK(test_visible_text_contains("Manual"));
     CHECK(test_visible_button_label("Generate"));
     CHECK(test_visible_button_label("Manual"));
-    CHECK(test_visible_button_label("Add password"));
+    CHECK(test_only_compact_mode_buttons_visible());
+    CHECK(test_no_action_buttons_visible());
+    CHECK(test_no_footer_hints_visible());
+    CHECK(!test_visible_text_contains("Add password"));
     CHECK(test_checkbox_is("Upper", true));
     CHECK(test_checkbox_is("Lower", true));
     CHECK(test_checkbox_is("Digit", true));
@@ -1746,14 +2011,15 @@ static void test_add_form_generate_length_and_charset(void)
     CHECK(test_checkbox_style_ok("Digit"));
     CHECK(test_checkbox_style_ok("Symbol"));
     CHECK(test_visible_text_contains("Length 16"));
-    CHECK(test_visible_text_contains("Add password"));
+    CHECK(test_field_row_separated("Name:", true));
     CHECK(s_unlock_calls == 0);
     CHECK(s_add_calls == 0);
 
     struct menu_item *item = current_pw_item();
     type_string(item->user_ctx, "site");
     CHECK(test_visible_textarea_text_contains(NULL, "site|"));
-    press_enter(item->user_ctx); /* Name -> Mode */
+    CHECK(test_visible_textarea_password_mode("site|", false));
+    press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Mode */
 
     /* Focus on Mode is drawn on the selected segment itself, distinct from
      * the segment's selected accent background. */
@@ -1762,16 +2028,25 @@ static void test_add_form_generate_length_and_charset(void)
     CHECK(!test_visible_text_parent_border("Manual", 0xFFFFFF));
     CHECK(test_visible_text_parent_bg("Manual", 0x333333));
 
-    /* Enter on Mode toggles Generate/Manual while preserving state. */
-    press_enter(item->user_ctx);
-    CHECK(test_visible_text_contains("Password"));
+    /* Space on a non-checkbox control must neither toggle mode nor submit. */
+    CHECK(keyboard_gui_passwords_handle_input(item->user_ctx,
+                                              INPUT_EVENT_KEYCODE, ' '));
+    CHECK(test_visible_text_contains("Name:"));
+    CHECK(test_visible_text_contains("Upper"));
+    CHECK(test_visible_text_parent_bg("Generate", 0x00AAFF));
+    CHECK(s_add_calls == 0);
+    CHECK(s_unlock_calls == 0);
+
+    /* Left/Right on Mode toggles Generate/Manual while preserving state. */
+    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
+    CHECK(test_visible_text_exact("Password"));
     CHECK(!test_visible_text_contains("Upper"));
     CHECK(!test_visible_text_contains("Length 16"));
     CHECK(test_visible_text_parent_border("Manual", 0xFFFFFF));
     CHECK(test_visible_text_parent_bg("Manual", 0x00AAFF));
     CHECK(!test_visible_text_parent_border("Generate", 0xFFFFFF));
     CHECK(test_visible_text_parent_bg("Generate", 0x333333));
-    press_enter(item->user_ctx);
+    press_event(item->user_ctx, INPUT_EVENT_LEFT_ARROW);
     CHECK(test_checkbox_is("Upper", true));
     CHECK(test_visible_text_contains("Length 16"));
     CHECK(test_visible_text_parent_border("Generate", 0xFFFFFF));
@@ -1782,20 +2057,22 @@ static void test_add_form_generate_length_and_charset(void)
     press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Upper */
     CHECK(test_visible_text_parent_bg("Generate", 0x00AAFF));
     CHECK(!test_visible_text_parent_border("Generate", 0xFFFFFF));
-    press_enter(item->user_ctx);
+    /* Space toggles a focused checkbox just like Left/Right. */
+    CHECK(keyboard_gui_passwords_handle_input(item->user_ctx,
+                                              INPUT_EVENT_KEYCODE, ' '));
     CHECK(test_checkbox_is("Upper", false));
     CHECK(test_visible_text_object_bg("Upper", 0x0080FF));
 
     press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Lower */
-    press_enter(item->user_ctx);
+    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
     CHECK(test_checkbox_is("Lower", false));
 
     press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Digits */
-    press_enter(item->user_ctx);
+    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
     CHECK(test_checkbox_is("Digit", false));
 
     press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Symbols */
-    press_enter_rejected(item->user_ctx);
+    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
     CHECK(test_visible_text_contains("Keep at least one set"));
     CHECK(test_checkbox_is("Symbol", true));
 
@@ -1810,14 +2087,11 @@ static void test_add_form_generate_length_and_charset(void)
     }
     CHECK(test_visible_text_contains("Length 20"));
 
-    /* Save triggers auth only here; nothing is written before unlock. */
-    press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Add */
+    /* Enter submits the whole form; auth is deferred until this point. */
     press_enter(item->user_ctx);
     CHECK(test_visible_text_contains("Local password"));
-    CHECK(test_visible_text_contains("Unlock"));
-    CHECK(test_visible_text_contains("Cancel"));
-    CHECK(test_visible_button_label("Unlock"));
-    CHECK(test_visible_button_label("Cancel"));
+    CHECK(test_no_action_buttons_visible());
+    CHECK(test_no_footer_hints_visible());
     CHECK(s_add_calls == 0);
     CHECK(s_unlock_calls == 0);
     type_string(item->user_ctx, "aaaaaaaa");
@@ -1871,30 +2145,31 @@ static void test_add_form_manual_and_name_validation(void)
 
     press_backspace_n(item->user_ctx, 4);
     type_string(item->user_ctx, "ok");
-    press_enter(item->user_ctx);
     CHECK(!test_visible_text_contains("Name already exists"));
 
-    /* Mode is focused after a valid name: Enter toggles to Manual. */
-    press_enter(item->user_ctx);
-    CHECK(test_visible_text_contains("Password"));
+    /* Move to Mode and switch to Manual with Right arrow. */
+    press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Mode */
+    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW); /* Manual */
+    CHECK(test_visible_text_exact("Password"));
     CHECK(!test_visible_text_contains("Upper"));
-    CHECK(test_visible_button_label("Add password"));
+    CHECK(test_no_action_buttons_visible());
     press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Manual field */
-    CHECK(test_visible_text_parent_bg("Password", 0x0080FF));
+    CHECK(test_field_row_separated("Password", true));
 
     type_string(item->user_ctx, "short");
+    CHECK(test_visible_textarea_password_mode("*****", true));
     CHECK(test_visible_masked_textarea_value_len(5));
     press_enter_rejected(item->user_ctx);
     CHECK(test_visible_text_contains("Password 8-64 no spaces"));
     CHECK(s_add_calls == 0);
+    CHECK(test_field_row_separated("Password", true));
 
     type_string(item->user_ctx, "123");
     CHECK(test_visible_masked_textarea_value_len(8));
-    press_enter(item->user_ctx); /* Manual password valid -> Add row */
-    CHECK(test_visible_text_parent_bg("Add password", 0x0080FF));
-    press_enter(item->user_ctx);
+    press_enter(item->user_ctx); /* Enter submits the valid Manual form */
     /* Save prompts for local auth before writing. */
     CHECK(test_visible_text_contains("Local password"));
+    CHECK(test_no_action_buttons_visible());
     CHECK(s_add_calls == 0);
     type_string(item->user_ctx, "aaaaaaaa");
     press_enter(item->user_ctx);
@@ -1921,8 +2196,11 @@ static void test_continuous_delete_flow(void)
     /* Delete opens the record list without any auth prompt. */
     CHECK(test_visible_text_exact("alpha"));
     CHECK(test_visible_text_exact("beta"));
-    CHECK(test_visible_text_parent_bg("alpha", 0x0080FF));
+    CHECK(test_list_row_card("alpha", true, false));
+    CHECK(test_list_row_card("beta", false, false));
+    CHECK(test_visible_text_contains("1/2"));
     CHECK(!test_visible_text_contains("Local password"));
+    CHECK(test_no_footer_hints_visible());
     CHECK(s_unlock_calls == 0);
 
     struct menu_item *item = current_pw_item();
@@ -1930,8 +2208,8 @@ static void test_continuous_delete_flow(void)
     /* Select alpha -> confirm panel, still no auth. */
     press_enter(item->user_ctx);
     CHECK(test_visible_text_contains("Delete alpha?"));
-    CHECK(test_visible_text_parent_bg("Delete", 0x0080FF));
-    CHECK(!test_visible_text_parent_bg("Cancel", 0x0080FF));
+    CHECK(test_no_action_buttons_visible());
+    CHECK(test_no_footer_hints_visible());
     CHECK(s_unlock_calls == 0);
 
     /* Backspace cancels the confirmation without deleting or locking. */
@@ -1940,19 +2218,18 @@ static void test_continuous_delete_flow(void)
     CHECK(s_unlock_calls == 0);
     CHECK(s_lock_calls == 0);
     CHECK(test_visible_text_exact("alpha"));
-    CHECK(test_visible_text_parent_bg("alpha", 0x0080FF));
+    CHECK(test_list_row_card("alpha", true, false));
 
-    /* Select alpha, move to Cancel and confirm Cancel with Enter. */
+    /* Select alpha again, then Escape cancels the confirm state. */
     press_enter(item->user_ctx);
     CHECK(test_visible_text_contains("Delete alpha?"));
-    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
-    CHECK(test_visible_text_parent_bg("Cancel", 0x0080FF));
-    CHECK(!test_visible_text_parent_bg("Delete", 0x0080FF));
-    press_enter(item->user_ctx);
+    CHECK(menu_state_process_event(INPUT_EVENT_ESC, 0));
+    CHECK(current_menu_is("Delete Password"));
     CHECK(s_delete_calls == 0);
     CHECK(s_unlock_calls == 0);
     CHECK(s_lock_calls == 0);
     CHECK(test_visible_text_exact("alpha"));
+    CHECK(test_list_row_card("alpha", true, false));
 
     /* Confirm Delete -> auth prompt (session still locked). Deleting with a
      * storage failure stays inline in the confirmation and keeps the
@@ -1961,8 +2238,7 @@ static void test_continuous_delete_flow(void)
     CHECK(test_visible_text_contains("Delete alpha?"));
     press_enter(item->user_ctx);
     CHECK(test_visible_text_contains("Local password"));
-    CHECK(test_visible_text_contains("Unlock"));
-    CHECK(test_visible_text_contains("Cancel"));
+    CHECK(test_no_action_buttons_visible());
     CHECK(s_unlock_calls == 0);
     CHECK(s_delete_calls == 0);
     s_delete_status = PM_ERR_STORAGE;
@@ -1984,7 +2260,7 @@ static void test_continuous_delete_flow(void)
     CHECK(!test_visible_text_exact("alpha"));
     CHECK(test_visible_text_exact("beta"));
     CHECK(test_visible_text_contains("Deleted alpha"));
-    CHECK(test_visible_text_parent_bg("beta", 0x0080FF));
+    CHECK(test_list_row_card("beta", true, false));
 
     /* Delete beta without re-entering the local password -> empty state. */
     press_enter(item->user_ctx);
@@ -1995,6 +2271,7 @@ static void test_continuous_delete_flow(void)
     CHECK(s_lock_calls == 0);
     CHECK(s_list_count == 0);
     CHECK(test_visible_text_contains("No saved passwords"));
+    CHECK(test_list_row_card("No saved passwords", false, true));
     CHECK(test_visible_text_contains("Deleted beta"));
 
     /* Enter on the empty list preserves the deletion status. */
@@ -2025,7 +2302,10 @@ static void test_list_empty_error_and_paging(void)
     menu_return_to_keyboard_mode();
     goto_password_screen("List Passwords");
     CHECK(test_visible_text_contains("No saved passwords"));
-    CHECK(test_visible_text_contains("Esc: exit"));
+    CHECK(test_list_row_card("No saved passwords", false, true));
+    CHECK(test_visible_text_contains("0/0"));
+    CHECK(!test_visible_text_contains("Esc: exit"));
+    CHECK(test_no_footer_hints_visible());
 
     reset_pm_stubs();
     s_count_status = PM_ERR_STORAGE;
@@ -2034,7 +2314,9 @@ static void test_list_empty_error_and_paging(void)
     menu_return_to_keyboard_mode();
     goto_password_screen("List Passwords");
     CHECK(test_visible_text_contains("Load failed"));
+    CHECK(test_list_row_card("Load failed", false, true));
     CHECK(test_visible_text_contains("Storage error"));
+    CHECK(test_no_footer_hints_visible());
 
     reset_pm_stubs();
     const char *names[] = {"zeta", "alpha", "gamma", "beta"};
@@ -2047,18 +2329,21 @@ static void test_list_empty_error_and_paging(void)
     CHECK(test_visible_text_exact("beta"));
     CHECK(test_visible_text_exact("gamma"));
     CHECK(!test_visible_text_exact("zeta"));
-    CHECK(test_visible_text_parent_bg("alpha", 0x0080FF));
+    CHECK(test_list_row_card("alpha", true, false));
+    CHECK(test_list_row_card("beta", false, false));
+    CHECK(test_list_row_card("gamma", false, false));
+    CHECK(test_visible_text_contains("1-3/4"));
 
     struct menu_item *item = current_pw_item();
     press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW);
     press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW);
-    CHECK(test_visible_text_parent_bg("gamma", 0x0080FF));
+    CHECK(test_list_row_card("gamma", true, false));
     press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW);
     CHECK(!test_visible_text_exact("alpha"));
     CHECK(test_visible_text_exact("beta"));
     CHECK(test_visible_text_exact("gamma"));
     CHECK(test_visible_text_exact("zeta"));
-    CHECK(test_visible_text_parent_bg("zeta", 0x0080FF));
+    CHECK(test_list_row_card("zeta", true, false));
     CHECK(test_visible_text_contains("2-4/4"));
 }
 
@@ -2246,25 +2531,262 @@ static void test_unlock_error_and_lockout_display(void)
 
     struct menu_item *item = current_pw_item();
     type_string(item->user_ctx, "site");
-    press_event_n(item->user_ctx, INPUT_EVENT_DOWN_ARROW, 7); /* Add row */
-    press_enter(item->user_ctx); /* Save -> auth prompt */
+    press_enter(item->user_ctx); /* Enter submits the form -> auth prompt */
     CHECK(test_visible_text_contains("Local password"));
+    CHECK(test_no_action_buttons_visible());
     CHECK(s_add_calls == 0);
 
     type_string(item->user_ctx, "short");
     press_enter_rejected(item->user_ctx);
-    CHECK(test_visible_text_contains("Use 8-64 chars, no spaces"));
+    CHECK(test_visible_text_exact("Use 8-64 chars, no spaces"));
+    CHECK(test_visible_text_exact("Locked 60s"));
+    CHECK(test_unlock_stack_geometry("Use 8-64 chars, no spaces"));
+    CHECK(!test_any_text_contains("Locked 60s  "));
+    CHECK(test_no_footer_hints_visible());
     CHECK(s_unlock_calls == 0);
 
     press_backspace_n(item->user_ctx, 5);
     type_string(item->user_ctx, "aaaaaaaa");
+    CHECK(test_visible_textarea_password_mode("********", true));
     press_enter_rejected(item->user_ctx);
     CHECK(s_unlock_calls == 1);
-    CHECK(test_visible_text_contains("Wrong password"));
-    CHECK(test_visible_text_contains("Locked 60s"));
+    CHECK(test_visible_text_exact("Wrong password"));
+    CHECK(test_visible_text_exact("Locked 60s"));
+    CHECK(test_unlock_stack_geometry("Wrong password"));
+    CHECK(!test_any_text_contains("Wrong password  Locked"));
+    CHECK(test_montserrat_10_width("Wrong password") <=
+          (int)PW_HEADER_STATUS_WIDTH_PX);
+    CHECK(test_montserrat_10_width("Locked 60s") <=
+          (int)PW_HEADER_STATUS_WIDTH_PX);
     CHECK(!test_visible_masked_textarea_value_len(8));
     CHECK(s_add_calls == 0);
     CHECK(s_lock_calls == 0);
+}
+
+static void test_lockout_status_priority_and_width(void)
+{
+    static const char *const patterns[] = {
+        "Wrong password",
+        "Use 8-64 chars, no spaces",
+        "Passwords do not match",
+        "Name already exists",
+        "Vault storage full",
+        "Name 1-15 printable",
+        "Name meta is reserved",
+        "Vault not set up",
+        "Vault already set up",
+        "Password not found",
+        "Vault data corrupt",
+        "Crypto error",
+        "Storage error",
+        "Vault locked",
+        "Data too large",
+        "Output busy",
+        "Target not ready",
+        "Error",
+        "Keep at least one set",
+        "Length 8-64",
+        "Generate failed",
+        "Password 8-64 no spaces",
+        "No password selected",
+        "Record error",
+        "Deleted alpha",
+        "Deleted beta",
+        "Deleted WWWWWWWWW",
+        "Saved",
+        "Please wait",
+        "Done",
+        "Failed",
+        "Match",
+        "Mismatch",
+        "Load failed",
+        "No saved passwords",
+        "0/0",
+        "1-3/120",
+        "120/120"
+    };
+    for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+        int width = test_montserrat_10_width(patterns[i]);
+        CHECK(width > 0);
+        CHECK(width <= (int)PW_HEADER_STATUS_WIDTH_PX);
+    }
+    for (uint32_t seconds = 1u; seconds <= 3600u; seconds++) {
+        char lockout[24];
+        snprintf(lockout, sizeof(lockout), "Locked %us", (unsigned)seconds);
+        int width = test_montserrat_10_width(lockout);
+        CHECK(width > 0);
+        CHECK(width <= (int)PW_HEADER_STATUS_WIDTH_PX);
+    }
+    /* Concatenating any error with lockout would overflow the 150 px box and
+     * clip the seconds tail, so the UI must never render a combined string. */
+    CHECK(test_montserrat_10_width("Wrong password  Locked 60s") >
+          (int)PW_HEADER_STATUS_WIDTH_PX);
+    CHECK(test_montserrat_10_width("Use 8-64 chars, no spaces  Locked 60s") >
+          (int)PW_HEADER_STATUS_WIDTH_PX);
+
+    reset_pm_stubs();
+    s_lockout_remaining = 3600;
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Add Password");
+
+    struct menu_item *item = current_pw_item();
+    type_string(item->user_ctx, "site");
+    press_enter(item->user_ctx); /* valid form -> unlock prompt while locked */
+    CHECK(test_visible_text_exact("Locked 3600s"));
+    CHECK(test_montserrat_10_width("Locked 3600s") <=
+          (int)PW_HEADER_STATUS_WIDTH_PX);
+
+    /* Validation error while locked: header keeps the readable lockout, and
+     * the single-field prompt shows the error on its separate inline line. */
+    press_enter_rejected(item->user_ctx);
+    CHECK(test_visible_text_exact("Locked 3600s"));
+    CHECK(test_visible_text_exact("Use 8-64 chars, no spaces"));
+    CHECK(!test_any_text_contains("Locked 3600s  "));
+    CHECK(test_montserrat_10_width("Use 8-64 chars, no spaces") <=
+          (int)PW_CONTENT_WIDTH_PX);
+
+    /* Back to the Add form with lockout active: there is no inline line, so
+     * the lockout wins and the stale form error is not concatenated. */
+    CHECK(menu_state_process_event(INPUT_EVENT_ESC, 0));
+    CHECK(current_menu_is("Add Password"));
+    press_backspace_n(item->user_ctx, 4);
+    press_enter_rejected(item->user_ctx);
+    CHECK(test_visible_text_exact("Locked 3600s"));
+    CHECK(!test_visible_text_contains("Name 1-15 printable"));
+    CHECK(!test_any_text_contains("Name 1-15 printable  Locked"));
+
+    /* Once lockout clears, the pending validation error surfaces normally. */
+    s_lockout_remaining = 0;
+    press_enter_rejected(item->user_ctx);
+    CHECK(test_visible_text_exact("Name 1-15 printable"));
+    CHECK(!test_visible_text_contains("Locked"));
+}
+
+static void test_input_local_lockout_and_inline_error(void)
+{
+    reset_pm_stubs();
+    const char *names[] = {"beta"};
+    set_list_entries(names, 1);
+    s_unlock_status = PM_ERR_AUTH;
+    s_lockout_remaining = 60;
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Input Password");
+
+    struct menu_item *item = current_pw_item();
+    press_enter(item->user_ctx); /* select beta -> local prompt (locked) */
+    CHECK(test_visible_text_contains("Name: beta"));
+    CHECK(test_visible_text_contains("Local password"));
+    type_string(item->user_ctx, "aaaaaaaa");
+    press_enter_rejected(item->user_ctx);
+    CHECK(s_unlock_calls == 1);
+    CHECK(test_visible_text_exact("Locked 60s"));
+    CHECK(test_visible_text_exact("Wrong password"));
+    CHECK(!test_any_text_contains("Wrong password  Locked"));
+    CHECK(test_local_stack_geometry("Name: beta", "Wrong password"));
+
+    /* Typing clears the stale error; lockout stays visible. */
+    type_string(item->user_ctx, "a");
+    CHECK(!test_visible_text_contains("Wrong password"));
+    CHECK(test_visible_text_exact("Locked 60s"));
+
+    /* Empty Enter during lockout shows validation error inline while the
+     * header keeps the readable lockout. */
+    press_backspace_n(item->user_ctx, 1);
+    press_enter_rejected(item->user_ctx);
+    CHECK(test_visible_text_exact("Locked 60s"));
+    CHECK(test_visible_text_exact("Use 8-64 chars, no spaces"));
+    CHECK(test_local_stack_geometry("Name: beta",
+                                    "Use 8-64 chars, no spaces"));
+    CHECK(!test_any_text_contains("Locked 60s  "));
+
+    /* Once lockout clears, the pending error remains visible inline. */
+    s_lockout_remaining = 0;
+    press_enter_rejected(item->user_ctx);
+    CHECK(!test_visible_text_contains("Locked"));
+    CHECK(test_visible_text_exact("Use 8-64 chars, no spaces"));
+    CHECK(test_local_stack_geometry("Name: beta",
+                                    "Use 8-64 chars, no spaces"));
+    CHECK(s_type_calls == 0);
+}
+
+static void test_picker_local_lockout_and_inline_error(void)
+{
+    reset_pm_stubs();
+    const char *names[] = {"beta"};
+    set_list_entries(names, 1);
+    s_unlock_status = PM_ERR_AUTH;
+    s_lockout_remaining = 60;
+    lv_test_reset();
+    struct menu_item *item =
+        create_test_pw_item(keyboard_gui_passwords_prepare_picker);
+    CHECK(item != NULL);
+    if (!item) {
+        return;
+    }
+    CHECK(keyboard_gui_passwords_prepare_picker(item) == ESP_OK);
+    CHECK(item->user_ctx != NULL);
+    press_enter(item->user_ctx); /* select beta -> picker local (locked) */
+    CHECK(test_visible_text_contains("Name: beta"));
+    CHECK(test_visible_text_contains("Local password"));
+    type_string(item->user_ctx, "aaaaaaaa");
+    press_enter_rejected(item->user_ctx);
+    CHECK(s_unlock_calls == 1);
+    CHECK(test_visible_text_exact("Locked 60s"));
+    CHECK(test_visible_text_exact("Wrong password"));
+    CHECK(!test_any_text_contains("Wrong password  Locked"));
+    CHECK(test_local_stack_geometry("Name: beta", "Wrong password"));
+
+    type_string(item->user_ctx, "a");
+    CHECK(!test_visible_text_contains("Wrong password"));
+    CHECK(test_visible_text_exact("Locked 60s"));
+
+    press_backspace_n(item->user_ctx, 1);
+    press_enter_rejected(item->user_ctx);
+    CHECK(test_visible_text_exact("Locked 60s"));
+    CHECK(test_visible_text_exact("Use 8-64 chars, no spaces"));
+    CHECK(test_local_stack_geometry("Name: beta",
+                                    "Use 8-64 chars, no spaces"));
+    CHECK(!test_any_text_contains("Locked 60s  "));
+
+    s_lockout_remaining = 0;
+    press_enter_rejected(item->user_ctx);
+    CHECK(!test_visible_text_contains("Locked"));
+    CHECK(test_visible_text_exact("Use 8-64 chars, no spaces"));
+    CHECK(test_local_stack_geometry("Name: beta",
+                                    "Use 8-64 chars, no spaces"));
+    CHECK(s_type_calls == 0);
+
+    CHECK(keyboard_gui_post_passwords(item) == ESP_OK);
+    CHECK(lv_test_live_count() == 0);
+    menu_item_destroy(item);
+}
+
+static void test_deleted_status_truncation_marker(void)
+{
+    reset_pm_stubs();
+    const char *names[] = {"WWWWWWWWWWWWWWW"};
+    set_list_entries(names, 1);
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Delete Password");
+    s_unlocked = true;
+
+    struct menu_item *item = current_pw_item();
+    press_enter(item->user_ctx); /* select name -> confirm card */
+    CHECK(test_visible_text_contains("Delete WWWWWWWWWWWWWWW?"));
+    press_enter(item->user_ctx); /* unlocked -> delete */
+    CHECK(s_delete_calls == 1);
+    CHECK(test_visible_text_exact("Deleted WWWWWWW.."));
+    CHECK(!test_visible_text_contains("Deleted WWWWWWWWW"));
+    CHECK(test_montserrat_10_width("Deleted WWWWWWW..") <=
+          (int)PW_HEADER_STATUS_WIDTH_PX);
+    CHECK(test_montserrat_10_width("Deleted WWWWWWWWWWWWWWW") >
+          (int)PW_HEADER_STATUS_WIDTH_PX);
 }
 
 static void test_cancel_auth_returns_cleanly(void)
@@ -2293,13 +2815,15 @@ static void test_cancel_auth_returns_cleanly(void)
     CHECK(s_unlock_calls == 0);
     CHECK(s_lock_calls == 0);
 
-    /* Cancel button path: password field -> Unlock -> Cancel -> Enter. */
+    /* Escape on the auth prompt returns to the confirmation and wipes the
+     * typed secret; no action buttons are involved. */
     press_enter(item->user_ctx);
     CHECK(test_visible_text_contains("Local password"));
+    CHECK(test_no_action_buttons_visible());
     type_string(item->user_ctx, "aaaaaaaa");
-    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
-    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
-    press_enter(item->user_ctx);
+    CHECK(test_visible_masked_textarea_value_len(8));
+    CHECK(menu_state_process_event(INPUT_EVENT_ESC, 0));
+    CHECK(current_menu_is("Delete Password"));
     CHECK(test_visible_text_contains("Delete alpha?"));
     CHECK(!test_visible_text_contains("Local password"));
     CHECK(!test_any_text_contains("aaaaaaaa"));
@@ -2310,7 +2834,6 @@ static void test_cancel_auth_returns_cleanly(void)
     switch_password_child("Add Password");
     item = current_pw_item();
     type_string(item->user_ctx, "site");
-    press_event_n(item->user_ctx, INPUT_EVENT_DOWN_ARROW, 7);
     press_enter(item->user_ctx);
     CHECK(test_visible_text_contains("Local password"));
     type_string(item->user_ctx, "aaaaaaaa");
@@ -2323,12 +2846,10 @@ static void test_cancel_auth_returns_cleanly(void)
     CHECK(s_add_calls == 0);
     CHECK(s_unlock_calls == 0);
 
-    press_enter(item->user_ctx); /* Save again -> auth prompt */
+    press_enter(item->user_ctx); /* Enter again -> auth prompt */
     CHECK(test_visible_text_contains("Local password"));
     type_string(item->user_ctx, "aaaaaaaa");
-    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
-    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
-    press_enter(item->user_ctx); /* Cancel button */
+    CHECK(menu_state_process_event(INPUT_EVENT_ESC, 0));
     CHECK(current_menu_is("Add Password"));
     CHECK(test_visible_text_contains("Name:"));
     CHECK(!test_visible_text_contains("Local password"));
@@ -2360,7 +2881,6 @@ static void test_cancel_setup_returns_to_form(void)
 
     struct menu_item *item = current_pw_item();
     type_string(item->user_ctx, "site");
-    press_event_n(item->user_ctx, INPUT_EVENT_DOWN_ARROW, 7);
     press_enter(item->user_ctx);
     CHECK(test_visible_text_contains("Local password"));
     CHECK(test_visible_text_contains("Confirm password"));
@@ -2398,7 +2918,6 @@ static void test_shared_visit_auth_across_submenus_and_lock(void)
     /* Authenticate once while saving an Add form. */
     struct menu_item *item = current_pw_item();
     type_string(item->user_ctx, "one");
-    press_event_n(item->user_ctx, INPUT_EVENT_DOWN_ARROW, 7);
     press_enter(item->user_ctx);
     CHECK(test_visible_text_contains("Local password"));
     type_string(item->user_ctx, "aaaaaaaa");
@@ -2429,7 +2948,6 @@ static void test_shared_visit_auth_across_submenus_and_lock(void)
     CHECK(password_manager_is_unlocked());
     item = current_pw_item();
     type_string(item->user_ctx, "two");
-    press_event_n(item->user_ctx, INPUT_EVENT_DOWN_ARROW, 7);
     press_enter(item->user_ctx);
     CHECK(!test_visible_text_contains("Local password"));
     CHECK(s_add_calls == 2);
@@ -2452,7 +2970,6 @@ static void test_shared_visit_auth_across_submenus_and_lock(void)
     switch_password_child("Add Password");
     item = current_pw_item();
     type_string(item->user_ctx, "three");
-    press_event_n(item->user_ctx, INPUT_EVENT_DOWN_ARROW, 7);
     press_enter(item->user_ctx);
     CHECK(test_visible_text_contains("Local password"));
     CHECK(s_unlock_calls == 1);
@@ -2515,11 +3032,92 @@ static void test_timeout_exit_locks_and_reenter_prompts(void)
     goto_password_screen("Add Password");
     item = current_pw_item();
     type_string(item->user_ctx, "again");
-    press_event_n(item->user_ctx, INPUT_EVENT_DOWN_ARROW, 7);
     press_enter(item->user_ctx);
     CHECK(test_visible_text_contains("Local password"));
     CHECK(s_unlock_calls == 1);
     CHECK(s_add_calls == 0);
+}
+
+static void test_add_form_escape_discards_unsaved_edit(void)
+{
+    reset_pm_stubs();
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Add Password");
+
+    struct menu_item *item = current_pw_item();
+    type_string(item->user_ctx, "site");
+    press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Mode */
+    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW); /* Manual */
+    press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Manual field */
+    type_string(item->user_ctx, "secret12");
+    CHECK(test_visible_masked_textarea_value_len(8));
+
+    /* Escape discards the whole unsaved edit and returns to Passwords. */
+    CHECK(menu_state_process_event(INPUT_EVENT_ESC, 0));
+    CHECK(current_menu_is("Passwords"));
+    CHECK(s_add_calls == 0);
+    CHECK(s_unlock_calls == 0);
+    CHECK(s_lock_calls == 0);
+    CHECK(!test_any_text_contains("secret12"));
+
+    switch_password_child("Add Password");
+    item = current_pw_item();
+    CHECK(test_visible_text_contains("Name:"));
+    CHECK(!test_visible_text_contains("site"));
+    CHECK(!test_visible_text_exact("Password"));
+    CHECK(test_visible_text_contains("Generate"));
+    CHECK(test_no_action_buttons_visible());
+    CHECK(test_no_footer_hints_visible());
+}
+
+static void test_vault_not_set_up_status_visible(void)
+{
+    reset_pm_stubs();
+    s_probe_status = PM_ERR_NOT_INITIALIZED;
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Add Password");
+
+    struct menu_item *item = current_pw_item();
+    type_string(item->user_ctx, "site");
+    press_enter_rejected(item->user_ctx);
+    CHECK(s_add_calls == 0);
+    CHECK(s_unlock_calls == 0);
+    CHECK(test_visible_text_contains("Vault not set up"));
+    CHECK(test_no_footer_hints_visible());
+    CHECK(test_no_action_buttons_visible());
+}
+
+static void test_typing_failure_status_visible(void)
+{
+    reset_pm_stubs();
+    const char *names[] = {"beta"};
+    set_list_entries(names, 1);
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Input Password");
+
+    struct menu_item *item = current_pw_item();
+    press_enter(item->user_ctx); /* select beta */
+    type_string(item->user_ctx, "aaaaaaaa");
+    s_output_state = PM_OUTPUT_TYPING;
+    press_enter(item->user_ctx);
+    CHECK(keyboard_gui_passwords_is_typing());
+    CHECK(test_visible_text_contains("Typing beta to host..."));
+    CHECK(test_visible_text_contains("Please wait"));
+    CHECK(test_no_footer_hints_visible());
+
+    s_output_state = PM_OUTPUT_FAILED;
+    keyboard_gui_passwords_poll();
+    CHECK(!keyboard_gui_passwords_is_typing());
+    CHECK(test_visible_text_contains("Typing beta failed"));
+    CHECK(test_visible_text_contains("Failed"));
+    CHECK(test_no_footer_hints_visible());
+    CHECK(s_type_calls == 1);
 }
 
 static void test_enter_feedback_password_acceptance(void)
@@ -2537,10 +3135,7 @@ static void test_enter_feedback_password_acceptance(void)
     CHECK(!press_menu_enter()); /* empty name rejected */
     CHECK(test_visible_text_contains("Name 1-15 printable"));
     type_string(item->user_ctx, "site");
-    CHECK(press_menu_enter()); /* Name -> Mode accepted */
-    menu_enter_feedback_cancel();
-    press_event_n(item->user_ctx, INPUT_EVENT_DOWN_ARROW, 6); /* Add row */
-    CHECK(press_menu_enter()); /* Save -> auth prompt accepted */
+    CHECK(press_menu_enter()); /* whole form submits -> auth prompt accepted */
     menu_enter_feedback_cancel();
     CHECK(test_visible_text_contains("Local password"));
     type_string(item->user_ctx, "short");
@@ -2648,8 +3243,8 @@ static void test_enter_feedback_password_acceptance(void)
     item = current_pw_item();
     CHECK(!press_menu_enter()); /* empty picker list suppressed */
 
-    /* Delete Password: select, confirm cancel, auth prompt, rejected password,
-     * failed delete, successful delete, empty list suppression. */
+    /* Delete Password: select, confirm cancel via Escape, auth prompt,
+     * rejected password, failed delete, successful delete, empty list. */
     reset_pm_stubs();
     set_list_entries(names, 1);
     lv_test_reset();
@@ -2661,10 +3256,9 @@ static void test_enter_feedback_password_acceptance(void)
     CHECK(press_menu_enter()); /* select alpha -> confirm accepted */
     CHECK(test_visible_text_contains("Delete alpha?"));
     menu_enter_feedback_cancel();
-    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
-    CHECK(press_menu_enter()); /* confirm Cancel accepted */
+    CHECK(menu_state_process_event(INPUT_EVENT_ESC, 0));
     CHECK(test_visible_text_exact("alpha"));
-    menu_enter_feedback_cancel();
+    CHECK(!menu_enter_feedback_is_active());
     CHECK(press_menu_enter()); /* select alpha */
     menu_enter_feedback_cancel();
     CHECK(press_menu_enter()); /* confirm Delete -> auth prompt accepted */
@@ -2764,7 +3358,8 @@ static void test_enter_feedback_password_reload_failures(void)
     CHECK(!menu_enter_feedback_is_active());
     CHECK(test_visible_text_contains("Storage error"));
 
-    /* Delete confirm-cancel reload failure likewise suppresses feedback. */
+    /* Delete confirm-cancel (Backspace) reload failure preserves the error
+     * and never triggers Enter feedback. */
     reset_pm_stubs();
     set_list_entries(names, 1);
     lv_test_reset();
@@ -2775,9 +3370,8 @@ static void test_enter_feedback_password_reload_failures(void)
     item = current_pw_item();
     CHECK(press_menu_enter()); /* select -> confirm */
     menu_enter_feedback_cancel();
-    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
     s_count_status = PM_ERR_STORAGE;
-    CHECK(!press_menu_enter());
+    press_event(item->user_ctx, INPUT_EVENT_BACKSPACE);
     CHECK(!menu_enter_feedback_is_active());
     CHECK(test_visible_text_contains("Storage error"));
 }
@@ -2794,10 +3388,17 @@ int main(void)
     test_continuous_delete_flow();
     test_list_empty_error_and_paging();
     test_unlock_error_and_lockout_display();
+    test_lockout_status_priority_and_width();
+    test_input_local_lockout_and_inline_error();
+    test_picker_local_lockout_and_inline_error();
+    test_deleted_status_truncation_marker();
     test_cancel_auth_returns_cleanly();
     test_cancel_setup_returns_to_form();
     test_shared_visit_auth_across_submenus_and_lock();
     test_timeout_exit_locks_and_reenter_prompts();
+    test_add_form_escape_discards_unsaved_edit();
+    test_vault_not_set_up_status_visible();
+    test_typing_failure_status_visible();
     test_enter_feedback_password_acceptance();
     test_enter_feedback_password_reload_failures();
     test_password_gui_lifecycle_repeated_cycles();
