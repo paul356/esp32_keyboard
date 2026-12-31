@@ -107,9 +107,12 @@ referenced by commented-out menu entries.
 | `wifi_on.c` | `wifi_on` | RGB565, 45x45, 4050 | 0 | Keyboard info WiFi status |
 | `wifi_setting_icon.c` | `wifi_setting_icon` | RGB565, 76x76, 11552 | 0 | Menu WiFi Settings |
 
-All 31 `.c` icon files: **326,976 -> 367,408 bytes (+40,432 bytes)** compared
-with issue #76 (`+11,552` bytes for each of the four Password icons). Linked
-firmware icon payload: **280,768 -> 321,200 bytes (+40,432 bytes)**; the three
+The current 31 `.c` icon files vs issue #76's 32-file inventory:
+**326,976 -> 367,408 bytes (+40,432 bytes net)**. This net is `+46,208` bytes
+from the four remaining Password icons growing from A8 to RGB565A8
+(`4 × 11,552`) minus the removed A8 `password_list_icon.c` (`5,776` bytes);
+the other 27 files are unchanged. Linked firmware icon payload:
+**280,768 -> 321,200 bytes (+40,432 bytes)**; the three
 unlinked files account for 46,208 unchanged bytes not present in the ELF. All
 four Password icons are linked from the Password menu entries in
 `menu_state_machine.c`; no text fallback is used.
@@ -158,7 +161,7 @@ generator (project GPL-3.0-or-later):
 | `password_delete_icon` | `#1E3247` | warm-white trash can with gold lid, handle and ribs | `#F5F0E5` body, `#F2BE4A` accents, `#0B1622` contour | `c427c1866e90b32f562fbafbb7ddbb1981890f4dc63093e9fca163e8d27b61b7` |
 
 At 72x72 all four remain legible (source-plane flat-tile luminance ranges of
-173.6-221.8 levels, 67-125 unique colors, 4188-5331 dark-outline pixels, and
+173.65-221.74 levels, 67-125 unique colors, 4188-5331 dark-outline pixels, and
 glyph bounding boxes 40-62 px wide/tall inside the shared tile). The Add Password badge warm-white pixels are confined
 to the lower-right quadrant (`x=42-63`, `y=41-62`, centroid `52.5, 51.5`),
 while its gold key occupies the upper-left (`x=15-50`, `y=21-43`), and its
