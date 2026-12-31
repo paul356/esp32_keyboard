@@ -3180,6 +3180,121 @@ def check_board_flash_and_partition_invariants(root, errors):
             )
 
 
+def check_ble_connection_limit_config(root, errors):
+    config_paths = {
+        "sdkconfig": root / "sdkconfig",
+        "sdkconfig.defaults": root / "sdkconfig.defaults",
+        "tools/unit-test-app/sdkconfig": root / "tools" / "unit-test-app" / "sdkconfig",
+    }
+    parsed = {}
+    for label, path in config_paths.items():
+        if not path.is_file():
+            errors.append(f"{label}: missing BLE connection config file")
+            continue
+        text = path.read_text(encoding="utf-8")
+        assignments = {}
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key in assignments:
+                errors.append(f"{label}: duplicate config key {key}")
+            assignments[key] = value
+        parsed[label] = (text, assignments)
+
+    required = {
+        "sdkconfig": {
+            "CONFIG_BT_ACL_CONNECTIONS": "6",
+            "CONFIG_BT_CTRL_BLE_MAX_ACT": "8",
+            "CONFIG_BT_CTRL_BLE_MAX_ACT_EFF": "8",
+            "CONFIG_BT_SMP_MAX_BONDS": "15",
+        },
+        "sdkconfig.defaults": {
+            "CONFIG_BT_ACL_CONNECTIONS": "6",
+            "CONFIG_BT_CTRL_BLE_MAX_ACT": "8",
+            "CONFIG_BT_CTRL_BLE_MAX_ACT_EFF": "8",
+            "CONFIG_BT_SMP_MAX_BONDS": "15",
+        },
+        "tools/unit-test-app/sdkconfig": {
+            "CONFIG_BT_ACL_CONNECTIONS": "6",
+            "CONFIG_BT_CTRL_BLE_MAX_ACT": "8",
+            "CONFIG_BT_CTRL_BLE_MAX_ACT_EFF": "8",
+        },
+    }
+    for label, expected in required.items():
+        if label not in parsed:
+            continue
+        _text, assignments = parsed[label]
+        for key, value in expected.items():
+            actual = assignments.get(key)
+            if actual != value:
+                errors.append(
+                    f"{label}: {key} is {actual!r}, expected {value!r}"
+                )
+
+    legacy_keys = (
+        "CONFIG_BTDM_CONTROLLER_BLE_MAX_CONN",
+        "CONFIG_BTDM_CONTROLLER_BLE_MAX_CONN_EFF",
+        "CONFIG_BTDM_CONTROLLER_BR_EDR_MAX_ACL_CONN_EFF",
+        "CONFIG_BTDM_CONTROLLER_BR_EDR_MAX_SYNC_CONN_EFF",
+    )
+    if "sdkconfig.defaults" in parsed:
+        text, _assignments = parsed["sdkconfig.defaults"]
+        for key in legacy_keys:
+            if re.search(r"\b" + re.escape(key) + r"\b", text):
+                errors.append(
+                    f"sdkconfig.defaults: legacy BTDM max-connection key {key} present"
+                )
+
+
+def check_ble_device_connection_capacity(root, errors):
+    path = root / "components" / "ble" / "ble_device.c"
+    if not path.is_file():
+        errors.append("ble_device.c: missing file")
+        return
+    code = strip_c(path.read_text(encoding="utf-8"))
+    for func_name, count_name in (
+        ("ble_get_connection_count", "&connected"),
+        ("ble_update_conn_params", "&count"),
+    ):
+        body = _c_function_body(code, func_name)
+        if body is None:
+            errors.append(f"ble_device.c: missing function {func_name}")
+            continue
+        if re.search(r"\bconnections\s*\[\s*\d+\s*\]", body):
+            errors.append(
+                f"ble_device.c: {func_name} must size connections from CONFIG_BT_ACL_CONNECTIONS"
+            )
+        if not re.search(
+            r"\besp_hidd_conn_info_t\s+connections\s*\[\s*CONFIG_BT_ACL_CONNECTIONS\s*\]",
+            body,
+        ):
+            errors.append(
+                f"ble_device.c: {func_name} connections array must use CONFIG_BT_ACL_CONNECTIONS"
+            )
+        call = re.search(
+            r"\besp_hidd_dev_get_connections\s*\(([^;]*)\)\s*;",
+            body,
+        )
+        args = [arg.strip() for arg in call.group(1).split(",")] if call else []
+        if len(args) != 4 or args[3] != count_name:
+            errors.append(
+                f"ble_device.c: {func_name} must call esp_hidd_dev_get_connections with {count_name}"
+            )
+        elif args[2] != "CONFIG_BT_ACL_CONNECTIONS":
+            errors.append(
+                f"ble_device.c: {func_name} esp_hidd_dev_get_connections max_count "
+                "must use CONFIG_BT_ACL_CONNECTIONS"
+            )
+    if re.search(r"\bconnections\s*\[\s*4\s*\]", code):
+        errors.append("ble_device.c: hard-coded connections[4] is forbidden")
+    if re.search(r"\besp_hidd_dev_get_connections\s*\([^;]*,\s*\d+\s*,", code):
+        errors.append(
+            "ble_device.c: hard-coded esp_hidd_dev_get_connections max_count is forbidden"
+        )
+
+
 def check_password_menu_cleanup_invariants(root, errors):
     display_dir = root / "components" / "display"
     icons_dir = display_dir / "icons"
@@ -4279,6 +4394,8 @@ def main():
     check_password_menu_cleanup_invariants(root, errors)
     check_password_icon_invariants(root, errors)
     check_board_flash_and_partition_invariants(root, errors)
+    check_ble_connection_limit_config(root, errors)
+    check_ble_device_connection_capacity(root, errors)
 
     if errors:
         for error in errors:
@@ -4297,7 +4414,9 @@ def main():
         "and Password-visit entry/exit lock-branch invariants hold; "
         "password menu unified neutral-palette tile icon wiring, RGB565A8 format, shared midnight-navy tile/rounded-tile alpha footprint, warm-white/gold palette discipline, key+plus Add glyph, embedded SVG provenance, recolor consumer coverage and distinct glyph masks hold; "
         "monochrome display icons use A8 masks and colored icons keep their formats; "
-        "8MB flash defaults and 8MB dual-OTA partition layout (0x3f0000 slots, aligned, non-overlapping) hold"
+        "8MB flash defaults and 8MB dual-OTA partition layout (0x3f0000 slots, aligned, non-overlapping) hold; "
+        "BLE 6-connection ACL/MAX_ACT=8/EFF=8/SMP_MAX_BONDS=15 config and legacy BTDM max-connection removal hold; "
+        "ble_device connection wrappers scale from CONFIG_BT_ACL_CONNECTIONS without hard-coded 4-connection limits"
     )
     return 0
 
