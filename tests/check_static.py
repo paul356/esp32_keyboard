@@ -2461,6 +2461,12 @@ def check_password_icon_invariants(root, errors):
         "IMAGE_W = 76",
         "IMAGE_H = 76",
         "TILE_RADIUS = 9.0",
+        "TILE_COLOR = \"#1E3247\"",
+        "OUTLINE = \"#0B1622\"",
+        "WARM_WHITE = \"#F5F0E5\"",
+        "WARM_WHITE_SHADE = \"#D8D0BF\"",
+        "GOLD = \"#F2BE4A\"",
+        "GOLD_SHADE = \"#C98A26\"",
         "SHADOW_RGB = (6, 14, 24)",
         "SHADOW_OPACITY = 0.22",
         "SHADOW_OFFSET = (1.2, 1.5)",
@@ -2469,23 +2475,38 @@ def check_password_icon_invariants(root, errors):
         "TILE_SVGS",
         "TILE_COLORS",
         "GLYPH_PALETTES",
-        "#122334",
-        "#35546F",
-        "#29BAD6",
-        "#1E3A5C",
-        "#5FC7AA",
-        "#D24A3D",
+        "#1E3247",
+        "#0B1622",
+        "#F5F0E5",
+        "#D8D0BF",
+        "#F2BE4A",
+        "#C98A26",
+        "issue #83",
         "Embedded SVG SHA-256",
         "no third-party",
-        "Variant B",
     ):
         if token not in generator:
             errors.append(f"generate_password_icons.py: missing {token!r}")
+    for legacy in (
+        "#35546F", "#29BAD6", "#1E3A5C", "#5FC7AA", "#D24A3D",
+        "#122334", "#F7C13A", "#FFE88A", "#D18A14", "#FCF8EC",
+        "#1F7FC4", "#155E98", "#1E3955", "#31577A", "#FFF6F0",
+        "#FFCFC4", "#BFE7F5", "Variant B",
+    ):
+        if legacy in generator:
+            errors.append(
+                f"generate_password_icons.py: superseded #81 Variant B color/token {legacy!r} remains"
+            )
     if re.search(r"\b(?:urllib|requests|urlopen|http\.client)\b", generator):
         errors.append("generate_password_icons.py: must not fetch external assets")
-    if "linearGradient" in generator or "radialGradient" in generator or "url(#" in generator:
+    if re.search(
+        r"linearGradient|radialGradient|url\(#|<filter|feGaussianBlur|"
+        r"gradient|gloss|highlight",
+        generator,
+        re.I,
+    ):
         errors.append(
-            "generate_password_icons.py: Variant B tiles/glyphs must be flat matte artwork"
+            "generate_password_icons.py: #83 tiles/glyphs must be flat matte artwork"
         )
 
     expected_icons = tuple(
@@ -2523,7 +2544,12 @@ def check_password_icon_invariants(root, errors):
             ("ALPHA_BYTES", 5776),
             ("DATA_SIZE", 17328),
             ("TILE_RADIUS", 9.0),
-            ("OUTLINE", "#122334"),
+            ("TILE_COLOR", "#1E3247"),
+            ("OUTLINE", "#0B1622"),
+            ("WARM_WHITE", "#F5F0E5"),
+            ("WARM_WHITE_SHADE", "#D8D0BF"),
+            ("GOLD", "#F2BE4A"),
+            ("GOLD_SHADE", "#C98A26"),
             ("SHADOW_RGB", (6, 14, 24)),
             ("SHADOW_OPACITY", 0.22),
             ("SHADOW_OFFSET", (1.2, 1.5)),
@@ -2539,37 +2565,46 @@ def check_password_icon_invariants(root, errors):
                 "generate_password_icons.py: GLYPH_SVGS must define exactly "
                 "the five Password icons"
             )
-        expected_tiles = {
-            "password_icon": "#35546F",
-            "password_add_icon": "#29BAD6",
-            "password_list_icon": "#1E3A5C",
-            "password_input_icon": "#5FC7AA",
-            "password_delete_icon": "#D24A3D",
-        }
+        expected_tiles = {symbol: "#1E3247" for symbol in symbols}
         if getattr(generator_module, "TILE_COLORS", {}) != expected_tiles:
             errors.append(
-                "generate_password_icons.py: TILE_COLORS must match Variant B palette-block tiles"
+                "generate_password_icons.py: all five TILE_COLORS must share one "
+                "unified neutral #1E3247 tile"
             )
-        palettes = getattr(generator_module, "GLYPH_PALETTES", {})
-        if set(palettes) != set(symbols):
-            errors.append(
-                "generate_password_icons.py: GLYPH_PALETTES must define exactly "
-                "the five Password icons"
-            )
-        required_palette_colors = {
-            "password_icon": ("#F7C13A", "#FFE88A", "#D18A14"),
-            "password_add_icon": ("#FFFFFF", "#BFE7F5"),
-            "password_list_icon": ("#FCF8EC", "#1F7FC4", "#155E98"),
-            "password_input_icon": ("#1E3955", "#31577A", "#FFFFFF", "#D0ECF8"),
-            "password_delete_icon": ("#FFF6F0", "#FFCFC4", "#D24A3D"),
+        allowed_fill_colors = {"#F5F0E5", "#D8D0BF", "#F2BE4A", "#C98A26"}
+        expected_palettes = {
+            "password_icon": {"gold": "#F2BE4A", "gold_shade": "#C98A26"},
+            "password_add_icon": {
+                "gold": "#F2BE4A",
+                "gold_shade": "#C98A26",
+                "badge": "#F5F0E5",
+            },
+            "password_list_icon": {"page": "#F5F0E5", "accent": "#F2BE4A"},
+            "password_input_icon": {
+                "body": "#F5F0E5",
+                "accent": "#F2BE4A",
+                "shade": "#D8D0BF",
+            },
+            "password_delete_icon": {"body": "#F5F0E5", "accent": "#F2BE4A"},
         }
-        for symbol, colors in required_palette_colors.items():
-            palette_text = " ".join(str(value) for value in palettes.get(symbol, {}).values())
-            for color in colors:
-                if color not in palette_text:
-                    errors.append(
-                        f"generate_password_icons.py: {symbol} palette missing {color}"
-                    )
+        palettes = getattr(generator_module, "GLYPH_PALETTES", {})
+        if palettes != expected_palettes:
+            errors.append(
+                "generate_password_icons.py: GLYPH_PALETTES must match the #83 "
+                "unified neutral warm-white/gold palettes (max 3 fill tones per icon)"
+            )
+        for symbol, palette in palettes.items():
+            fill_tones = set(palette.values()) if isinstance(palette, dict) else set()
+            if not fill_tones <= allowed_fill_colors:
+                errors.append(
+                    f"generate_password_icons.py: {symbol} palette uses disallowed color(s) "
+                    f"{sorted(fill_tones - allowed_fill_colors)}"
+                )
+            if len(fill_tones) > 3:
+                errors.append(
+                    f"generate_password_icons.py: {symbol} exceeds 3 fill tones "
+                    f"({len(fill_tones)})"
+                )
         tile_svgs = getattr(generator_module, "TILE_SVGS", {})
         if set(tile_svgs) != set(symbols):
             errors.append(
@@ -2580,7 +2615,8 @@ def check_password_icon_invariants(root, errors):
             tile_body = tile_svgs.get(symbol, "")
             if f'fill="{expected_tiles[symbol]}"' not in tile_body:
                 errors.append(
-                    f"generate_password_icons.py: {symbol} tile must use its palette-block color"
+                    f"generate_password_icons.py: {symbol} tile must use the unified "
+                    "neutral tile color"
                 )
             if 'rx="9"' not in tile_body:
                 errors.append(
@@ -2588,24 +2624,44 @@ def check_password_icon_invariants(root, errors):
                 )
             if "url(#" in tile_body or "opacity" in tile_body or "<path" in tile_body:
                 errors.append(
-                    f"generate_password_icons.py: {symbol} tile must be flat matte (no gradient/sheen/rim)"
+                    f"generate_password_icons.py: {symbol} tile must be flat matte "
+                    "(no gradient/sheen/rim)"
                 )
             body = glyphs.get(symbol, "")
             if not re.search(r'<[^>]+fill="#', body):
                 errors.append(
                     f"generate_password_icons.py: {symbol} glyph must use filled SVG shapes"
                 )
-            if "url(#" in body:
+            if re.search(
+                r"linearGradient|radialGradient|url\(#|<filter|feGaussianBlur|"
+                r"gradient|gloss|highlight|opacity=",
+                body,
+                re.I,
+            ):
                 errors.append(
-                    f"generate_password_icons.py: {symbol} glyph must use flat fills, not gradients"
+                    f"generate_password_icons.py: {symbol} glyph must use flat fills "
+                    "(no gradient/gloss/highlight/url markers)"
                 )
             if body.count('fill="none"') > 4:
                 errors.append(
                     f"generate_password_icons.py: {symbol} glyph looks like an outline drawing"
                 )
-            if "#122334" not in body:
+            if "#0B1622" not in body:
                 errors.append(
                     f"generate_password_icons.py: {symbol} glyph must use the shared dark-navy contour"
+                )
+            svg_colors = set(
+                re.findall(r'(?:fill|stroke)="(#[0-9A-Fa-f]{6})"', body)
+            )
+            if not svg_colors <= (allowed_fill_colors | {"#0B1622"}):
+                errors.append(
+                    f"generate_password_icons.py: {symbol} glyph uses outside-palette "
+                    f"color(s) {sorted(svg_colors - allowed_fill_colors - {'#0B1622'})}"
+                )
+            fill_colors = set(re.findall(r'fill="(#[0-9A-Fa-f]{6})"', body)) - {"#0B1622"}
+            if len(fill_colors) > 3:
+                errors.append(
+                    f"generate_password_icons.py: {symbol} glyph uses more than 3 fill tones"
                 )
         digest_function = getattr(generator_module, "svg_sha256", None)
         if callable(digest_function):
@@ -2632,19 +2688,26 @@ def check_password_icon_invariants(root, errors):
         "password_icon",
         "generate_password_icons.py",
         "GPL-3.0-or-later",
-        "custom matte",
+        "flat matte",
         "corner radius 9",
-        "#122334",
-        "#35546F",
-        "#29BAD6",
-        "#1E3A5C",
-        "#5FC7AA",
-        "#D24A3D",
-        "Variant B",
+        "issue #83",
+        "superseded",
+        "#1E3247",
+        "#0B1622",
+        "#F5F0E5",
+        "#D8D0BF",
+        "#F2BE4A",
+        "#C98A26",
+        "key + plus",
         "Embedded SVG SHA-256",
     ):
         if token not in storage_text:
             errors.append(f"ICON_STORAGE.md: missing {token!r}")
+    for legacy in ("#35546F", "#29BAD6", "#1E3A5C", "#5FC7AA", "#D24A3D"):
+        if legacy in storage_text:
+            errors.append(
+                f"ICON_STORAGE.md: superseded #81 Variant B tile color {legacy!r} remains"
+            )
 
     if nonleaf_path.is_file():
         nonleaf = strip_c(nonleaf_path.read_text(encoding="utf-8"))
@@ -2709,6 +2772,18 @@ def check_password_icon_invariants(root, errors):
 
     alpha_planes = {}
     color_planes = {}
+    tile_source_rgb = (0x1E, 0x32, 0x47)
+    tile_r5 = (tile_source_rgb[0] * 31 + 127) // 255
+    tile_g6 = (tile_source_rgb[1] * 63 + 127) // 255
+    tile_b5 = (tile_source_rgb[2] * 31 + 127) // 255
+    unified_tile_rgb = (
+        (tile_r5 << 3) | (tile_r5 >> 2),
+        (tile_g6 << 2) | (tile_g6 >> 4),
+        (tile_b5 << 3) | (tile_b5 >> 2),
+    )
+    unified_tile_packed = (
+        (tile_r5 << 11) | (tile_g6 << 5) | tile_b5
+    )
     for item_text, symbol in _PASSWORD_ICON_ITEMS:
         if not re.search(
             r"\bextern\s+const\s+lv_image_dsc_t\s+" + symbol + r"\s*;", header
@@ -2739,14 +2814,18 @@ def check_password_icon_invariants(root, errors):
             errors.append(f"{symbol}.c: missing full-color RGB565A8 documentation")
         if "Generated by tools/generate_password_icons.py" not in code:
             errors.append(f"{symbol}.c: missing generator provenance")
-        if "Original filled rounded-tile pictogram" not in code:
-            errors.append(f"{symbol}.c: missing filled rounded-tile style provenance")
-        if "Variant B matte palette-block tile" not in code:
-            errors.append(f"{symbol}.c: missing Variant B matte palette-block provenance")
+        if "Original flat matte rounded-tile pictogram" not in code:
+            errors.append(f"{symbol}.c: missing flat matte rounded-tile style provenance")
+        if "issue #83 neutral palette" not in code:
+            errors.append(f"{symbol}.c: missing issue #83 neutral palette provenance")
+        if "unified midnight-navy tile" not in code:
+            errors.append(f"{symbol}.c: missing unified tile provenance")
         if "no third-party icon source" not in code:
             errors.append(f"{symbol}.c: missing no-third-party provenance")
         if "lucide" in code.lower():
             errors.append(f"{symbol}.c: stale third-party icon reference remains")
+        if re.search(r"Variant B|matte palette-block|gradient|gloss|highlight", code, re.I):
+            errors.append(f"{symbol}.c: superseded #81 Variant B style wording remains")
         expected_digest = svg_digests.get(symbol)
         if expected_digest and (
             f"Embedded SVG SHA-256: {expected_digest}" not in code
@@ -2852,14 +2931,10 @@ def check_password_icon_invariants(root, errors):
         non_gray_colors = {
             color for color in unique_colors if max(color) - min(color) >= 12
         }
-        if len(unique_colors) < 55 or len(non_gray_colors) < 45:
+        if len(unique_colors) < 40 or len(non_gray_colors) < 28:
             errors.append(
                 f"{symbol}.c: filled tile color plane lacks tonal range "
                 f"({len(unique_colors)} unique, {len(non_gray_colors)} non-gray)"
-            )
-        if len(non_gray_colors) * 10 < len(unique_colors) * 7:
-            errors.append(
-                f"{symbol}.c: too many grayscale colors in full-color palette"
             )
         lumas = [
             0.2126 * red + 0.7152 * green + 0.0722 * blue
@@ -2873,74 +2948,67 @@ def check_password_icon_invariants(root, errors):
         dark_outline_pixels = sum(
             1 for red, green, blue in glyph_colors
             if max(red, green, blue) <= 100
+            and max(
+                abs(red - unified_tile_rgb[0]),
+                abs(green - unified_tile_rgb[1]),
+                abs(blue - unified_tile_rgb[2]),
+            ) > 4
         )
         if dark_outline_pixels < 250:
             errors.append(
                 f"{symbol}.c: missing thick dark-navy contour "
-                f"({dark_outline_pixels} dark pixels)"
+                f"({dark_outline_pixels} non-tile dark pixels)"
             )
+        legacy_hue_counts = {
+            "azure": sum(
+                1 for red, green, blue in glyph_colors
+                if blue >= 150 and blue - red >= 65 and green >= 80
+            ),
+            "mint": sum(
+                1 for red, green, blue in glyph_colors
+                if green >= 150 and green - red >= 45 and blue >= 110
+            ),
+            "coral": sum(
+                1 for red, green, blue in glyph_colors
+                if red >= 150 and red - green >= 80 and green - blue <= 45
+            ),
+            "blue": sum(
+                1 for red, green, blue in glyph_colors
+                if blue >= 140 and blue - red >= 55 and green >= 70
+            ),
+        }
+        for hue_name, hue_count in legacy_hue_counts.items():
+            if hue_count:
+                errors.append(
+                    f"{symbol}.c: unified neutral palette must not contain "
+                    f"{hue_name} pixels ({hue_count})"
+                )
+        gold_pred = (
+            lambda r, g, b: r >= 170 and g >= 110
+            and r - g >= 15 and g - b >= 35 and b <= 170
+        )
+        warm_pred = (
+            lambda r, g, b: min(r, g, b) >= 200 and r >= g >= b
+        )
         palette_checks = {
             "password_icon": (
-                (
-                    "golden key body",
-                    lambda r, g, b: r >= 170 and g >= 110
-                    and r - g >= 15 and g - b >= 35 and b <= 170,
-                    300,
-                ),
-                (
-                    "golden key highlight",
-                    lambda r, g, b: r >= 225 and g >= 175
-                    and b <= 170 and g - b >= 40,
-                    120,
-                ),
+                ("golden key", gold_pred, 300),
             ),
             "password_add_icon": (
-                (
-                    "azure add tile",
-                    lambda r, g, b: b >= 150 and b - r >= 65 and g >= 80,
-                    1500,
-                ),
-                (
-                    "white plus",
-                    lambda r, g, b: min(r, g, b) >= 225,
-                    150,
-                ),
+                ("golden key", gold_pred, 150),
+                ("warm-white plus badge", warm_pred, 200),
             ),
             "password_list_icon": (
-                (
-                    "blue list header/bars",
-                    lambda r, g, b: b >= 150 and b - r >= 65 and g >= 80,
-                    400,
-                ),
-                (
-                    "cream list page",
-                    lambda r, g, b: min(r, g, b) >= 200,
-                    500,
-                ),
+                ("warm-white list page", warm_pred, 500),
+                ("gold list header/bullets", gold_pred, 200),
             ),
             "password_input_icon": (
-                (
-                    "mint keyboard tile",
-                    lambda r, g, b: g >= 150 and g - r >= 45 and b >= 110,
-                    1200,
-                ),
-                (
-                    "white keyboard keys",
-                    lambda r, g, b: min(r, g, b) >= 225,
-                    150,
-                ),
+                ("warm-white keyboard body", warm_pred, 600),
+                ("gold keyboard accent", gold_pred, 120),
             ),
             "password_delete_icon": (
-                (
-                    "coral/red trash tile and ribs",
-                    lambda r, g, b: r >= 150 and r - g >= 60 and r - b >= 60,
-                    1500,
-                ),
-                (
-                    "cream trash body",
-                    lambda r, g, b: min(r, g, b) >= 200 and r >= g >= b,
-                    300,
-                ),
+                ("warm-white trash body", warm_pred, 400),
+                ("gold trash lid/handle/ribs", gold_pred, 350),
             ),
         }
         for palette_name, palette_pred, min_pixels in palette_checks[symbol]:
@@ -2952,41 +3020,73 @@ def check_password_icon_invariants(root, errors):
                     f"{symbol}.c: missing {palette_name} coverage "
                     f"({palette_matches} < {min_pixels} pixels)"
                 )
+        warm_white_pixels = sum(
+            1 for r, g, b in glyph_colors if warm_pred(r, g, b)
+        )
+        if symbol == "password_icon" and warm_white_pixels > 5:
+            errors.append(
+                f"{symbol}.c: plain Passwords key must not carry a warm-white badge "
+                f"({warm_white_pixels} pixels)"
+            )
+        if symbol == "password_input_icon":
+            warm_shade_pixels = sum(
+                1 for r, g, b in glyph_colors
+                if 195 <= r <= 225 and 185 <= g <= 215 and 170 <= b <= 200
+                and r >= g >= b and r - b >= 15
+            )
+            if warm_shade_pixels < 20:
+                errors.append(
+                    f"{symbol}.c: missing warm-white keyboard base shade "
+                    f"({warm_shade_pixels} < 20 pixels)"
+                )
         probe_predicates = {
-            "gold": lambda r, g, b: r >= 170 and g >= 110 and r - g >= 15
-            and g - b >= 35 and b <= 170,
-            "azure": lambda r, g, b: b >= 150 and b - r >= 60 and g >= 80,
-            "white": lambda r, g, b: min(r, g, b) >= 205,
-            "cream": lambda r, g, b: min(r, g, b) >= 195 and r >= g >= b,
-            "navy": lambda r, g, b: r <= 60 and g <= 95 and b <= 130 and b >= g >= r,
-            "red": lambda r, g, b: r >= 150 and r - g >= 60 and r - b >= 60,
+            "gold": gold_pred,
+            "gold_shade": lambda r, g, b: 175 <= r <= 225 and 115 <= g <= 165
+            and b <= 90 and r - g >= 35 and g - b >= 60,
+            "warm": lambda r, g, b: min(r, g, b) >= 225 and r >= g >= b,
+            "warm_shade": lambda r, g, b: 195 <= r <= 225 and 185 <= g <= 215
+            and 170 <= b <= 200 and r >= g >= b and r - b >= 15,
+            "outline": lambda r, g, b: max(r, g, b) <= 45,
         }
         interior_probes = {
             "password_icon": (
-                (32, 36, "gold"),
-                (34, 34, "gold"),
-                (30, 38, "gold"),
+                (29, 41, "gold"),
+                (51, 27, "gold"),
+                (52, 30, "gold_shade"),
+                (24, 45, "outline"),
             ),
             "password_add_icon": (
-                (38, 38, "white"),
-                (38, 25, "white"),
-                (25, 38, "white"),
+                (44, 52, "warm"),
+                (53, 52, "outline"),
+                (47, 52, "outline"),
+                (53, 47, "outline"),
+                (17, 36, "gold"),
+                (28, 35, "gold"),
+                (45, 25, "gold_shade"),
             ),
             "password_list_icon": (
-                (42, 35, "azure"),
-                (38, 53, "cream"),
-                (25, 35, "azure"),
+                (43, 17, "gold"),
+                (27, 44, "gold"),
+                (43, 48, "warm"),
+                (52, 28, "warm"),
+                (42, 44, "outline"),
+                (42, 55, "outline"),
             ),
             "password_input_icon": (
-                (38, 35, "navy"),
-                (38, 55, "navy"),
-                (16, 27, "white"),
+                (38, 20, "warm"),
+                (23, 21, "warm"),
+                (25, 46, "gold"),
+                (16, 26, "outline"),
+                (33, 26, "outline"),
+                (20, 55, "warm_shade"),
             ),
             "password_delete_icon": (
-                (38, 45, "red"),
-                (33, 45, "red"),
-                (38, 60, "cream"),
-                (20, 22, "cream"),
+                (35, 14, "gold"),
+                (38, 24, "gold"),
+                (38, 48, "gold"),
+                (26, 47, "warm"),
+                (38, 61, "warm"),
+                (35, 9, "outline"),
             ),
         }
         for probe_x, probe_y, probe_palette in interior_probes[symbol]:
@@ -3012,23 +3112,8 @@ def check_password_icon_invariants(root, errors):
                     f"({probe_x}, {probe_y}): RGB ({red}, {green}, {blue})"
                 )
 
-        # Each icon must have a flat matte palette-block tile: the same exact
-        # tile color at multiple glyph-free tile samples, with no gradient.
-        tile_pair = {
-            "password_icon": (0x35, 0x54, 0x6F),
-            "password_add_icon": (0x29, 0xBA, 0xD6),
-            "password_list_icon": (0x1E, 0x3A, 0x5C),
-            "password_input_icon": (0x5F, 0xC7, 0xAA),
-            "password_delete_icon": (0xD2, 0x4A, 0x3D),
-        }[symbol]
-        tile_r5 = (tile_pair[0] * 31 + 127) // 255
-        tile_g6 = (tile_pair[1] * 63 + 127) // 255
-        tile_b5 = (tile_pair[2] * 31 + 127) // 255
-        expected_tile = (
-            (tile_r5 << 3) | (tile_r5 >> 2),
-            (tile_g6 << 2) | (tile_g6 >> 4),
-            (tile_b5 << 3) | (tile_b5 >> 2),
-        )
+        # All five icons must share one flat matte midnight-navy tile: the same
+        # exact RGB565 value at multiple glyph-free tile samples.
         sample_points = [(15, 3), (30, 3), (38, 3), (50, 3), (60, 3), (3, 38), (72, 38)]
         for sample_x, sample_y in sample_points:
             sample_index = sample_y * 76 + sample_x
@@ -3041,18 +3126,22 @@ def check_password_icon_invariants(root, errors):
                 color_plane[2 * sample_index]
                 | (color_plane[2 * sample_index + 1] << 8)
             )
-            r5 = (packed >> 11) & 0x1F
-            g6 = (packed >> 5) & 0x3F
-            b5 = packed & 0x1F
-            actual = (
-                (r5 << 3) | (r5 >> 2),
-                (g6 << 2) | (g6 >> 4),
-                (b5 << 3) | (b5 >> 2),
-            )
-            if actual != expected_tile:
+            if packed != unified_tile_packed:
+                actual = (
+                    (packed >> 11) & 0x1F,
+                    (packed >> 5) & 0x3F,
+                    packed & 0x1F,
+                )
+                r5, g6, b5 = actual
+                actual_rgb = (
+                    (r5 << 3) | (r5 >> 2),
+                    (g6 << 2) | (g6 >> 4),
+                    (b5 << 3) | (b5 >> 2),
+                )
                 errors.append(
-                    f"{symbol}.c: tile sample ({sample_x}, {sample_y}) is {actual}, "
-                    f"expected flat palette-block color {expected_tile}"
+                    f"{symbol}.c: tile sample ({sample_x}, {sample_y}) is "
+                    f"0x{packed:04x} {actual_rgb}, expected shared neutral tile "
+                    f"0x{unified_tile_packed:04x} {unified_tile_rgb}"
                 )
                 break
 
@@ -3106,49 +3195,149 @@ def check_password_icon_invariants(root, errors):
                 errors.append(
                     f"password icons: {symbol} must share the rounded-tile alpha footprint"
                 )
+        def _decode_plane_pixel(plane, pixel_index):
+            packed = plane[2 * pixel_index] | (plane[2 * pixel_index + 1] << 8)
+            r5 = (packed >> 11) & 0x1F
+            g6 = (packed >> 5) & 0x3F
+            b5 = packed & 0x1F
+            return (
+                (r5 << 3) | (r5 >> 2),
+                (g6 << 2) | (g6 >> 4),
+                (b5 << 3) | (b5 >> 2),
+            )
+
+        def _glyph_mask(symbol):
+            plane = color_planes[symbol]
+            alpha = alpha_planes[symbol]
+            mask = set()
+            for pixel_index, alpha_value in enumerate(alpha):
+                if alpha_value == 0:
+                    continue
+                red, green, blue = _decode_plane_pixel(plane, pixel_index)
+                if max(
+                    abs(red - unified_tile_rgb[0]),
+                    abs(green - unified_tile_rgb[1]),
+                    abs(blue - unified_tile_rgb[2]),
+                ) > 18:
+                    mask.add(pixel_index)
+            return mask
+
+        glyph_masks = {symbol: _glyph_mask(symbol) for symbol in symbols}
+        for symbol, mask in glyph_masks.items():
+            if len(mask) < 500:
+                errors.append(
+                    f"{symbol}.c: glyph mask too small ({len(mask)} pixels)"
+                )
+                continue
+            xs = [pixel_index % 76 for pixel_index in mask]
+            ys = [pixel_index // 76 for pixel_index in mask]
+            if min(xs) < 1 or max(xs) > 74 or min(ys) < 1 or max(ys) > 74:
+                errors.append(
+                    f"{symbol}.c: glyph mask leaves the rounded tile "
+                    f"({min(xs)}, {min(ys)}, {max(xs)}, {max(ys)})"
+                )
         for index, first in enumerate(symbols):
             for second in symbols[index + 1 :]:
-                alpha = alpha_planes[first]
-                first_plane = color_planes[first]
-                second_plane = color_planes[second]
-                compared = 0
-                differing = 0
-                for pixel_index, alpha_value in enumerate(alpha):
-                    if alpha_value < 128:
-                        continue
-                    packed_first = (
-                        first_plane[2 * pixel_index]
-                        | (first_plane[2 * pixel_index + 1] << 8)
-                    )
-                    packed_second = (
-                        second_plane[2 * pixel_index]
-                        | (second_plane[2 * pixel_index + 1] << 8)
-                    )
-                    if packed_first == packed_second:
-                        compared += 1
-                        continue
-                    first_r5 = (packed_first >> 11) & 0x1F
-                    first_g6 = (packed_first >> 5) & 0x3F
-                    first_b5 = packed_first & 0x1F
-                    second_r5 = (packed_second >> 11) & 0x1F
-                    second_g6 = (packed_second >> 5) & 0x3F
-                    second_b5 = packed_second & 0x1F
-                    if max(
-                        abs(first_r5 - second_r5),
-                        abs(first_g6 - second_g6),
-                        abs(first_b5 - second_b5),
-                    ) >= 3:
-                        differing += 1
-                    compared += 1
-                if compared < 5500:
+                first_mask = glyph_masks[first]
+                second_mask = glyph_masks[second]
+                union = first_mask | second_mask
+                if not union:
+                    continue
+                difference = len(first_mask ^ second_mask) / len(union)
+                if difference < 0.20:
                     errors.append(
-                        f"password icons: {first} and {second} shared tile coverage is incomplete"
+                        f"password icons: {first} and {second} glyph masks are too similar "
+                        f"({difference:.2f} symmetric-difference fraction)"
                     )
-                elif differing / compared < 0.30:
-                    errors.append(
-                        f"password icons: {first} and {second} color/shape content is too similar "
-                        f"({differing / compared:.2f} differing pixels)"
-                    )
+        key_mask = glyph_masks["password_icon"]
+        add_mask = glyph_masks["password_add_icon"]
+        add_union = key_mask | add_mask
+        add_difference = (
+            len(key_mask ^ add_mask) / len(add_union) if add_union else 0.0
+        )
+        if add_difference < 0.50 or len(key_mask ^ add_mask) < 400:
+            errors.append(
+                "password_add_icon.c: key+plus glyph mask must clearly differ from "
+                f"the plain Passwords key ({add_difference:.2f}, "
+                f"{len(key_mask ^ add_mask)} pixels)"
+            )
+        add_plane = color_planes["password_add_icon"]
+        add_alpha = alpha_planes["password_add_icon"]
+        add_warm_points = []
+        add_gold_points = []
+        for pixel_index, alpha_value in enumerate(add_alpha):
+            if alpha_value == 0:
+                continue
+            red, green, blue = _decode_plane_pixel(add_plane, pixel_index)
+            point = (pixel_index % 76, pixel_index // 76)
+            if min(red, green, blue) >= 200 and red >= green >= blue:
+                add_warm_points.append(point)
+            if (
+                red >= 170 and green >= 110 and red - green >= 15
+                and green - blue >= 35 and blue <= 170
+            ):
+                add_gold_points.append(point)
+        warm_cx = warm_cy = None
+        if len(add_warm_points) < 180 or len(add_warm_points) > 500:
+            errors.append(
+                "password_add_icon.c: circular plus badge warm-white coverage out of "
+                f"range ({len(add_warm_points)} pixels)"
+            )
+        if not add_warm_points or any(
+            x <= 38 or y <= 38 for x, y in add_warm_points
+        ):
+            errors.append(
+                "password_add_icon.c: plus badge must sit in the lower-right corner"
+            )
+        else:
+            warm_xs = [x for x, _y in add_warm_points]
+            warm_ys = [y for _x, y in add_warm_points]
+            if max(warm_xs) - min(warm_xs) > 25 or max(warm_ys) - min(warm_ys) > 25:
+                errors.append(
+                    "password_add_icon.c: plus badge must be a small circular badge"
+                )
+            warm_cx = sum(warm_xs) / len(warm_xs)
+            warm_cy = sum(warm_ys) / len(warm_ys)
+        center_rgb = _decode_plane_pixel(add_plane, 38 * 76 + 38)
+        if max(
+            abs(center_rgb[0] - unified_tile_rgb[0]),
+            abs(center_rgb[1] - unified_tile_rgb[1]),
+            abs(center_rgb[2] - unified_tile_rgb[2]),
+        ) > 14:
+            errors.append(
+                "password_add_icon.c: centered glyph must not form a medical-style "
+                f"cross (center RGB {center_rgb})"
+            )
+        badge_center = _decode_plane_pixel(add_plane, 52 * 76 + 53)
+        if max(badge_center) > 45:
+            errors.append(
+                "password_add_icon.c: plus badge must carry a dark-navy plus"
+            )
+        badge_ring = _decode_plane_pixel(add_plane, 52 * 76 + 44)
+        if not (
+            min(badge_ring) >= 200
+            and badge_ring[0] >= badge_ring[1] >= badge_ring[2]
+        ):
+            errors.append(
+                "password_add_icon.c: plus badge must carry a warm-white disc"
+            )
+        if len(add_gold_points) < 150:
+            errors.append(
+                "password_add_icon.c: missing golden key beside the plus badge "
+                f"({len(add_gold_points)} gold pixels)"
+            )
+        else:
+            gold_xs = [x for x, _y in add_gold_points]
+            gold_ys = [y for _x, y in add_gold_points]
+            gold_cx = sum(gold_xs) / len(gold_xs)
+            gold_cy = sum(gold_ys) / len(gold_ys)
+            if warm_cx is not None and (
+                gold_cx > warm_cx - 10 or gold_cy > warm_cy - 10
+            ):
+                errors.append(
+                    "password_add_icon.c: golden key must lead the composition "
+                    "above-left of the plus badge"
+                )
 
 
 def main():
@@ -3214,7 +3403,7 @@ def main():
         "menu timeout event/navigation/render refresh, update-rate transitions, typing pause, password timing, "
         "graphical widget (LVGL 9 textarea/checkbox/button/flag, checkbox indicator padding) "
         "and Password-visit entry/exit lock-branch invariants hold; "
-        "password menu custom matte palette-block tile icon wiring, RGB565A8 format, rounded-tile alpha footprint, flat-tile filled glyph/tonal/semantic palette coverage, embedded SVG provenance, recolor consumer coverage and distinct shapes hold; "
+        "password menu unified neutral-palette tile icon wiring, RGB565A8 format, shared midnight-navy tile/rounded-tile alpha footprint, warm-white/gold palette discipline, key+plus Add glyph, embedded SVG provenance, recolor consumer coverage and distinct glyph masks hold; "
         "monochrome display icons use A8 masks and colored icons keep their formats; "
         "8MB flash defaults and 8MB dual-OTA partition layout (0x3f0000 slots, aligned, non-overlapping) hold"
     )

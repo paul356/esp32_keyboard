@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 panhao356@gmail.com
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Generate the Password menu LVGL icons as filled palette-block pictograms.
+"""Generate the Password menu LVGL icons as unified neutral-palette tiles.
 
 The five Password menu icons are original project artwork (GPL-3.0-or-later)
-drawn in this generator as flat matte palette-block tiles with filled,
-rounded-square silhouettes matching the established menu icon family: a full
-76x76 rounded-square tile with transparent corners and a flat color-block
-backplate (no glossy gradient or sheen), a bold filled semantic glyph with a
-thick dark-navy contour, two-to-four flat tonal values, a modest top-left
-highlight and a small tight shadow. This is Variant B of the issue #81 style
-review, selected as the reversible default until the user confirms a visual
-direction (Variant A was the unified midnight-tile alternative).
+drawn in this generator as flat matte rounded-square pictograms matching the
+established menu icon family: every icon shares one full 76x76 midnight-navy
+rounded-square tile with transparent corners (radius 9), a thick dark-navy
+contour, warm-white/cream glyph fills, one restrained gold accent and a small
+tight shadow. The palette is limited to the shared tile, warm white (with its
+matte shade), gold (with its matte shade), the contour and the shadow; there
+are no per-icon tile hues or decorative surface effects. The Add Password
+glyph is a golden key with a small warm-white circular plus badge at the
+lower right so it reads as key-plus rather than a standalone cross.
 
 Each icon is emitted as a 76x76 LV_COLOR_FORMAT_RGB565A8 image (17328 bytes:
 a 11552-byte little-endian RGB565 color plane followed by a 5776-byte A8
@@ -47,7 +48,12 @@ ALPHA_BYTES = IMAGE_W * IMAGE_H
 DATA_SIZE = RGB565_BYTES + ALPHA_BYTES
 
 TILE_RADIUS = 9.0
-OUTLINE = "#122334"
+TILE_COLOR = "#1E3247"
+OUTLINE = "#0B1622"
+WARM_WHITE = "#F5F0E5"
+WARM_WHITE_SHADE = "#D8D0BF"
+GOLD = "#F2BE4A"
+GOLD_SHADE = "#C98A26"
 SHADOW_RGB = (6, 14, 24)
 SHADOW_OPACITY = 0.22
 SHADOW_OFFSET = (1.2, 1.5)
@@ -62,149 +68,130 @@ ICONS = (
     ("password_delete_icon", "Delete Password"),
 )
 
-# Variant B matte palette-block tiles, one flat color per Password icon.
-# Each tile is a full 76x76 rounded square with transparent corners; there is
-# no gradient, sheen or rim so the family matches the existing flat color-block
-# menu tiles and keeps contrast under the 30% white focus recolor.
-TILE_COLORS = {
-    "password_icon": "#35546F",
-    "password_add_icon": "#29BAD6",
-    "password_list_icon": "#1E3A5C",
-    "password_input_icon": "#5FC7AA",
-    "password_delete_icon": "#D24A3D",
-}
+# One flat midnight-navy tile shared by all five Password icons. Each tile is
+# a full 76x76 rounded square with transparent corners.
+TILE_COLORS = {symbol: TILE_COLOR for symbol, _menu_entry in ICONS}
 
-# Semantic glyph palettes: shared dark-navy contour (#122334) with 2-4 flat
-# tonal values and a consistent top-left highlight / small tight shadow.
+# Shared glyph palettes: dark-navy contour plus at most three flat fill tones
+# per icon drawn from warm white, warm-white shade, gold and gold shade.
 GLYPH_PALETTES = {
     "password_icon": {
-        "base": "#F7C13A",
-        "hi": "#FFE88A",
-        "shade": "#D18A14",
+        "gold": GOLD,
+        "gold_shade": GOLD_SHADE,
     },
     "password_add_icon": {
-        "plus": "#FFFFFF",
-        "plus_hi": "#FFFFFF",
-        "plus_shade": "#BFE7F5",
+        "gold": GOLD,
+        "gold_shade": GOLD_SHADE,
+        "badge": WARM_WHITE,
     },
     "password_list_icon": {
-        "page": "#FCF8EC",
-        "header": "#1F7FC4",
-        "bar": "#1F7FC4",
-        "bar_shade": "#155E98",
+        "page": WARM_WHITE,
+        "accent": GOLD,
     },
     "password_input_icon": {
-        "body": "#1E3955",
-        "hi": "#31577A",
-        "shade": "#12273B",
-        "key": "#FFFFFF",
-        "key_shade": "#D0ECF8",
-        "key_shadow": "#0A1A2A",
-        "key_hi": "#FFFFFF",
+        "body": WARM_WHITE,
+        "accent": GOLD,
+        "shade": WARM_WHITE_SHADE,
     },
     "password_delete_icon": {
-        "body": "#FFF6F0",
-        "hi": "#FFFFFF",
-        "shade": "#FFCFC4",
-        "rib": "#D24A3D",
+        "body": WARM_WHITE,
+        "accent": GOLD,
     },
 }
+
+
+def _key_shape(pal):
+    return f"""  <rect x="47.5" y="39.5" width="5.8" height="10.5" rx="1.8" fill="{pal['gold']}" stroke="{OUTLINE}" stroke-width="2.6" stroke-linejoin="round"/>
+  <rect x="55.0" y="39.5" width="5.8" height="8.0" rx="1.8" fill="{pal['gold']}" stroke="{OUTLINE}" stroke-width="2.6" stroke-linejoin="round"/>
+  <rect x="28" y="33.2" width="32.5" height="9.6" rx="4.8" fill="{pal['gold']}" stroke="{OUTLINE}" stroke-width="2.8"/>
+  <rect x="31.5" y="39.2" width="24.5" height="2.2" rx="1.1" fill="{pal['gold_shade']}"/>
+  <circle cx="21" cy="38" r="11.4" fill="{pal['gold']}" stroke="{OUTLINE}" stroke-width="2.8"/>
+  <circle cx="21" cy="38" r="4.9" fill="{OUTLINE}"/>
+  <path d="M15.0 44.2 A8.8 8.8 0 0 0 27.2 44.2" fill="none" stroke="{pal['gold_shade']}" stroke-width="2.2" stroke-linecap="round"/>"""
 
 
 def _key_glyph():
     pal = GLYPH_PALETTES["password_icon"]
-    return f"""<g transform="translate(4.5 1.7) translate(38 38) scale(1.14) translate(-38 -38) rotate(32 38 38)">
-  <rect x="48" y="37.5" width="5.8" height="11.8" rx="2" fill="{pal['base']}" stroke="{OUTLINE}" stroke-width="2.7" stroke-linejoin="round"/>
-  <rect x="54.6" y="37.5" width="5.8" height="9.2" rx="2" fill="{pal['base']}" stroke="{OUTLINE}" stroke-width="2.7" stroke-linejoin="round"/>
-  <rect x="27.5" y="33" width="31" height="10" rx="5" fill="{pal['base']}" stroke="{OUTLINE}" stroke-width="2.8"/>
-  <rect x="31" y="35.0" width="22" height="2.4" rx="1.2" fill="{pal['hi']}"/>
-  <rect x="31" y="40.0" width="24" height="1.6" rx="0.8" fill="{pal['shade']}"/>
-  <circle cx="22" cy="38" r="11.8" fill="{pal['base']}" stroke="{OUTLINE}" stroke-width="2.8"/>
-  <circle cx="22" cy="38" r="5.2" fill="{OUTLINE}"/>
-  <path d="M14.3 31.4 A9.4 9.4 0 0 1 27.0 28.6" fill="none" stroke="{pal['hi']}" stroke-width="2.5" stroke-linecap="round"/>
-  <path d="M29.9 44.5 A9.4 9.4 0 0 1 14.8 45.7" fill="none" stroke="{pal['shade']}" stroke-width="2.0" stroke-linecap="round"/>
+    return f"""<g transform="translate(38 38) scale(0.94) rotate(-34) translate(-38 -38)">
+{_key_shape(pal)}
 </g>"""
 
 
-def _plus_glyph():
+def _add_glyph():
     pal = GLYPH_PALETTES["password_add_icon"]
-    return f"""<path d="M30.5 11 H45.5 Q49.5 11 49.5 15 V29 H63.5 Q65 29 65 30.5 V45.5 Q65 47 63.5 47 H49.5 V61 Q49.5 65 45.5 65 H30.5 Q26.5 65 26.5 61 V47 H12.5 Q11 47 11 45.5 V30.5 Q11 29 12.5 29 H26.5 V15 Q26.5 11 30.5 11 Z" fill="{pal['plus']}" stroke="{OUTLINE}" stroke-width="2.8" stroke-linejoin="round"/>
-<rect x="28.5" y="14" width="19" height="3.2" rx="1.6" fill="{pal['plus_hi']}"/>
-<rect x="14" y="31.2" width="15" height="3.2" rx="1.6" fill="{pal['plus_hi']}"/>
-<rect x="47" y="44" width="15" height="2.8" rx="1.4" fill="{pal['plus_shade']}"/>
-<rect x="34" y="47" width="3.2" height="15" rx="1.6" fill="{pal['plus_shade']}"/>"""
+    return f"""<g transform="translate(38 38) translate(-4 -8) scale(0.76) rotate(-30) translate(-38 -38)">
+{_key_shape(pal)}
+</g>
+<circle cx="53" cy="52" r="12.5" fill="{pal['badge']}" stroke="{OUTLINE}" stroke-width="2.8"/>
+<rect x="51.35" y="45.6" width="3.3" height="12.8" rx="1.65" fill="{OUTLINE}"/>
+<rect x="46.6" y="50.35" width="12.8" height="3.3" rx="1.65" fill="{OUTLINE}"/>"""
 
 
 def _list_glyph():
     pal = GLYPH_PALETTES["password_list_icon"]
-    return f"""<path d="M23 10 H53 Q60 10 60 17 V24 H16 V17 Q16 10 23 10 Z" fill="{pal['header']}" stroke="{OUTLINE}" stroke-width="2.8" stroke-linejoin="round"/>
-<rect x="16" y="19.5" width="44" height="46.5" rx="7.0" fill="{pal['page']}" stroke="{OUTLINE}" stroke-width="2.8"/>
-<rect x="16" y="19.5" width="44" height="5.4" rx="2.7" fill="{pal['header']}"/>
-<path d="M20 27 H56" stroke="{pal['header']}" stroke-width="1.7" opacity="0.9"/>
-<circle cx="26.6" cy="35.2" r="3.5" fill="{pal['bar']}"/>
-<rect x="33.5" y="31.9" width="20.0" height="6.6" rx="3.3" fill="{pal['bar']}"/>
-<rect x="33.5" y="33.9" width="20.0" height="1.9" rx="0.95" fill="{pal['bar_shade']}"/>
-<circle cx="26.6" cy="47.2" r="3.5" fill="{pal['bar']}"/>
-<rect x="33.5" y="43.9" width="20.0" height="6.6" rx="3.3" fill="{pal['bar']}"/>
-<rect x="33.5" y="45.9" width="20.0" height="1.9" rx="0.95" fill="{pal['bar_shade']}"/>
-<circle cx="26.6" cy="59.2" r="3.5" fill="{pal['bar']}"/>
-<rect x="33.5" y="55.9" width="14.0" height="6.6" rx="3.3" fill="{pal['bar']}"/>
-<rect x="33.5" y="57.9" width="14.0" height="1.9" rx="0.95" fill="{pal['bar_shade']}"/>"""
-
-
-def _kb_key(x, y, width, height):
-    pal = GLYPH_PALETTES["password_input_icon"]
-    return (
-        f'<rect x="{x}" y="{y + 1.1:.2f}" width="{width}" height="{height}" '
-        f'rx="2.0" fill="{pal["key_shadow"]}"/>'
-        f'<rect x="{x}" y="{y}" width="{width}" height="{height}" '
-        f'rx="2.0" fill="{pal["key"]}"/>'
-        f'<rect x="{x + 0.8:.2f}" y="{y + height - 2.0:.2f}" '
-        f'width="{width - 1.6:.2f}" height="1.5" rx="0.75" fill="{pal["key_shade"]}"/>'
-    )
+    parts = [
+        f'<rect x="20" y="11" width="36" height="51" rx="7" '
+        f'fill="{pal["page"]}" stroke="{OUTLINE}" stroke-width="2.8"/>',
+        f'<path d="M27 11 H49 Q56 11 56 18 V24 H20 V18 Q20 11 27 11 Z" '
+        f'fill="{pal["accent"]}" stroke="{OUTLINE}" stroke-width="2.8" '
+        f'stroke-linejoin="round"/>',
+    ]
+    for row_y, bar_width in ((32.5, 14.5), (43.5, 14.5), (54.5, 10.5)):
+        parts.append(
+            f'<circle cx="28" cy="{row_y}" r="2.8" fill="{pal["accent"]}" '
+            f'stroke="{OUTLINE}" stroke-width="1.3"/>'
+        )
+        parts.append(
+            f'<rect x="34.5" y="{row_y - 2.7:.1f}" width="{bar_width}" height="5.4" '
+            f'rx="2.7" fill="{OUTLINE}"/>'
+        )
+    return "\n".join(parts)
 
 
 def _keyboard_glyph():
     pal = GLYPH_PALETTES["password_input_icon"]
     parts = [
-        f'<rect x="10" y="17.5" width="56" height="42" rx="9" '
+        f'<rect x="9" y="16.5" width="58" height="43" rx="9" '
         f'fill="{pal["body"]}" stroke="{OUTLINE}" stroke-width="2.8"/>',
-        f'<rect x="13" y="19.8" width="50" height="3.5" rx="1.75" '
-        f'fill="{pal["hi"]}"/>',
-        f'<rect x="13" y="53.5" width="50" height="3.6" rx="1.8" '
+        f'<rect x="13" y="54.4" width="50" height="2.2" rx="1.1" '
         f'fill="{pal["shade"]}"/>',
     ]
-    for row_y in (24.6, 33.8):
-        for index in range(6):
-            parts.append(_kb_key(13.4 + index * 8.55, row_y, 6.4, 7.8))
-    parts.append(_kb_key(13.4, 43.2, 6.4, 8.2))
-    parts.append(_kb_key(22.2, 43.2, 31.6, 8.2))
-    parts.append(
-        f'<rect x="25.0" y="44.8" width="23" height="1.6" rx="0.8" '
-        f'fill="{pal["key_hi"]}"/>'
-    )
-    parts.append(_kb_key(56.2, 43.2, 6.4, 8.2))
+    for row_y in (23.5, 32.7, 41.9):
+        row_height = 8.2 if row_y > 40 else 7.2
+        if row_y > 40:
+            positions = (13.0, 21.68, 56.4)
+            widths = (6.6, 32.64, 6.6)
+        else:
+            positions = tuple(13.0 + index * 8.68 for index in range(6))
+            widths = (6.6,) * 6
+        for x_pos, width in zip(positions, widths):
+            if row_y > 40 and 20 < x_pos < 30:
+                parts.append(
+                    f'<rect x="{x_pos:.2f}" y="{row_y}" width="{width:.2f}" '
+                    f'height="{row_height}" rx="2.0" fill="{pal["accent"]}" '
+                    f'stroke="{OUTLINE}" stroke-width="1.4"/>'
+                )
+            else:
+                parts.append(
+                    f'<rect x="{x_pos:.2f}" y="{row_y}" width="{width}" '
+                    f'height="{row_height}" rx="1.8" fill="{OUTLINE}"/>'
+                )
     return "\n".join(parts)
 
 
 def _trash_glyph():
     pal = GLYPH_PALETTES["password_delete_icon"]
-    return f"""<rect x="29.5" y="9.5" width="17" height="12" rx="4.5" fill="{pal['body']}" stroke="{OUTLINE}" stroke-width="2.8"/>
-<rect x="33.8" y="12.6" width="8.4" height="5.2" rx="1.8" fill="{OUTLINE}"/>
-<path d="M19.6 26.5 H56.4 L53.9 60.8 Q53.5 65.8 48.3 65.8 H27.7 Q22.5 65.8 22.1 60.8 Z" fill="{pal['body']}" stroke="{OUTLINE}" stroke-width="2.8" stroke-linejoin="round"/>
-<rect x="14" y="17.5" width="48" height="9.0" rx="4.0" fill="{pal['body']}" stroke="{OUTLINE}" stroke-width="2.8"/>
-<rect x="17" y="19.4" width="29" height="2.4" rx="1.2" fill="{pal['hi']}"/>
-<rect x="47.5" y="20.0" width="10.5" height="4.2" rx="2.1" fill="{pal['shade']}"/>
-<path d="M25.5 31.5 L26.8 58.0 Q27 60.8 29.5 60.8" fill="none" stroke="{pal['hi']}" stroke-width="2.8" stroke-linecap="round"/>
-<rect x="31.4" y="33.5" width="3.0" height="24.5" rx="1.5" fill="{pal['rib']}"/>
-<rect x="36.5" y="33.5" width="3.0" height="24.5" rx="1.5" fill="{pal['rib']}"/>
-<rect x="41.6" y="33.5" width="3.0" height="24.5" rx="1.5" fill="{pal['rib']}"/>
-<path d="M49.8 32.0 L48.9 57.5" fill="none" stroke="{pal['shade']}" stroke-width="2.6" stroke-linecap="round"/>"""
+    return f"""<rect x="29.5" y="10" width="17" height="13" rx="4.5" fill="{pal['accent']}" stroke="{OUTLINE}" stroke-width="2.8"/>
+<path d="M21.5 28.5 H54.5 L52.2 60.8 Q51.8 65.2 47.4 65.2 H28.6 Q24.2 65.2 23.8 60.8 Z" fill="{pal['body']}" stroke="{OUTLINE}" stroke-width="2.8" stroke-linejoin="round"/>
+<rect x="14.5" y="19.5" width="47" height="9.6" rx="4.2" fill="{pal['accent']}" stroke="{OUTLINE}" stroke-width="2.8"/>
+<rect x="31.0" y="34.5" width="3.2" height="23" rx="1.6" fill="{pal['accent']}"/>
+<rect x="36.4" y="34.5" width="3.2" height="23" rx="1.6" fill="{pal['accent']}"/>
+<rect x="41.8" y="34.5" width="3.2" height="23" rx="1.6" fill="{pal['accent']}"/>"""
 
 
 GLYPH_SVGS = {
     "password_icon": _key_glyph(),
-    "password_add_icon": _plus_glyph(),
+    "password_add_icon": _add_glyph(),
     "password_list_icon": _list_glyph(),
     "password_input_icon": _keyboard_glyph(),
     "password_delete_icon": _trash_glyph(),
@@ -221,13 +208,14 @@ C_HEADER = """/*
  * Copyright (C) 2026 panhao356@gmail.com
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Original filled rounded-tile pictogram (Variant B matte palette-block tile)
- * for the "{menu_entry}" menu item.
+ * Original flat matte rounded-tile pictogram (issue #83 neutral palette
+ * redesign) for the "{menu_entry}" menu item.
  * Project artwork (GPL-3.0-or-later); no third-party icon source.
  * Generated by tools/generate_password_icons.py as a 76x76
  * LV_COLOR_FORMAT_RGB565A8 full-color image: a 11552-byte RGB565 color plane
- * (flat matte palette-block tile, filled glyph and tight shadow) followed by a
- * 5776-byte A8 alpha plane (transparent tile corners and antialiased edges).
+ * (unified midnight-navy tile, warm-white/gold glyph and tight shadow)
+ * followed by a 5776-byte A8 alpha plane (transparent tile corners and
+ * antialiased edges).
  * Embedded SVG SHA-256: {svg_sha256}
  */
 #ifdef __has_include
@@ -441,6 +429,11 @@ def decode_rgb565a8(image_bytes):
     return pixels
 
 
+def _hex_rgb(color):
+    color = color.lstrip("#")
+    return tuple(int(color[index:index + 2], 16) for index in (0, 2, 4))
+
+
 def collect_stats(symbol, image_bytes):
     pixels = decode_rgb565a8(image_bytes)
     glyph = [pixel for pixel in pixels if pixel[3] > 0]
@@ -459,8 +452,7 @@ def collect_stats(symbol, image_bytes):
         lambda r, g, b: r >= 170 and g >= 110 and r - g >= 15
         and g - b >= 35 and b <= 170
     )
-    red = count(lambda r, g, b: r >= 150 and r - g >= 60 and r - b >= 60)
-    azure = count(lambda r, g, b: b >= 150 and b - r >= 65 and g >= 80)
+    warm_white = count(lambda r, g, b: min(r, g, b) >= 200 and r >= g >= b)
     white = count(lambda r, g, b: min(r, g, b) >= 225)
     corners = [
         pixels[0][3],
@@ -488,9 +480,9 @@ def collect_stats(symbol, image_bytes):
         "luminance_range": round(max(luminances) - min(luminances), 2),
         "dark_outline_pixels": dark_outline,
         "gold_pixels": gold,
-        "red_pixels": red,
-        "azure_pixels": azure,
+        "warm_white_pixels": warm_white,
         "bright_pixels": white,
+        "tile_rgb": list(decode_rgb565(rgb565_pack(*_hex_rgb(TILE_COLOR)))),
         "mean_rgb": [
             round(sum(pixel[channel] for pixel in glyph) / len(glyph), 2)
             for channel in range(3)
@@ -520,6 +512,19 @@ def format_c_file(symbol, menu_entry, image_bytes):
             data_size=DATA_SIZE,
         )
     )
+
+
+def _lvgl_recolor565(value):
+    """Exact lv_draw_sw_img.c RGB565 white recolor at LV_OPA_30 (76)."""
+    mix = 0x4C
+    mix_inv = 255 - mix
+    r5 = (value >> 11) & 0x1F
+    g6 = (value >> 5) & 0x3F
+    b5 = value & 0x1F
+    out_r = ((31 * mix + r5 * mix_inv) << 3) & 0xF800
+    out_g = ((63 * mix + g6 * mix_inv) >> 3) & 0x07E0
+    out_b = (31 * mix + b5 * mix_inv) >> 8
+    return out_r | out_g | out_b
 
 
 def _draw_display_icon(context, pixels, origin_x, origin_y, background, focused):
@@ -572,10 +577,8 @@ def _draw_display_icon(context, pixels, origin_x, origin_y, background, focused)
             green = total_g / total_a
             blue = total_b / total_a
             if focused:
-                mix = 0x4C / 255.0  # LV_OPA_30 white recolor
-                red = red * (1.0 - mix) + 255.0 * mix
-                green = green * (1.0 - mix) + 255.0 * mix
-                blue = blue * (1.0 - mix) + 255.0 * mix
+                packed = rgb565_pack(red, green, blue)
+                red, green, blue = decode_rgb565(_lvgl_recolor565(packed))
             if focused:
                 bg_r = bg_g = bg_b = 0x40 / 255.0
             else:
