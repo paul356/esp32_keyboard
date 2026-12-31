@@ -26,7 +26,6 @@ typedef enum {
     PM_SETUP_FOCUS_SYMBOLS,
     PM_SETUP_FOCUS_LENGTH,
     PM_SETUP_FOCUS_MANUAL,
-    PM_SETUP_FOCUS_ADD,
     PM_SETUP_FOCUS_COUNT
 } pm_setup_focus_t;
 
@@ -78,9 +77,6 @@ pm_setup_toggle_result_t pm_setup_toggle_focus(pm_setup_state_t *state);
 /* Adjust the Generate-mode length by delta, clamped to 8..64. No-op in
  * Manual mode. Returns true when gen_len changed. */
 bool pm_setup_adjust_length(pm_setup_state_t *state, int delta);
-
-/* True when the Add action row has focus. */
-bool pm_setup_add_focused(const pm_setup_state_t *state);
 
 #ifdef __cplusplus
 }

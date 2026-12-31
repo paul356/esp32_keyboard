@@ -4,11 +4,14 @@
  * Secure on-device password manager LCD menu screens.
  * Records are selected strictly by plaintext name; no numeric IDs exist.
  *
- * The UI is built from structured LVGL widgets (header strip, content rows /
- * cards, real textarea/checkbox/button widgets, footer status line) sized for
- * the 284x76 panel. Secrets are only ever placed in masked value widgets.
- * Local-password auth is deferred until an operation needs the vault key and
- * shared across Password submenus for the duration of one Password-menu visit.
+ * The UI is built from structured LVGL widgets (header strip with contextual
+ * status/page cue, content row cards / inset input controls, real
+ * textarea/checkbox/segmented-control widgets) sized for the 284x76 panel.
+ * There is no permanent footer hint; Enter confirms/submits the current
+ * screen and Escape discards/cancels. Secrets are only ever placed in masked
+ * value widgets. Local-password auth is deferred until an operation needs
+ * the vault key and shared across Password submenus for the duration of one
+ * Password-menu visit.
  */
 
 #include <stdio.h>
@@ -30,9 +33,12 @@
 #define TAG "gui_passwords"
 
 #define PW_STATUS_BUF_SIZE    64u
-#define PW_FOOTER_BUF_SIZE    96u
+#define PW_MESSAGE_BUF_SIZE   96u
 #define PW_LIST_RETRY_LIMIT   4
 #define PW_MASK_MAX_STARS     28u
+/* Longest deleted-name prefix shown in the 150 px header: "Deleted " + 7
+ * chars + ".." = 126 px worst case with lv_font_montserrat_10. */
+#define PW_DELETED_NAME_MAX_CHARS 7u
 
 #define PW_COLOR_HEADER       0x202020u
 #define PW_COLOR_CARD         0x202020u
@@ -45,20 +51,22 @@
 #define PW_COLOR_TEXT         0xFFFFFFu
 
 _Static_assert(2u * PW_SCREEN_PAD_PX + PW_HEADER_HEIGHT_PX +
-                   PW_CONTENT_HEIGHT_PX + PW_FOOTER_HEIGHT_PX == LCD_HEIGHT,
-               "Password header/content/footer must fill the LCD height");
+                   PW_CONTENT_HEIGHT_PX == LCD_HEIGHT,
+               "Password header/content must fill the LCD height without a footer");
 _Static_assert(PW_LIST_PANEL_HEIGHT_PX <= PW_CONTENT_HEIGHT_PX,
-               "Password list rows must fit the content area");
+               "Password list row cards must fit the content area");
 _Static_assert(PW_SETUP_FIELDS_HEIGHT_PX <= PW_CONTENT_HEIGHT_PX,
-               "Both local-password fields must fit on one content screen");
+               "Both local-password field rows must fit on one content screen");
 _Static_assert(PW_FORM_HEIGHT_PX <= PW_CONTENT_HEIGHT_PX,
                "Combined Add Password form must fit the content area");
 _Static_assert(PW_INPUT_LOCAL_HEIGHT_PX <= PW_CONTENT_HEIGHT_PX,
-               "Selected name plus local password field must fit");
+               "Selected name card, local password field and inline error must fit");
 _Static_assert(PW_CONFIRM_HEIGHT_PX <= PW_CONTENT_HEIGHT_PX,
-               "Delete confirmation prompt and buttons must fit");
+               "Delete confirmation card must fit");
 _Static_assert(PW_AUTH_HEIGHT_PX <= PW_CONTENT_HEIGHT_PX,
-               "Unlock field and action buttons must fit");
+               "Unlock field must fit without action buttons");
+_Static_assert(PW_AUTH_WITH_ERROR_HEIGHT_PX <= PW_CONTENT_HEIGHT_PX,
+               "Unlock field plus inline error must fit without action buttons");
 _Static_assert(PW_FORM_CHARSET_WIDTH_PX + PW_FORM_OPTIONS_WIDTH_PX ==
                    PW_CONTENT_WIDTH_PX,
                "Add Password columns must fill the content width");
@@ -112,13 +120,19 @@ typedef struct {
     lv_obj_t *container;
     lv_obj_t *header;
     lv_obj_t *title_label;
+    lv_obj_t *status_label;
     lv_obj_t *content;
-    lv_obj_t *footer_label;
+
+    /* Single-field auth/unlock screens have room for a separate 11 px error
+     * line while the header stays reserved for lockout remaining. */
+    lv_obj_t *inline_error_label;
 
     /* Name list panel: fixed visible row cards. */
     lv_obj_t *list_panel;
     lv_obj_t *list_rows[PW_LIST_VISIBLE_ITEMS];
+    lv_obj_t *list_row_accents[PW_LIST_VISIBLE_ITEMS];
     lv_obj_t *list_row_labels[PW_LIST_VISIBLE_ITEMS];
+    lv_obj_t *list_row_cues[PW_LIST_VISIBLE_ITEMS];
 
     /* Single-card message/status screens. */
     lv_obj_t *message_row;
@@ -128,34 +142,28 @@ typedef struct {
     lv_obj_t *name_card;
     lv_obj_t *name_card_label;
 
-    /* Masked input field cards (label + value). */
+    /* Masked input field rows: separate label cell + inset input box. */
     lv_obj_t *field_a_row;
+    lv_obj_t *field_a_label_cell;
     lv_obj_t *field_a_label;
+    lv_obj_t *field_a_input_box;
     lv_obj_t *field_a_value;
     lv_obj_t *field_b_row;
+    lv_obj_t *field_b_label_cell;
     lv_obj_t *field_b_label;
+    lv_obj_t *field_b_input_box;
     lv_obj_t *field_b_value;
 
-    /* Delete confirmation card. */
+    /* Delete confirmation card (no action buttons). */
     lv_obj_t *confirm_prompt;
     lv_obj_t *confirm_prompt_label;
-    lv_obj_t *confirm_buttons;
-    lv_obj_t *confirm_delete_btn;
-    lv_obj_t *confirm_delete_label;
-    lv_obj_t *confirm_cancel_btn;
-    lv_obj_t *confirm_cancel_label;
-
-    /* Auth prompt action buttons (Unlock / Cancel). */
-    lv_obj_t *auth_buttons;
-    lv_obj_t *auth_primary_btn;
-    lv_obj_t *auth_primary_label;
-    lv_obj_t *auth_cancel_btn;
-    lv_obj_t *auth_cancel_label;
 
     /* Combined Add Password form: name, mode, charsets/length or manual. */
     lv_obj_t *form_panel;
     lv_obj_t *form_name_row;
+    lv_obj_t *form_name_label_cell;
     lv_obj_t *form_name_label;
+    lv_obj_t *form_name_input_box;
     lv_obj_t *form_name_value;
     lv_obj_t *form_mode_row;
     lv_obj_t *form_gen_btn;
@@ -166,14 +174,12 @@ typedef struct {
     lv_obj_t *form_checkbox_rows[PM_SETUP_CHECKBOX_COUNT];
     lv_obj_t *form_length_row;
     lv_obj_t *form_length_label;
-    lv_obj_t *form_add_row;
-    lv_obj_t *form_add_label;
     lv_obj_t *form_manual_panel;
     lv_obj_t *form_manual_row;
+    lv_obj_t *form_manual_label_cell;
     lv_obj_t *form_manual_field_label;
+    lv_obj_t *form_manual_input_box;
     lv_obj_t *form_manual_field_value;
-    lv_obj_t *form_manual_add_row;
-    lv_obj_t *form_manual_add_label;
 
     /* Secrets: masked on screen, wiped on exit/timeout. */
     char input[PM_PASSWORD_MAX_LEN + 1];
@@ -188,10 +194,8 @@ typedef struct {
     size_t form_name_len;
 
     uint8_t setup_focus; /* 0 = local password, 1 = confirm password */
-    uint8_t auth_focus;  /* 0 = password field, 1 = primary, 2 = cancel */
 
     pm_setup_state_t setup;
-    bool delete_confirm_cancel;
 
     pm_entry_t *entries;
     size_t entry_count;
@@ -266,17 +270,26 @@ static void password_gui_mode_segment_style(lv_obj_t *btn, bool selected, bool f
                                   lv_color_hex(focused ? PW_COLOR_TEXT : PW_COLOR_CARD_ALT), 0);
 }
 
-static void password_gui_field_focus(lv_obj_t *row, bool focused)
+static void password_gui_control_focus(lv_obj_t *box, bool focused)
 {
-    if (!row) {
+    if (!box) {
         return;
     }
-    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(row,
-                              lv_color_hex(focused ? PW_COLOR_ACTIVE : PW_COLOR_CARD), 0);
-    lv_obj_set_style_border_width(row, PW_FIELD_ROW_BORDER_PX, 0);
-    lv_obj_set_style_border_color(row,
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(box,
+                              lv_color_hex(focused ? PW_COLOR_ACTIVE : PW_COLOR_CARD_ALT), 0);
+    lv_obj_set_style_border_width(box, PW_FIELD_BORDER_PX, 0);
+    lv_obj_set_style_border_color(box,
                                   lv_color_hex(focused ? PW_COLOR_ACCENT : PW_COLOR_BORDER), 0);
+}
+
+static void password_gui_field_focus(lv_obj_t *row, lv_obj_t *input_box, bool focused)
+{
+    if (row) {
+        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(row, 0, 0);
+    }
+    password_gui_control_focus(input_box, focused);
 }
 
 static void password_gui_label_color(lv_obj_t *label, uint32_t rgb)
@@ -396,7 +409,7 @@ static lv_obj_t *password_gui_make_checkbox(lv_obj_t *parent, int width, int hei
     }
     lv_obj_set_size(cb, width, height);
     lv_obj_set_style_bg_opa(cb, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(cb, lv_color_hex(PW_COLOR_CARD), 0);
+    lv_obj_set_style_bg_color(cb, lv_color_hex(PW_COLOR_CARD_ALT), 0);
     lv_obj_set_style_border_width(cb, 0, 0);
     lv_obj_set_style_radius(cb, 2, 0);
     lv_obj_set_style_pad_all(cb, 0, 0);
@@ -431,46 +444,100 @@ static lv_obj_t *password_gui_make_label(lv_obj_t *parent, const lv_font_t *font
     return label;
 }
 
-static bool password_gui_make_field_row(lv_obj_t *parent, lv_obj_t **row_out,
-                                        lv_obj_t **label_out, lv_obj_t **value_out,
-                                        int width)
+static bool password_gui_make_label_cell(lv_obj_t *parent, int width, int height,
+                                         lv_obj_t **cell_out,
+                                         lv_obj_t **label_out)
 {
-    lv_obj_t *row = password_gui_make_box(parent, width, PW_FIELD_ROW_HEIGHT_PX,
-                                          PW_FIELD_ROW_PAD_PX, 0, 0);
-    if (!row) {
+    lv_obj_t *cell = password_gui_make_box(parent, width, height, 0, 0, 0);
+    if (!cell) {
         return false;
     }
-    lv_obj_set_style_border_width(row, PW_FIELD_ROW_BORDER_PX, 0);
-    lv_obj_set_style_border_color(row, lv_color_hex(PW_COLOR_BORDER), 0);
-    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(row, lv_color_hex(PW_COLOR_CARD), 0);
-    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+    lv_obj_set_style_bg_opa(cell, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(cell, lv_color_hex(PW_COLOR_CARD), 0);
+    lv_obj_set_style_border_width(cell, 0, 0);
+    lv_obj_set_style_radius(cell, 3, 0);
+    lv_obj_set_flex_flow(cell, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(cell, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
-
-    lv_obj_t *label = password_gui_make_label(row, &lv_font_montserrat_10,
-                                              PW_COLOR_TEXT,
-                                              PW_FIELD_LABEL_WIDTH_PX, 11);
+    lv_obj_t *label = password_gui_make_label(cell, &lv_font_montserrat_10,
+                                              PW_COLOR_MUTED,
+                                              width - 2 * PW_FIELD_LABEL_PAD_PX, 11);
     if (!label) {
         return false;
     }
-    lv_obj_t *value = password_gui_make_textarea(row, PW_FIELD_VALUE_WIDTH_PX, 11,
-                                                 true);
+    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_LEFT, 0);
+    *cell_out = cell;
+    *label_out = label;
+    return true;
+}
+
+static bool password_gui_make_input_box(lv_obj_t *parent, int width, int height,
+                                        bool secret, lv_obj_t **box_out,
+                                        lv_obj_t **value_out)
+{
+    lv_obj_t *box = password_gui_make_box(parent, width, height, 0, 0, 0);
+    if (!box) {
+        return false;
+    }
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(box, lv_color_hex(PW_COLOR_CARD_ALT), 0);
+    lv_obj_set_style_border_width(box, PW_FIELD_BORDER_PX, 0);
+    lv_obj_set_style_border_color(box, lv_color_hex(PW_COLOR_BORDER), 0);
+    lv_obj_set_style_radius(box, 3, 0);
+    lv_obj_set_flex_flow(box, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    int text_width = width - 2 * (PW_FIELD_INPUT_PAD_PX + PW_FIELD_BORDER_PX);
+    lv_obj_t *value = password_gui_make_textarea(box, text_width, 11, secret);
     if (!value) {
         return false;
     }
-    *row_out = row;
-    *label_out = label;
+    *box_out = box;
     *value_out = value;
     return true;
 }
 
+static bool password_gui_make_field_row(lv_obj_t *parent, lv_obj_t **row_out,
+                                        lv_obj_t **label_cell_out,
+                                        lv_obj_t **label_out,
+                                        lv_obj_t **input_box_out,
+                                        lv_obj_t **value_out,
+                                        int width, int height, int label_width,
+                                        int gap, bool secret)
+{
+    lv_obj_t *row = password_gui_make_box(parent, width, height, 0, 0, gap);
+    if (!row) {
+        return false;
+    }
+    lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(row, 0, 0);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+
+    int input_width = width - label_width - gap;
+    if (input_width <= 0) {
+        return false;
+    }
+    if (!password_gui_make_label_cell(row, label_width, height,
+                                      label_cell_out, label_out)) {
+        return false;
+    }
+    if (!password_gui_make_input_box(row, input_width, height, secret,
+                                     input_box_out, value_out)) {
+        return false;
+    }
+    *row_out = row;
+    return true;
+}
+
 static bool password_gui_make_list_row(lv_obj_t *parent, lv_obj_t **row_out,
-                                       lv_obj_t **label_out)
+                                       lv_obj_t **accent_out,
+                                       lv_obj_t **label_out,
+                                       lv_obj_t **cue_out)
 {
     lv_obj_t *row = password_gui_make_box(parent, PW_CONTENT_WIDTH_PX,
-                                          PW_LIST_ROW_HEIGHT_PX,
-                                          PW_LIST_ROW_PAD_PX, 0, 0);
+                                          PW_LIST_ROW_HEIGHT_PX, 0, 0, 0);
     if (!row) {
         return false;
     }
@@ -478,16 +545,96 @@ static bool password_gui_make_list_row(lv_obj_t *parent, lv_obj_t **row_out,
     lv_obj_set_style_border_color(row, lv_color_hex(PW_COLOR_BORDER), 0);
     lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(row, lv_color_hex(PW_COLOR_CARD), 0);
+    lv_obj_set_style_radius(row, PW_LIST_ROW_RADIUS_PX, 0);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
-    lv_obj_t *label = password_gui_make_label(row, &lv_font_montserrat_10,
+
+    lv_obj_t *inner = password_gui_make_box(row, PW_LIST_ROW_INNER_WIDTH_PX,
+                                            PW_LIST_ROW_INNER_HEIGHT_PX, 0, 0,
+                                            PW_LIST_ROW_INNER_GAP_PX);
+    if (!inner) {
+        return false;
+    }
+    lv_obj_set_flex_flow(inner, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(inner, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *accent = password_gui_make_box(inner,
+                                             PW_LIST_ROW_ACCENT_WIDTH_PX,
+                                             PW_LIST_ROW_ACCENT_HEIGHT_PX,
+                                             0, 0, 0);
+    if (!accent) {
+        return false;
+    }
+    lv_obj_set_style_bg_opa(accent, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(accent, lv_color_hex(PW_COLOR_ACCENT), 0);
+    lv_obj_set_style_border_width(accent, 0, 0);
+    lv_obj_set_style_radius(accent, 1, 0);
+
+    lv_obj_t *label = password_gui_make_label(inner, &lv_font_montserrat_10,
                                               PW_COLOR_TEXT,
                                               PW_LIST_LABEL_WIDTH_PX, 11);
     if (!label) {
         return false;
     }
+    lv_obj_t *cue = password_gui_make_label(inner, &lv_font_montserrat_10,
+                                            PW_COLOR_MUTED,
+                                            PW_LIST_ROW_CUE_WIDTH_PX, 11);
+    if (!cue) {
+        return false;
+    }
+    lv_obj_set_style_text_align(cue, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_text(cue, ">");
     *row_out = row;
+    *accent_out = accent;
+    *label_out = label;
+    *cue_out = cue;
+    return true;
+}
+
+static bool password_gui_make_card(lv_obj_t *parent, int width, int height,
+                                   lv_obj_t **card_out, lv_obj_t **label_out)
+{
+    lv_obj_t *card = password_gui_make_box(parent, width, height, 0, 0, 0);
+    if (!card) {
+        return false;
+    }
+    lv_obj_set_style_border_width(card, PW_CARD_BORDER_PX, 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(PW_COLOR_BORDER), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(PW_COLOR_CARD), 0);
+    lv_obj_set_style_radius(card, PW_LIST_ROW_RADIUS_PX, 0);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(card, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+
+    lv_obj_t *inner = password_gui_make_box(
+        card, width - 2 * PW_CARD_PAD_X_PX,
+        height - 2 * PW_CARD_BORDER_PX, 0, 0, PW_CARD_INNER_GAP_PX);
+    if (!inner) {
+        return false;
+    }
+    lv_obj_set_flex_flow(inner, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(inner, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *accent = password_gui_make_box(inner, PW_CARD_ACCENT_WIDTH_PX,
+                                             PW_CARD_ACCENT_HEIGHT_PX, 0, 0, 0);
+    if (!accent) {
+        return false;
+    }
+    lv_obj_set_style_bg_opa(accent, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(accent, lv_color_hex(PW_COLOR_ACCENT), 0);
+    lv_obj_set_style_border_width(accent, 0, 0);
+    lv_obj_set_style_radius(accent, 1, 0);
+
+    lv_obj_t *label = password_gui_make_label(
+        inner, &lv_font_montserrat_10, PW_COLOR_TEXT,
+        PW_CARD_LABEL_WIDTH_PX(width), 11);
+    if (!label) {
+        return false;
+    }
+    *card_out = card;
     *label_out = label;
     return true;
 }
@@ -500,8 +647,7 @@ static void password_gui_hide_content(password_gui_t *gui)
     password_gui_set_hidden(gui->field_a_row, true);
     password_gui_set_hidden(gui->field_b_row, true);
     password_gui_set_hidden(gui->confirm_prompt, true);
-    password_gui_set_hidden(gui->confirm_buttons, true);
-    password_gui_set_hidden(gui->auth_buttons, true);
+    password_gui_set_hidden(gui->inline_error_label, true);
     password_gui_set_hidden(gui->form_panel, true);
 }
 
@@ -540,15 +686,31 @@ static password_gui_t *password_gui_create(void)
     lv_obj_set_style_bg_opa(gui->header, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(gui->header, lv_color_hex(PW_COLOR_HEADER), 0);
     lv_obj_set_flex_flow(gui->header, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(gui->header, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+    lv_obj_set_flex_align(gui->header, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
-    gui->title_label = password_gui_make_label(gui->header, &lv_font_montserrat_12,
+    lv_obj_t *header_inner = password_gui_make_box(
+        gui->header, PW_CONTENT_WIDTH_PX - 2 * PW_HEADER_PAD_X_PX,
+        PW_HEADER_HEIGHT_PX, 0, 0, PW_HEADER_GAP_PX);
+    if (!header_inner) {
+        goto fail;
+    }
+    lv_obj_set_flex_flow(header_inner, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(header_inner, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    gui->title_label = password_gui_make_label(header_inner, &lv_font_montserrat_12,
                                                PW_COLOR_TEXT,
-                                               PW_CONTENT_WIDTH_PX,
+                                               PW_HEADER_TITLE_WIDTH_PX,
                                                PW_HEADER_HEIGHT_PX);
     if (!gui->title_label) {
         goto fail;
     }
+    gui->status_label = password_gui_make_label(header_inner, &lv_font_montserrat_10,
+                                                PW_COLOR_MUTED,
+                                                PW_HEADER_STATUS_WIDTH_PX, 11);
+    if (!gui->status_label) {
+        goto fail;
+    }
+    lv_obj_set_style_text_align(gui->status_label, LV_TEXT_ALIGN_RIGHT, 0);
 
     gui->content = password_gui_make_box(gui->container, PW_CONTENT_WIDTH_PX,
                                          PW_CONTENT_HEIGHT_PX, 0, 0, 0);
@@ -556,45 +718,31 @@ static password_gui_t *password_gui_create(void)
         goto fail;
     }
     lv_obj_set_style_pad_row(gui->content, PW_FIELD_ROW_GAP_PX, 0);
-
-    gui->footer_label = password_gui_make_label(gui->container, &lv_font_montserrat_10,
-                                                PW_COLOR_MUTED,
-                                                PW_CONTENT_WIDTH_PX,
-                                                PW_FOOTER_HEIGHT_PX);
-    if (!gui->footer_label) {
-        goto fail;
-    }
+    lv_obj_set_flex_align(gui->content, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
 
     /* Selected record name card. */
-    gui->name_card = password_gui_make_box(gui->content, PW_CONTENT_WIDTH_PX,
-                                           PW_NAME_CARD_HEIGHT_PX, 1, 0, 0);
-    if (!gui->name_card) {
-        goto fail;
-    }
-    lv_obj_set_style_border_width(gui->name_card, 1, 0);
-    lv_obj_set_style_border_color(gui->name_card, lv_color_hex(PW_COLOR_BORDER), 0);
-    lv_obj_set_style_bg_opa(gui->name_card, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(gui->name_card, lv_color_hex(PW_COLOR_CARD), 0);
-    lv_obj_set_flex_flow(gui->name_card, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(gui->name_card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
-                          LV_FLEX_ALIGN_CENTER);
-    gui->name_card_label = password_gui_make_label(gui->name_card,
-                                                   &lv_font_montserrat_10,
-                                                   PW_COLOR_TEXT,
-                                                   PW_CONTENT_WIDTH_PX - 4, 11);
-    if (!gui->name_card_label) {
+    if (!password_gui_make_card(gui->content, PW_NAME_CARD_WIDTH_PX,
+                                PW_NAME_CARD_HEIGHT_PX, &gui->name_card,
+                                &gui->name_card_label)) {
         goto fail;
     }
 
-    /* Two masked field cards: setup uses both, single-field flows use A. */
+    /* Two masked field rows: setup uses both, single-field flows use A. */
     if (!password_gui_make_field_row(gui->content, &gui->field_a_row,
-                                     &gui->field_a_label, &gui->field_a_value,
-                                     PW_CONTENT_WIDTH_PX)) {
+                                     &gui->field_a_label_cell, &gui->field_a_label,
+                                     &gui->field_a_input_box, &gui->field_a_value,
+                                     PW_CONTENT_WIDTH_PX, PW_FIELD_ROW_HEIGHT_PX,
+                                     PW_FIELD_LABEL_WIDTH_PX,
+                                     PW_FIELD_LABEL_GAP_PX, true)) {
         goto fail;
     }
     if (!password_gui_make_field_row(gui->content, &gui->field_b_row,
-                                     &gui->field_b_label, &gui->field_b_value,
-                                     PW_CONTENT_WIDTH_PX)) {
+                                     &gui->field_b_label_cell, &gui->field_b_label,
+                                     &gui->field_b_input_box, &gui->field_b_value,
+                                     PW_CONTENT_WIDTH_PX, PW_FIELD_ROW_HEIGHT_PX,
+                                     PW_FIELD_LABEL_WIDTH_PX,
+                                     PW_FIELD_LABEL_GAP_PX, true)) {
         goto fail;
     }
 
@@ -607,198 +755,93 @@ static password_gui_t *password_gui_create(void)
     }
     for (size_t i = 0; i < PW_LIST_VISIBLE_ITEMS; i++) {
         if (!password_gui_make_list_row(gui->list_panel, &gui->list_rows[i],
-                                        &gui->list_row_labels[i])) {
+                                        &gui->list_row_accents[i],
+                                        &gui->list_row_labels[i],
+                                        &gui->list_row_cues[i])) {
             goto fail;
         }
     }
 
-    /* Delete confirmation card. */
-    gui->confirm_prompt = password_gui_make_box(gui->content, PW_CONTENT_WIDTH_PX,
-                                                PW_CONFIRM_PROMPT_HEIGHT_PX, 1, 0, 0);
-    if (!gui->confirm_prompt) {
+    /* Delete confirmation card (no action buttons). */
+    if (!password_gui_make_card(gui->content, PW_CONFIRM_CARD_WIDTH_PX,
+                                PW_CONFIRM_CARD_HEIGHT_PX, &gui->confirm_prompt,
+                                &gui->confirm_prompt_label)) {
         goto fail;
     }
-    lv_obj_set_style_border_width(gui->confirm_prompt, 1, 0);
-    lv_obj_set_style_border_color(gui->confirm_prompt, lv_color_hex(PW_COLOR_BORDER), 0);
-    lv_obj_set_style_bg_opa(gui->confirm_prompt, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(gui->confirm_prompt, lv_color_hex(PW_COLOR_CARD), 0);
-    lv_obj_set_flex_flow(gui->confirm_prompt, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(gui->confirm_prompt, LV_FLEX_ALIGN_START,
-                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    gui->confirm_prompt_label = password_gui_make_label(gui->confirm_prompt,
-                                                         &lv_font_montserrat_10,
-                                                         PW_COLOR_TEXT,
-                                                         PW_CONTENT_WIDTH_PX - 4, 11);
-    if (!gui->confirm_prompt_label) {
-        goto fail;
-    }
-
-    gui->confirm_buttons = password_gui_make_box(gui->content, PW_CONTENT_WIDTH_PX,
-                                                 PW_CONFIRM_BUTTON_HEIGHT_PX, 0, 0,
-                                                 PW_FIELD_ROW_GAP_PX);
-    if (!gui->confirm_buttons) {
-        goto fail;
-    }
-    lv_obj_set_flex_flow(gui->confirm_buttons, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(gui->confirm_buttons, LV_FLEX_ALIGN_START,
-                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    const int confirm_btn_width = (int)((PW_CONTENT_WIDTH_PX - PW_FIELD_ROW_GAP_PX) / 2u);
-    gui->confirm_delete_btn = password_gui_make_button(gui->confirm_buttons,
-                                                       confirm_btn_width,
-                                                       PW_CONFIRM_BUTTON_HEIGHT_PX);
-    if (!gui->confirm_delete_btn) {
-        goto fail;
-    }
-    gui->confirm_delete_label = password_gui_make_label(gui->confirm_delete_btn,
-                                                         &lv_font_montserrat_10,
-                                                         PW_COLOR_TEXT,
-                                                         confirm_btn_width - 2, 11);
-    if (!gui->confirm_delete_label) {
-        goto fail;
-    }
-    lv_obj_set_style_text_align(gui->confirm_delete_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(gui->confirm_delete_label, "Delete");
-
-    gui->confirm_cancel_btn = password_gui_make_button(gui->confirm_buttons,
-                                                       confirm_btn_width,
-                                                       PW_CONFIRM_BUTTON_HEIGHT_PX);
-    if (!gui->confirm_cancel_btn) {
-        goto fail;
-    }
-    gui->confirm_cancel_label = password_gui_make_label(gui->confirm_cancel_btn,
-                                                         &lv_font_montserrat_10,
-                                                         PW_COLOR_TEXT,
-                                                         confirm_btn_width - 2, 11);
-    if (!gui->confirm_cancel_label) {
-        goto fail;
-    }
-    lv_obj_set_style_text_align(gui->confirm_cancel_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(gui->confirm_cancel_label, "Cancel");
-
-    /* Unlock prompt action buttons. */
-    gui->auth_buttons = password_gui_make_box(gui->content, PW_CONTENT_WIDTH_PX,
-                                              PW_CONFIRM_BUTTON_HEIGHT_PX, 0, 0,
-                                              PW_FIELD_ROW_GAP_PX);
-    if (!gui->auth_buttons) {
-        goto fail;
-    }
-    lv_obj_set_flex_flow(gui->auth_buttons, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(gui->auth_buttons, LV_FLEX_ALIGN_START,
-                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    gui->auth_primary_btn = password_gui_make_button(gui->auth_buttons,
-                                                     confirm_btn_width,
-                                                     PW_CONFIRM_BUTTON_HEIGHT_PX);
-    if (!gui->auth_primary_btn) {
-        goto fail;
-    }
-    gui->auth_primary_label = password_gui_make_label(gui->auth_primary_btn,
-                                                       &lv_font_montserrat_10,
-                                                       PW_COLOR_TEXT,
-                                                       confirm_btn_width - 2, 11);
-    if (!gui->auth_primary_label) {
-        goto fail;
-    }
-    lv_obj_set_style_text_align(gui->auth_primary_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(gui->auth_primary_label, "Unlock");
-
-    gui->auth_cancel_btn = password_gui_make_button(gui->auth_buttons,
-                                                    confirm_btn_width,
-                                                    PW_CONFIRM_BUTTON_HEIGHT_PX);
-    if (!gui->auth_cancel_btn) {
-        goto fail;
-    }
-    gui->auth_cancel_label = password_gui_make_label(gui->auth_cancel_btn,
-                                                      &lv_font_montserrat_10,
-                                                      PW_COLOR_TEXT,
-                                                      confirm_btn_width - 2, 11);
-    if (!gui->auth_cancel_label) {
-        goto fail;
-    }
-    lv_obj_set_style_text_align(gui->auth_cancel_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(gui->auth_cancel_label, "Cancel");
 
     /* Single message/status card. */
-    gui->message_row = password_gui_make_box(gui->content, PW_CONTENT_WIDTH_PX,
-                                             PW_MESSAGE_ROW_HEIGHT_PX, 1, 0, 0);
-    if (!gui->message_row) {
-        goto fail;
-    }
-    lv_obj_set_style_border_width(gui->message_row, 1, 0);
-    lv_obj_set_style_border_color(gui->message_row, lv_color_hex(PW_COLOR_BORDER), 0);
-    lv_obj_set_style_bg_opa(gui->message_row, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(gui->message_row, lv_color_hex(PW_COLOR_CARD), 0);
-    lv_obj_set_flex_flow(gui->message_row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(gui->message_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
-                          LV_FLEX_ALIGN_CENTER);
-    gui->message_label = password_gui_make_label(gui->message_row,
-                                                 &lv_font_montserrat_10,
-                                                 PW_COLOR_TEXT,
-                                                 PW_CONTENT_WIDTH_PX - 4, 11);
-    if (!gui->message_label) {
+    if (!password_gui_make_card(gui->content, PW_MESSAGE_CARD_WIDTH_PX,
+                                PW_MESSAGE_CARD_HEIGHT_PX, &gui->message_row,
+                                &gui->message_label)) {
         goto fail;
     }
 
-    /* Combined Add Password form. */
+    /* Inline error line for single-field auth/unlock prompts. */
+    gui->inline_error_label = password_gui_make_label(
+        gui->content, &lv_font_montserrat_10, PW_COLOR_ACCENT,
+        PW_CONTENT_WIDTH_PX, PW_INLINE_ERROR_HEIGHT_PX);
+    if (!gui->inline_error_label) {
+        goto fail;
+    }
+    lv_obj_set_style_text_align(gui->inline_error_label, LV_TEXT_ALIGN_CENTER, 0);
+
+    /* Combined Add Password form (no action row). */
     gui->form_panel = password_gui_make_box(gui->content, PW_CONTENT_WIDTH_PX,
-                                            PW_FORM_HEIGHT_PX, 0, 0, 0);
+                                            PW_FORM_HEIGHT_PX, 0,
+                                            PW_FORM_ROW_GAP_PX, 0);
     if (!gui->form_panel) {
         goto fail;
     }
 
-    gui->form_name_row = password_gui_make_box(gui->form_panel, PW_CONTENT_WIDTH_PX,
-                                               PW_FORM_NAME_ROW_HEIGHT_PX, 0, 0, 0);
-    if (!gui->form_name_row) {
-        goto fail;
-    }
-    lv_obj_set_flex_flow(gui->form_name_row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(gui->form_name_row, LV_FLEX_ALIGN_START,
-                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    gui->form_name_label = password_gui_make_label(gui->form_name_row,
-                                                   &lv_font_montserrat_10,
-                                                   PW_COLOR_TEXT,
-                                                   PW_FORM_NAME_LABEL_WIDTH_PX, 11);
-    if (!gui->form_name_label) {
+    /* Name is plaintext metadata, not a secret: password mode must stay off. */
+    if (!password_gui_make_field_row(gui->form_panel, &gui->form_name_row,
+                                     &gui->form_name_label_cell,
+                                     &gui->form_name_label,
+                                     &gui->form_name_input_box,
+                                     &gui->form_name_value,
+                                     PW_CONTENT_WIDTH_PX,
+                                     PW_FORM_NAME_ROW_HEIGHT_PX,
+                                     PW_FORM_NAME_LABEL_WIDTH_PX,
+                                     PW_FORM_NAME_LABEL_GAP_PX, false)) {
         goto fail;
     }
     lv_label_set_text(gui->form_name_label, "Name:");
-    gui->form_name_value = password_gui_make_textarea(gui->form_name_row,
-                                                      PW_FORM_NAME_VALUE_WIDTH_PX,
-                                                      11, false);
-    if (!gui->form_name_value) {
-        goto fail;
-    }
 
     gui->form_mode_row = password_gui_make_box(gui->form_panel, PW_CONTENT_WIDTH_PX,
-                                               PW_FORM_MODE_ROW_HEIGHT_PX, 0, 0, 0);
+                                               PW_FORM_MODE_ROW_HEIGHT_PX, 0, 0,
+                                               PW_FORM_MODE_GAP_PX);
     if (!gui->form_mode_row) {
         goto fail;
     }
     lv_obj_set_flex_flow(gui->form_mode_row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(gui->form_mode_row, LV_FLEX_ALIGN_START,
+    lv_obj_set_flex_align(gui->form_mode_row, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    const int mode_seg_width = (int)(PW_CONTENT_WIDTH_PX / 2u);
-    gui->form_gen_btn = password_gui_make_button(gui->form_mode_row, mode_seg_width, 12);
+    gui->form_gen_btn = password_gui_make_button(gui->form_mode_row,
+                                                 PW_FORM_MODE_SEG_WIDTH_PX,
+                                                 PW_FORM_MODE_SEG_HEIGHT_PX);
     if (!gui->form_gen_btn) {
         goto fail;
     }
     gui->form_gen_seg_label = password_gui_make_label(gui->form_gen_btn,
                                                       &lv_font_montserrat_10,
                                                       PW_COLOR_TEXT,
-                                                      mode_seg_width, 11);
+                                                      PW_FORM_MODE_SEG_WIDTH_PX, 11);
     if (!gui->form_gen_seg_label) {
         goto fail;
     }
     lv_obj_set_style_text_align(gui->form_gen_seg_label, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_text(gui->form_gen_seg_label, "Generate");
 
-    gui->form_manual_btn = password_gui_make_button(gui->form_mode_row, mode_seg_width, 12);
+    gui->form_manual_btn = password_gui_make_button(gui->form_mode_row,
+                                                    PW_FORM_MODE_SEG_WIDTH_PX,
+                                                    PW_FORM_MODE_SEG_HEIGHT_PX);
     if (!gui->form_manual_btn) {
         goto fail;
     }
     gui->form_manual_seg_label = password_gui_make_label(gui->form_manual_btn,
                                                          &lv_font_montserrat_10,
                                                          PW_COLOR_TEXT,
-                                                         mode_seg_width, 11);
+                                                         PW_FORM_MODE_SEG_WIDTH_PX, 11);
     if (!gui->form_manual_seg_label) {
         goto fail;
     }
@@ -812,7 +855,7 @@ static password_gui_t *password_gui_create(void)
     }
     lv_obj_set_flex_flow(gui->form_gen_panel, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(gui->form_gen_panel, LV_FLEX_ALIGN_START,
-                          LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     lv_obj_t *charset_panel = password_gui_make_box(gui->form_gen_panel,
                                                     PW_FORM_CHARSET_WIDTH_PX,
@@ -825,7 +868,8 @@ static password_gui_t *password_gui_create(void)
     for (size_t c = 0; c < 2u; c++) {
         charset_cols[c] = password_gui_make_box(charset_panel,
                                                 PW_FORM_CHECKBOX_WIDTH_PX,
-                                                PW_FORM_OPTIONS_HEIGHT_PX, 0, 0, 0);
+                                                PW_FORM_OPTIONS_HEIGHT_PX, 0,
+                                                PW_FORM_CHECKBOX_ROW_GAP_PX, 0);
         if (!charset_cols[c]) {
             goto fail;
         }
@@ -844,84 +888,48 @@ static password_gui_t *password_gui_create(void)
         gui->form_checkbox_rows[i] = row;
     }
 
-    lv_obj_t *gen_right = password_gui_make_box(gui->form_gen_panel,
-                                                PW_FORM_OPTIONS_WIDTH_PX,
-                                                PW_FORM_OPTIONS_HEIGHT_PX, 0, 0, 0);
-    if (!gen_right) {
-        goto fail;
-    }
-    gui->form_length_row = password_gui_make_box(gen_right, PW_FORM_OPTIONS_WIDTH_PX,
-                                                 11, 0, 0, 0);
+    gui->form_length_row = password_gui_make_box(gui->form_gen_panel,
+                                                 PW_FORM_OPTIONS_WIDTH_PX,
+                                                 PW_FORM_OPTIONS_HEIGHT_PX, 0, 0, 0);
     if (!gui->form_length_row) {
         goto fail;
     }
+    lv_obj_set_style_bg_opa(gui->form_length_row, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(gui->form_length_row,
+                              lv_color_hex(PW_COLOR_CARD_ALT), 0);
+    lv_obj_set_style_border_width(gui->form_length_row, PW_FIELD_BORDER_PX, 0);
+    lv_obj_set_style_border_color(gui->form_length_row,
+                                  lv_color_hex(PW_COLOR_BORDER), 0);
+    lv_obj_set_style_radius(gui->form_length_row, 2, 0);
     lv_obj_set_flex_flow(gui->form_length_row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(gui->form_length_row, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    gui->form_length_label = password_gui_make_label(gui->form_length_row,
-                                                     &lv_font_montserrat_10,
-                                                     PW_COLOR_TEXT,
-                                                     PW_FORM_OPTIONS_WIDTH_PX, 11);
+    gui->form_length_label = password_gui_make_label(
+        gui->form_length_row, &lv_font_montserrat_10, PW_COLOR_TEXT,
+        PW_FORM_OPTIONS_WIDTH_PX - 2 * (PW_FIELD_INPUT_PAD_PX + PW_FIELD_BORDER_PX),
+        11);
     if (!gui->form_length_label) {
         goto fail;
     }
     lv_obj_set_style_text_align(gui->form_length_label, LV_TEXT_ALIGN_CENTER, 0);
-
-    gui->form_add_row = password_gui_make_button(gen_right, PW_FORM_OPTIONS_WIDTH_PX, 11);
-    if (!gui->form_add_row) {
-        goto fail;
-    }
-    gui->form_add_label = password_gui_make_label(gui->form_add_row,
-                                                  &lv_font_montserrat_10,
-                                                  PW_COLOR_TEXT,
-                                                  PW_FORM_OPTIONS_WIDTH_PX, 11);
-    if (!gui->form_add_label) {
-        goto fail;
-    }
-    lv_obj_set_style_text_align(gui->form_add_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(gui->form_add_label, "Add password");
 
     gui->form_manual_panel = password_gui_make_box(gui->form_panel, PW_CONTENT_WIDTH_PX,
                                                    PW_FORM_OPTIONS_HEIGHT_PX, 0, 0, 0);
     if (!gui->form_manual_panel) {
         goto fail;
     }
-    gui->form_manual_row = password_gui_make_box(gui->form_manual_panel,
-                                                 PW_CONTENT_WIDTH_PX, 11, 0, 0, 0);
-    if (!gui->form_manual_row) {
-        goto fail;
-    }
-    lv_obj_set_flex_flow(gui->form_manual_row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(gui->form_manual_row, LV_FLEX_ALIGN_START,
-                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    gui->form_manual_field_label = password_gui_make_label(gui->form_manual_row,
-                                                           &lv_font_montserrat_10,
-                                                           PW_COLOR_TEXT,
-                                                           PW_FORM_MANUAL_LABEL_WIDTH_PX, 11);
-    if (!gui->form_manual_field_label) {
+    if (!password_gui_make_field_row(gui->form_manual_panel, &gui->form_manual_row,
+                                     &gui->form_manual_label_cell,
+                                     &gui->form_manual_field_label,
+                                     &gui->form_manual_input_box,
+                                     &gui->form_manual_field_value,
+                                     PW_CONTENT_WIDTH_PX,
+                                     PW_FORM_MANUAL_ROW_HEIGHT_PX,
+                                     PW_FORM_MANUAL_LABEL_WIDTH_PX,
+                                     PW_FORM_MANUAL_LABEL_GAP_PX, true)) {
         goto fail;
     }
     lv_label_set_text(gui->form_manual_field_label, "Password");
-    gui->form_manual_field_value = password_gui_make_textarea(
-        gui->form_manual_row, PW_FORM_MANUAL_VALUE_WIDTH_PX, 11, true);
-    if (!gui->form_manual_field_value) {
-        goto fail;
-    }
-
-    gui->form_manual_add_row = password_gui_make_button(gui->form_manual_panel,
-                                                        PW_CONTENT_WIDTH_PX, 11);
-    if (!gui->form_manual_add_row) {
-        goto fail;
-    }
-    gui->form_manual_add_label = password_gui_make_label(gui->form_manual_add_row,
-                                                         &lv_font_montserrat_10,
-                                                         PW_COLOR_TEXT,
-                                                         PW_CONTENT_WIDTH_PX, 11);
-    if (!gui->form_manual_add_label) {
-        goto fail;
-    }
-    lv_obj_set_style_text_align(gui->form_manual_add_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(gui->form_manual_add_label, "Add password");
 
     password_gui_hide_content(gui);
     password_gui_set_hidden(gui->form_gen_panel, false);
@@ -970,8 +978,6 @@ static void password_gui_wipe_secrets(password_gui_t *gui)
     pm_secure_zero(gui->form_name, sizeof(gui->form_name));
     gui->form_name_len = 0;
     gui->setup_focus = 0;
-    gui->auth_focus = 0;
-    gui->delete_confirm_cancel = false;
     password_gui_release_entries(gui);
     gui->status[0] = '\0';
 }
@@ -1072,29 +1078,50 @@ static void password_gui_reset_flow(password_gui_t *gui)
     }
 }
 
-static bool password_gui_format_password_footer(const password_gui_t *gui, char *buf,
-                                                size_t cap, const char *hint)
+/* Lockout remaining is the highest-priority header status. It is formatted
+ * on its own and never concatenated with an error: the 150 px status box fits
+ * "Locked 3600s" (71 px) and every single error message, but not an
+ * error-plus-lockout combination. All single-field local-password prompts
+ * (Add/Delete unlock, Input/Picker local) render a pending error on the
+ * separate 11 px inline line beneath the field and reserve the header for
+ * lockout only (blank when no lockout), so the error is never duplicated or
+ * hidden by a lockout. Screens without an inline line show lockout while it
+ * is active and surface the pending error again once it clears. */
+static bool password_gui_format_lockout_status(char *buf, size_t cap)
 {
     uint32_t remaining = password_manager_lockout_remaining_s();
     if (remaining > 0) {
-        if (gui->status[0] != '\0') {
-            snprintf(buf, cap, "%s  Locked %us", gui->status, (unsigned)remaining);
-        } else {
-            snprintf(buf, cap, "Locked %us", (unsigned)remaining);
-        }
+        snprintf(buf, cap, "Locked %us", (unsigned)remaining);
+        return true;
+    }
+    if (cap > 0) {
+        buf[0] = '\0';
+    }
+    return false;
+}
+
+static bool password_gui_format_status(const password_gui_t *gui, char *buf,
+                                       size_t cap)
+{
+    if (password_gui_format_lockout_status(buf, cap)) {
         return true;
     }
     if (gui->status[0] != '\0') {
         snprintf(buf, cap, "%s", gui->status);
         return true;
     }
-    snprintf(buf, cap, "%s", hint);
+    if (cap > 0) {
+        buf[0] = '\0';
+    }
     return false;
 }
 
-static bool password_gui_format_setup_footer(const password_gui_t *gui, char *buf,
+static bool password_gui_format_setup_status(const password_gui_t *gui, char *buf,
                                              size_t cap)
 {
+    if (password_gui_format_lockout_status(buf, cap)) {
+        return true;
+    }
     if (gui->status[0] != '\0') {
         snprintf(buf, cap, "%s", gui->status);
         return true;
@@ -1105,93 +1132,104 @@ static bool password_gui_format_setup_footer(const password_gui_t *gui, char *bu
         snprintf(buf, cap, "%s", match ? "Match" : "Mismatch");
         return true;
     }
-    snprintf(buf, cap, "Tab: switch  Enter: continue");
+    if (cap > 0) {
+        buf[0] = '\0';
+    }
     return false;
 }
 
-static bool password_gui_format_list_footer(const password_gui_t *gui, char *buf,
-                                            size_t cap, bool is_list)
+static bool password_gui_format_list_page(const password_gui_t *gui, char *buf,
+                                          size_t cap)
 {
-    if (gui->status[0] != '\0') {
-        snprintf(buf, cap, "%s", gui->status);
-        return true;
+    if (cap > 0) {
+        buf[0] = '\0';
     }
     if (!gui->list_loaded) {
-        snprintf(buf, cap, "List unavailable");
-        return true;
+        return false;
     }
     if (gui->entry_count == 0) {
-        snprintf(buf, cap, "Esc: exit");
+        snprintf(buf, cap, "0/0");
         return false;
     }
     size_t start = pm_picker_visible_start(&gui->picker);
     size_t visible = pm_picker_visible_count(&gui->picker);
-    const char *action = is_list ? "Enter: refresh" : "Enter: select";
     if (gui->entry_count <= visible) {
-        snprintf(buf, cap, "%u/%u  Up/Dn  %s",
+        snprintf(buf, cap, "%u/%u",
                  (unsigned)(gui->picker.selected + 1u),
-                 (unsigned)gui->entry_count, action);
+                 (unsigned)gui->entry_count);
     } else {
-        snprintf(buf, cap, "%u-%u/%u  Up/Dn  %s",
+        snprintf(buf, cap, "%u-%u/%u",
                  (unsigned)(start + 1u), (unsigned)(start + visible),
-                 (unsigned)gui->entry_count, action);
+                 (unsigned)gui->entry_count);
     }
     return false;
 }
 
 static void password_gui_render_field_row(lv_obj_t *row, lv_obj_t *label,
-                                          lv_obj_t *value, const char *label_text,
-                                          size_t len, bool focused)
+                                          lv_obj_t *input_box, lv_obj_t *value,
+                                          const char *label_text, size_t len,
+                                          bool focused)
 {
     char masked[PW_MASK_MAX_STARS + 2];
     password_gui_mask_text(masked, sizeof(masked), len);
     lv_label_set_text(label, label_text);
+    password_gui_label_color(label, PW_COLOR_MUTED);
     lv_textarea_set_text(value, masked);
-    password_gui_field_focus(row, focused);
+    password_gui_label_color(value, PW_COLOR_TEXT);
+    password_gui_field_focus(row, input_box, focused);
 }
 
-static void password_gui_render_auth_buttons(password_gui_t *gui, bool visible,
-                                             const char *primary_text)
+static void password_gui_render_inline_error(password_gui_t *gui)
 {
-    password_gui_set_hidden(gui->auth_buttons, !visible);
-    if (!visible) {
+    if (!gui || !gui->inline_error_label) {
         return;
     }
-    lv_label_set_text(gui->auth_primary_label, primary_text);
-    password_gui_row_fill(gui->auth_primary_btn, PW_COLOR_CARD_ALT,
-                          gui->auth_focus == 1u);
-    password_gui_row_fill(gui->auth_cancel_btn, PW_COLOR_CARD_ALT,
-                          gui->auth_focus == 2u);
-    lv_obj_set_style_border_width(gui->auth_primary_btn,
-                                  gui->auth_focus == 1u ? 1 : 0, 0);
-    lv_obj_set_style_border_color(gui->auth_primary_btn,
-                                  lv_color_hex(PW_COLOR_TEXT), 0);
-    lv_obj_set_style_border_width(gui->auth_cancel_btn,
-                                  gui->auth_focus == 2u ? 1 : 0, 0);
-    lv_obj_set_style_border_color(gui->auth_cancel_btn,
-                                  lv_color_hex(PW_COLOR_TEXT), 0);
-    password_gui_label_color(gui->auth_primary_label, PW_COLOR_TEXT);
-    password_gui_label_color(gui->auth_cancel_label, PW_COLOR_TEXT);
+    if (gui->status[0] != '\0') {
+        lv_label_set_text(gui->inline_error_label, gui->status);
+        password_gui_label_color(gui->inline_error_label, PW_COLOR_ACCENT);
+        password_gui_set_hidden(gui->inline_error_label, false);
+    } else {
+        lv_label_set_text(gui->inline_error_label, "");
+        password_gui_set_hidden(gui->inline_error_label, true);
+    }
+}
+
+static void password_gui_style_list_row(password_gui_t *gui, size_t i,
+                                        bool selected, bool muted,
+                                        const char *text)
+{
+    password_gui_set_hidden(gui->list_rows[i], false);
+    password_gui_row_fill(gui->list_rows[i], PW_COLOR_CARD, selected);
+    lv_obj_set_style_border_width(gui->list_rows[i], PW_LIST_ROW_BORDER_PX, 0);
+    lv_obj_set_style_border_color(
+        gui->list_rows[i],
+        lv_color_hex(selected ? PW_COLOR_TEXT : PW_COLOR_BORDER), 0);
+    lv_obj_set_style_bg_opa(gui->list_row_accents[i], LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(
+        gui->list_row_accents[i],
+        lv_color_hex(selected ? PW_COLOR_TEXT
+                              : (muted ? PW_COLOR_MUTED : PW_COLOR_ACCENT)), 0);
+    password_gui_label_color(gui->list_row_labels[i],
+                             muted ? PW_COLOR_MUTED : PW_COLOR_TEXT);
+    lv_label_set_text(gui->list_row_labels[i], text);
+    password_gui_set_hidden(gui->list_row_cues[i], muted);
+    password_gui_label_color(gui->list_row_cues[i],
+                             selected ? PW_COLOR_TEXT : PW_COLOR_MUTED);
+    lv_label_set_text(gui->list_row_cues[i], ">");
 }
 
 static void password_gui_render_list(password_gui_t *gui)
 {
     password_gui_set_hidden(gui->list_panel, false);
     if (!gui->list_loaded) {
-        password_gui_set_hidden(gui->list_rows[0], false);
-        password_gui_row_fill(gui->list_rows[0], PW_COLOR_CARD, false);
-        password_gui_label_color(gui->list_row_labels[0], PW_COLOR_MUTED);
-        lv_label_set_text(gui->list_row_labels[0], "Load failed");
+        password_gui_style_list_row(gui, 0, false, true, "Load failed");
         for (size_t i = 1; i < PW_LIST_VISIBLE_ITEMS; i++) {
             password_gui_set_hidden(gui->list_rows[i], true);
         }
         return;
     }
     if (gui->entry_count == 0) {
-        password_gui_set_hidden(gui->list_rows[0], false);
-        password_gui_row_fill(gui->list_rows[0], PW_COLOR_CARD, false);
-        password_gui_label_color(gui->list_row_labels[0], PW_COLOR_MUTED);
-        lv_label_set_text(gui->list_row_labels[0], "No saved passwords");
+        password_gui_style_list_row(gui, 0, false, true, "No saved passwords");
         for (size_t i = 1; i < PW_LIST_VISIBLE_ITEMS; i++) {
             password_gui_set_hidden(gui->list_rows[i], true);
         }
@@ -1204,10 +1242,8 @@ static void password_gui_render_list(password_gui_t *gui)
         if (i < visible && start + i < gui->entry_count) {
             size_t index = start + i;
             bool selected = index == gui->picker.selected;
-            password_gui_set_hidden(gui->list_rows[i], false);
-            password_gui_row_fill(gui->list_rows[i], PW_COLOR_CARD, selected);
-            password_gui_label_color(gui->list_row_labels[i], PW_COLOR_TEXT);
-            lv_label_set_text(gui->list_row_labels[i], gui->entries[index].name);
+            password_gui_style_list_row(gui, i, selected, false,
+                                        gui->entries[index].name);
         } else {
             password_gui_set_hidden(gui->list_rows[i], true);
         }
@@ -1223,18 +1259,14 @@ static void password_gui_render_form(password_gui_t *gui)
     snprintf(name_text, sizeof(name_text), "%s%s", gui->form_name,
              focus == PM_SETUP_FOCUS_NAME ? "|" : "");
     lv_label_set_text(gui->form_name_label, "Name:");
+    password_gui_label_color(gui->form_name_label, PW_COLOR_MUTED);
     lv_textarea_set_text(gui->form_name_value, name_text);
-    password_gui_row_fill(gui->form_name_row, PW_COLOR_CARD,
-                          focus == PM_SETUP_FOCUS_NAME);
-    password_gui_label_color(gui->form_name_label, PW_COLOR_TEXT);
     password_gui_label_color(gui->form_name_value, PW_COLOR_TEXT);
+    password_gui_field_focus(gui->form_name_row, gui->form_name_input_box,
+                             focus == PM_SETUP_FOCUS_NAME);
 
     bool manual = gui->setup.manual_mode;
     bool mode_focus = focus == PM_SETUP_FOCUS_MODE;
-    password_gui_row_fill(gui->form_mode_row, PW_COLOR_CARD, mode_focus);
-    /* The opaque segment buttons cover the mode row background, so focus is
-     * drawn on the selected segment itself (border) while selection is shown
-     * by the accent background. */
     password_gui_mode_segment_style(gui->form_gen_btn, !manual,
                                     mode_focus && !manual);
     password_gui_mode_segment_style(gui->form_manual_btn, manual,
@@ -1255,24 +1287,19 @@ static void password_gui_render_form(password_gui_t *gui)
         } else {
             lv_obj_remove_state(gui->form_checkbox_rows[i], LV_STATE_CHECKED);
         }
-        password_gui_row_fill(gui->form_checkbox_rows[i], PW_COLOR_CARD, focused);
+        password_gui_row_fill(gui->form_checkbox_rows[i], PW_COLOR_CARD_ALT,
+                              focused);
         password_gui_label_color(gui->form_checkbox_rows[i],
                                  (focused || checked) ? PW_COLOR_TEXT : PW_COLOR_MUTED);
     }
 
     char length_text[24];
-    snprintf(length_text, sizeof(length_text), "Length %u  - +",
+    snprintf(length_text, sizeof(length_text), "Length %u",
              (unsigned)gui->setup.gen_len);
     lv_label_set_text(gui->form_length_label, length_text);
-    password_gui_row_fill(gui->form_length_row, PW_COLOR_CARD,
-                          focus == PM_SETUP_FOCUS_LENGTH);
+    password_gui_control_focus(gui->form_length_row,
+                               focus == PM_SETUP_FOCUS_LENGTH);
     password_gui_label_color(gui->form_length_label, PW_COLOR_TEXT);
-
-    bool add_focus = focus == PM_SETUP_FOCUS_ADD;
-    password_gui_row_fill(gui->form_add_row, PW_COLOR_CARD_ALT, add_focus);
-    password_gui_label_color(gui->form_add_label, PW_COLOR_TEXT);
-    password_gui_row_fill(gui->form_manual_add_row, PW_COLOR_CARD_ALT, add_focus);
-    password_gui_label_color(gui->form_manual_add_label, PW_COLOR_TEXT);
 
     password_gui_set_hidden(gui->form_gen_panel, manual);
     password_gui_set_hidden(gui->form_manual_panel, !manual);
@@ -1281,10 +1308,11 @@ static void password_gui_render_form(password_gui_t *gui)
     char masked[PW_MASK_MAX_STARS + 2];
     password_gui_mask_text(masked, sizeof(masked), gui->input_len);
     lv_label_set_text(gui->form_manual_field_label, "Password");
+    password_gui_label_color(gui->form_manual_field_label, PW_COLOR_MUTED);
     lv_textarea_set_text(gui->form_manual_field_value, masked);
-    password_gui_row_fill(gui->form_manual_row, PW_COLOR_CARD, manual_focus);
-    password_gui_label_color(gui->form_manual_field_label, PW_COLOR_TEXT);
     password_gui_label_color(gui->form_manual_field_value, PW_COLOR_TEXT);
+    password_gui_field_focus(gui->form_manual_row, gui->form_manual_input_box,
+                             manual_focus);
 }
 
 static void password_gui_render_message(password_gui_t *gui, const char *message)
@@ -1295,28 +1323,43 @@ static void password_gui_render_message(password_gui_t *gui, const char *message
 
 static void password_gui_render_selected_local(password_gui_t *gui)
 {
+    /* Compact stack: 18 px name card + 2 + 24 px field + 2 + 11 px inline
+     * error = 57 px <= 59 px content height. */
+    lv_obj_set_style_pad_row(gui->content, PW_INPUT_LOCAL_GAP_PX, 0);
     password_gui_set_hidden(gui->name_card, false);
     char name_text[PM_NAME_MAX_LEN + 16];
     snprintf(name_text, sizeof(name_text), "Name: %s", gui->name);
     lv_label_set_text(gui->name_card_label, name_text);
     password_gui_set_hidden(gui->field_a_row, false);
     password_gui_render_field_row(gui->field_a_row, gui->field_a_label,
-                                  gui->field_a_value, "Local password",
-                                  gui->auth_input_len, true);
+                                  gui->field_a_input_box, gui->field_a_value,
+                                  "Local password", gui->auth_input_len, true);
+}
+
+static void password_gui_render_list_status(const password_gui_t *gui, char *buf,
+                                            size_t cap, bool *active)
+{
+    if (password_gui_format_status(gui, buf, cap)) {
+        *active = true;
+    } else {
+        *active = password_gui_format_list_page(gui, buf, cap);
+    }
 }
 
 static void password_gui_render(password_gui_t *gui)
 {
-    if (!gui || !gui->title_label || !gui->footer_label) {
+    if (!gui || !gui->title_label || !gui->status_label) {
         return;
     }
 
-    char footer[PW_FOOTER_BUF_SIZE];
-    footer[0] = '\0';
-    bool footer_status = false;
+    char status_text[PW_MESSAGE_BUF_SIZE];
+    status_text[0] = '\0';
+    bool status_active = false;
+    bool inline_error_active = false;
     const char *title = "Passwords";
 
     password_gui_hide_content(gui);
+    lv_obj_set_style_pad_row(gui->content, PW_FIELD_ROW_GAP_PX, 0);
 
     switch (gui->mode) {
     case PW_GUI_ADD:
@@ -1327,38 +1370,38 @@ static void password_gui_render(password_gui_t *gui)
             password_gui_set_hidden(gui->field_b_row, false);
             bool focus_local = gui->setup_focus == 0u;
             password_gui_render_field_row(gui->field_a_row, gui->field_a_label,
-                                          gui->field_a_value, "Local password",
-                                          gui->pending_local_len, focus_local);
+                                          gui->field_a_input_box, gui->field_a_value,
+                                          "Local password", gui->pending_local_len,
+                                          focus_local);
             password_gui_render_field_row(gui->field_b_row, gui->field_b_label,
-                                          gui->field_b_value, "Confirm password",
-                                          gui->auth_input_len, !focus_local);
-            footer_status = password_gui_format_setup_footer(gui, footer, sizeof(footer));
+                                          gui->field_b_input_box, gui->field_b_value,
+                                          "Confirm password", gui->auth_input_len,
+                                          !focus_local);
+            status_active = password_gui_format_setup_status(gui, status_text,
+                                                             sizeof(status_text));
             break;
         }
         case ADD_STATE_UNLOCK:
             password_gui_set_hidden(gui->field_a_row, false);
             password_gui_render_field_row(gui->field_a_row, gui->field_a_label,
-                                          gui->field_a_value, "Local password",
-                                          gui->auth_input_len, gui->auth_focus == 0u);
-            password_gui_render_auth_buttons(gui, true, "Unlock");
-            footer_status = password_gui_format_password_footer(
-                gui, footer, sizeof(footer),
-                gui->auth_focus == 2u ? "Enter: cancel" : "Enter: unlock");
+                                          gui->field_a_input_box, gui->field_a_value,
+                                          "Local password", gui->auth_input_len, true);
+            password_gui_render_inline_error(gui);
+            inline_error_active = true;
+            status_active = password_gui_format_lockout_status(
+                status_text, sizeof(status_text));
             break;
         case ADD_STATE_FORM:
             password_gui_render_form(gui);
-            if (gui->status[0] != '\0') {
-                snprintf(footer, sizeof(footer), "%s", gui->status);
-                footer_status = true;
-            } else {
-                snprintf(footer, sizeof(footer), "Up/Dn: focus  Enter: ok  Esc: exit");
-            }
+            status_active = password_gui_format_status(gui, status_text,
+                                                       sizeof(status_text));
             break;
         case ADD_STATE_DONE: {
-            char message[PW_FOOTER_BUF_SIZE];
+            char message[PW_MESSAGE_BUF_SIZE];
             snprintf(message, sizeof(message), "Saved: %s", gui->name);
             password_gui_render_message(gui, message);
-            snprintf(footer, sizeof(footer), "Enter: new  Esc: exit");
+            snprintf(status_text, sizeof(status_text), "Saved");
+            status_active = true;
             break;
         }
         default:
@@ -1369,7 +1412,8 @@ static void password_gui_render(password_gui_t *gui)
     case PW_GUI_LIST:
         title = "List Passwords";
         password_gui_render_list(gui);
-        footer_status = password_gui_format_list_footer(gui, footer, sizeof(footer), true);
+        password_gui_render_list_status(gui, status_text, sizeof(status_text),
+                                        &status_active);
         break;
 
     case PW_GUI_INPUT:
@@ -1377,33 +1421,38 @@ static void password_gui_render(password_gui_t *gui)
         switch (gui->state) {
         case INPUT_STATE_SELECT:
             password_gui_render_list(gui);
-            footer_status = password_gui_format_list_footer(gui, footer, sizeof(footer), false);
+            password_gui_render_list_status(gui, status_text, sizeof(status_text),
+                                            &status_active);
             break;
         case INPUT_STATE_LOCAL:
             password_gui_render_selected_local(gui);
-            footer_status = password_gui_format_password_footer(gui, footer,
-                                                                sizeof(footer),
-                                                                "Enter: type  Esc: cancel");
+            password_gui_render_inline_error(gui);
+            inline_error_active = true;
+            status_active = password_gui_format_lockout_status(
+                status_text, sizeof(status_text));
             break;
         case INPUT_STATE_TYPING: {
-            char message[PW_FOOTER_BUF_SIZE];
+            char message[PW_MESSAGE_BUF_SIZE];
             snprintf(message, sizeof(message), "Typing %s to host...", gui->name);
             password_gui_render_message(gui, message);
-            snprintf(footer, sizeof(footer), "Please wait");
+            snprintf(status_text, sizeof(status_text), "Please wait");
+            status_active = true;
             break;
         }
         case INPUT_STATE_DONE: {
-            char message[PW_FOOTER_BUF_SIZE];
+            char message[PW_MESSAGE_BUF_SIZE];
             snprintf(message, sizeof(message), "Typed %s to host", gui->name);
             password_gui_render_message(gui, message);
-            snprintf(footer, sizeof(footer), "Enter: new  Esc: exit");
+            snprintf(status_text, sizeof(status_text), "Done");
+            status_active = true;
             break;
         }
         case INPUT_STATE_FAILED: {
-            char message[PW_FOOTER_BUF_SIZE];
+            char message[PW_MESSAGE_BUF_SIZE];
             snprintf(message, sizeof(message), "Typing %s failed", gui->name);
             password_gui_render_message(gui, message);
-            snprintf(footer, sizeof(footer), "Enter: new  Esc: exit");
+            snprintf(status_text, sizeof(status_text), "Failed");
+            status_active = true;
             break;
         }
         default:
@@ -1416,37 +1465,42 @@ static void password_gui_render(password_gui_t *gui)
         case PICKER_STATE_LIST:
             title = "Select Password";
             password_gui_render_list(gui);
-            footer_status = password_gui_format_list_footer(gui, footer, sizeof(footer), false);
+            password_gui_render_list_status(gui, status_text, sizeof(status_text),
+                                            &status_active);
             break;
         case PICKER_STATE_LOCAL:
             title = "Input Password";
             password_gui_render_selected_local(gui);
-            footer_status = password_gui_format_password_footer(gui, footer,
-                                                                sizeof(footer),
-                                                                "Enter: type  Esc: cancel");
+            password_gui_render_inline_error(gui);
+            inline_error_active = true;
+            status_active = password_gui_format_lockout_status(
+                status_text, sizeof(status_text));
             break;
         case PICKER_STATE_TYPING: {
             title = "Input Password";
-            char message[PW_FOOTER_BUF_SIZE];
+            char message[PW_MESSAGE_BUF_SIZE];
             snprintf(message, sizeof(message), "Typing %s to host...", gui->name);
             password_gui_render_message(gui, message);
-            snprintf(footer, sizeof(footer), "Please wait");
+            snprintf(status_text, sizeof(status_text), "Please wait");
+            status_active = true;
             break;
         }
         case PICKER_STATE_DONE: {
             title = "Input Password";
-            char message[PW_FOOTER_BUF_SIZE];
+            char message[PW_MESSAGE_BUF_SIZE];
             snprintf(message, sizeof(message), "Typed %s to host", gui->name);
             password_gui_render_message(gui, message);
-            snprintf(footer, sizeof(footer), "Enter: new  Esc: exit");
+            snprintf(status_text, sizeof(status_text), "Done");
+            status_active = true;
             break;
         }
         case PICKER_STATE_FAILED: {
             title = "Input Password";
-            char message[PW_FOOTER_BUF_SIZE];
+            char message[PW_MESSAGE_BUF_SIZE];
             snprintf(message, sizeof(message), "Typing %s failed", gui->name);
             password_gui_render_message(gui, message);
-            snprintf(footer, sizeof(footer), "Enter: new  Esc: exit");
+            snprintf(status_text, sizeof(status_text), "Failed");
+            status_active = true;
             break;
         }
         default:
@@ -1460,34 +1514,25 @@ static void password_gui_render(password_gui_t *gui)
         case DELETE_STATE_UNLOCK:
             password_gui_set_hidden(gui->field_a_row, false);
             password_gui_render_field_row(gui->field_a_row, gui->field_a_label,
-                                          gui->field_a_value, "Local password",
-                                          gui->auth_input_len, gui->auth_focus == 0u);
-            password_gui_render_auth_buttons(gui, true, "Unlock");
-            footer_status = password_gui_format_password_footer(
-                gui, footer, sizeof(footer),
-                gui->auth_focus == 2u ? "Enter: cancel" : "Enter: unlock");
+                                          gui->field_a_input_box, gui->field_a_value,
+                                          "Local password", gui->auth_input_len, true);
+            password_gui_render_inline_error(gui);
+            inline_error_active = true;
+            status_active = password_gui_format_lockout_status(
+                status_text, sizeof(status_text));
             break;
         case DELETE_STATE_SELECT:
             password_gui_render_list(gui);
-            footer_status = password_gui_format_list_footer(gui, footer, sizeof(footer), false);
+            password_gui_render_list_status(gui, status_text, sizeof(status_text),
+                                            &status_active);
             break;
         case DELETE_STATE_CONFIRM: {
             password_gui_set_hidden(gui->confirm_prompt, false);
-            password_gui_set_hidden(gui->confirm_buttons, false);
             char prompt[PW_STATUS_BUF_SIZE];
             snprintf(prompt, sizeof(prompt), "Delete %s?", gui->name);
             lv_label_set_text(gui->confirm_prompt_label, prompt);
-            bool cancel_selected = gui->delete_confirm_cancel;
-            password_gui_row_fill(gui->confirm_delete_btn, PW_COLOR_CARD_ALT,
-                                  !cancel_selected);
-            password_gui_row_fill(gui->confirm_cancel_btn, PW_COLOR_CARD_ALT,
-                                  cancel_selected);
-            if (gui->status[0] != '\0') {
-                snprintf(footer, sizeof(footer), "%s", gui->status);
-                footer_status = true;
-            } else {
-                snprintf(footer, sizeof(footer), "Enter: confirm  Backspace: cancel");
-            }
+            status_active = password_gui_format_status(gui, status_text,
+                                                       sizeof(status_text));
             break;
         }
         default:
@@ -1499,17 +1544,18 @@ static void password_gui_render(password_gui_t *gui)
         break;
     }
 
-    if (gui->status[0] != '\0' && !footer_status) {
-        snprintf(footer, sizeof(footer), "%s", gui->status);
-        footer_status = true;
+    if (!status_active && !inline_error_active && gui->status[0] != '\0') {
+        status_active = password_gui_format_status(gui, status_text,
+                                                   sizeof(status_text));
     }
 
     lv_label_set_text(gui->title_label, title);
-    lv_label_set_text(gui->footer_label, footer);
-    lv_obj_set_style_text_color(gui->footer_label,
-                                lv_color_hex(footer_status ? PW_COLOR_ACCENT : PW_COLOR_MUTED), 0);
+    lv_label_set_text(gui->status_label, status_text);
+    lv_obj_set_style_text_color(
+        gui->status_label,
+        lv_color_hex(status_active ? PW_COLOR_ACCENT : PW_COLOR_MUTED), 0);
     /* Every rendered screen starts a fresh inactivity window after all
-     * widgets and the status line have been updated. */
+     * widgets and the header status/page cue have been updated. */
     menu_state_touch_activity();
 }
 
@@ -1525,7 +1571,6 @@ static void password_gui_wipe_auth_input(password_gui_t *gui)
 {
     pm_secure_zero(gui->auth_input, sizeof(gui->auth_input));
     gui->auth_input_len = 0;
-    gui->auth_focus = 0;
 }
 
 static void password_gui_cancel_auth(password_gui_t *gui)
@@ -1546,7 +1591,6 @@ static void password_gui_cancel_auth(password_gui_t *gui)
         break;
     case PW_GUI_DELETE:
         if (gui->state == DELETE_STATE_UNLOCK) {
-            gui->delete_confirm_cancel = false;
             gui->state = DELETE_STATE_CONFIRM;
         }
         break;
@@ -1628,12 +1672,19 @@ bool keyboard_gui_passwords_handle_escape(void *user_ctx)
     if (!gui) {
         return false;
     }
+    if (gui->mode == PW_GUI_ADD && gui->state == ADD_STATE_FORM) {
+        /* Discard the unsaved form edit and let menu navigation return to
+         * the Passwords submenu. No vault operation is performed. */
+        password_gui_reset_flow(gui);
+        return false;
+    }
     bool cancellable = false;
     if (gui->mode == PW_GUI_ADD &&
         (gui->state == ADD_STATE_UNLOCK || gui->state == ADD_STATE_SETUP)) {
         cancellable = true;
     } else if (gui->mode == PW_GUI_DELETE &&
-               gui->state == DELETE_STATE_UNLOCK) {
+               (gui->state == DELETE_STATE_UNLOCK ||
+                gui->state == DELETE_STATE_CONFIRM)) {
         cancellable = true;
     } else if ((gui->mode == PW_GUI_INPUT && gui->state == INPUT_STATE_LOCAL) ||
                (gui->mode == PW_GUI_PICKER && gui->state == PICKER_STATE_LOCAL)) {
@@ -1642,7 +1693,11 @@ bool keyboard_gui_passwords_handle_escape(void *user_ctx)
     if (!cancellable) {
         return false;
     }
-    password_gui_cancel_auth(gui);
+    if (gui->mode == PW_GUI_DELETE && gui->state == DELETE_STATE_CONFIRM) {
+        password_gui_delete_cancel(gui);
+    } else {
+        password_gui_cancel_auth(gui);
+    }
     password_gui_render(gui);
     return true;
 }
@@ -1777,34 +1832,7 @@ static bool password_gui_handle_auth_prompt_input(password_gui_t *gui,
                                                   char key_code)
 {
     if (input_event == INPUT_EVENT_KEYCODE || input_event == INPUT_EVENT_BACKSPACE) {
-        if (gui->auth_focus == 0u) {
-            return password_gui_handle_password_input(gui, input_event, key_code);
-        }
-        if (input_event == INPUT_EVENT_BACKSPACE) {
-            gui->auth_focus = 0u;
-            gui->status[0] = '\0';
-            password_gui_render(gui);
-        }
-        return true;
-    }
-    int direction = 0;
-    if (input_event == INPUT_EVENT_UP_ARROW || input_event == INPUT_EVENT_LEFT_ARROW ||
-        input_event == INPUT_EVENT_ENCODER_CCW) {
-        direction = -1;
-    } else if (input_event == INPUT_EVENT_DOWN_ARROW ||
-               input_event == INPUT_EVENT_RIGHT_ARROW ||
-               input_event == INPUT_EVENT_ENCODER_CW ||
-               input_event == INPUT_EVENT_TAB) {
-        direction = 1;
-    }
-    if (direction != 0) {
-        uint8_t next = (uint8_t)((gui->auth_focus + 3u + (direction < 0 ? 2u : 1u)) % 3u);
-        if (next != gui->auth_focus) {
-            gui->auth_focus = next;
-            gui->status[0] = '\0';
-            password_gui_render(gui);
-        }
-        return true;
+        return password_gui_handle_password_input(gui, input_event, key_code);
     }
     return true;
 }
@@ -1911,6 +1939,21 @@ static bool password_gui_handle_form_input(password_gui_t *gui,
                 gui->status[0] = '\0';
                 password_gui_render(gui);
             }
+            return true;
+        }
+    } else if (focus >= PM_SETUP_FOCUS_UPPER &&
+               focus <= PM_SETUP_FOCUS_SYMBOLS) {
+        if (input_event == INPUT_EVENT_LEFT_ARROW ||
+            input_event == INPUT_EVENT_RIGHT_ARROW ||
+            (input_event == INPUT_EVENT_KEYCODE && key_code == ' ')) {
+            pm_setup_toggle_result_t result = pm_setup_toggle_focus(&gui->setup);
+            if (result == PM_SETUP_TOGGLE_REJECTED_LAST) {
+                snprintf(gui->status, sizeof(gui->status),
+                         "Keep at least one set");
+            } else if (result == PM_SETUP_TOGGLE_CHANGED) {
+                gui->status[0] = '\0';
+            }
+            password_gui_render(gui);
             return true;
         }
     }
@@ -2044,33 +2087,13 @@ bool keyboard_gui_passwords_handle_input(void *user_ctx, input_event_e input_eve
         case DELETE_STATE_SELECT:
             (void)password_gui_handle_select_key(gui, input_event);
             return true;
-        case DELETE_STATE_CONFIRM: {
+        case DELETE_STATE_CONFIRM:
             if (input_event == INPUT_EVENT_BACKSPACE) {
                 (void)password_gui_delete_cancel(gui);
                 password_gui_render(gui);
                 return true;
             }
-            bool next_cancel = gui->delete_confirm_cancel;
-            if (input_event == INPUT_EVENT_TAB) {
-                next_cancel = !gui->delete_confirm_cancel;
-            } else if (input_event == INPUT_EVENT_DOWN_ARROW ||
-                       input_event == INPUT_EVENT_RIGHT_ARROW ||
-                       input_event == INPUT_EVENT_ENCODER_CW) {
-                next_cancel = true;
-            } else if (input_event == INPUT_EVENT_UP_ARROW ||
-                       input_event == INPUT_EVENT_LEFT_ARROW ||
-                       input_event == INPUT_EVENT_ENCODER_CCW) {
-                next_cancel = false;
-            } else {
-                return true;
-            }
-            if (next_cancel != gui->delete_confirm_cancel) {
-                gui->delete_confirm_cancel = next_cancel;
-                gui->status[0] = '\0';
-                password_gui_render(gui);
-            }
             return true;
-        }
         default:
             return true;
         }
@@ -2084,7 +2107,6 @@ static bool password_gui_delete_cancel(password_gui_t *gui)
 {
     pm_secure_zero(gui->name, sizeof(gui->name));
     gui->name_len = 0;
-    gui->delete_confirm_cancel = false;
     gui->status[0] = '\0';
     return password_gui_load_select(gui);
 }
@@ -2184,97 +2206,52 @@ static bool password_gui_commit_add(password_gui_t *gui)
 
 static bool password_gui_action_form(password_gui_t *gui)
 {
-    switch (gui->setup.focus) {
-    case PM_SETUP_FOCUS_NAME:
-        if (!password_gui_prepare_name(gui, true, NULL, NULL)) {
+    /* Enter submits the whole Add form from any focused control. Focus is
+     * moved to the offending control when validation fails. */
+    if (!password_gui_prepare_name(gui, true, gui->name, &gui->name_len)) {
+        gui->setup.focus = PM_SETUP_FOCUS_NAME;
+        return false;
+    }
+    if (gui->setup.manual_mode) {
+        if (pm_validate_password(gui->input, gui->input_len) != PM_OK) {
+            snprintf(gui->status, sizeof(gui->status), "Password 8-64 no spaces");
+            gui->setup.focus = PM_SETUP_FOCUS_MANUAL;
             return false;
         }
-        gui->setup.focus = PM_SETUP_FOCUS_MODE;
-        gui->status[0] = '\0';
-        return true;
-    case PM_SETUP_FOCUS_MODE:
-        pm_setup_set_manual(&gui->setup, !gui->setup.manual_mode);
-        gui->status[0] = '\0';
-        return true;
-    case PM_SETUP_FOCUS_UPPER:
-    case PM_SETUP_FOCUS_LOWER:
-    case PM_SETUP_FOCUS_DIGITS:
-    case PM_SETUP_FOCUS_SYMBOLS: {
-        pm_setup_toggle_result_t result = pm_setup_toggle_focus(&gui->setup);
-        if (result == PM_SETUP_TOGGLE_REJECTED_LAST) {
+    } else {
+        if (gui->setup.enabled_mask == 0u) {
             snprintf(gui->status, sizeof(gui->status), "Keep at least one set");
             return false;
         }
-        if (result == PM_SETUP_TOGGLE_CHANGED) {
-            gui->status[0] = '\0';
-            return true;
-        }
-        return false;
-    }
-    case PM_SETUP_FOCUS_LENGTH: {
-        bool changed = pm_setup_adjust_length(&gui->setup, 1);
-        gui->status[0] = '\0';
-        return changed;
-    }
-    case PM_SETUP_FOCUS_MANUAL:
-        if (pm_validate_password(gui->input, gui->input_len) != PM_OK) {
-            snprintf(gui->status, sizeof(gui->status), "Password 8-64 no spaces");
+        if (gui->setup.gen_len < PM_GEN_MIN_LEN ||
+            gui->setup.gen_len > PM_GEN_MAX_LEN) {
+            snprintf(gui->status, sizeof(gui->status), "Length 8-64");
             return false;
         }
-        gui->setup.focus = PM_SETUP_FOCUS_ADD;
-        gui->status[0] = '\0';
-        return true;
-    case PM_SETUP_FOCUS_ADD: {
-        /* The name was already validated/looked up when leaving the name
-         * field; add performs its own duplicate-name check under the vault
-         * lock, so an immediate second NVS scan here is redundant. */
-        if (!password_gui_prepare_name(gui, false, gui->name, &gui->name_len)) {
-            return false;
-        }
-        if (gui->setup.manual_mode) {
-            if (pm_validate_password(gui->input, gui->input_len) != PM_OK) {
-                snprintf(gui->status, sizeof(gui->status), "Password 8-64 no spaces");
-                gui->setup.focus = PM_SETUP_FOCUS_MANUAL;
-                return false;
-            }
-        } else {
-            if (gui->setup.enabled_mask == 0u) {
-                snprintf(gui->status, sizeof(gui->status), "Keep at least one set");
-                return false;
-            }
-            if (gui->setup.gen_len < PM_GEN_MIN_LEN ||
-                gui->setup.gen_len > PM_GEN_MAX_LEN) {
-                snprintf(gui->status, sizeof(gui->status), "Length 8-64");
-                return false;
-            }
-        }
+    }
 
-        bool initialized = false;
-        pm_status_t st = password_manager_vault_probe(&initialized);
-        if (st != PM_OK) {
-            password_gui_set_error(gui, st);
-            return false;
-        }
-        if (!initialized) {
-            password_gui_wipe_auth_input(gui);
-            pm_secure_zero(gui->pending_local, sizeof(gui->pending_local));
-            gui->pending_local_len = 0;
-            gui->setup_focus = 0;
-            gui->status[0] = '\0';
-            gui->state = ADD_STATE_SETUP;
-            return true;
-        }
-        if (!password_manager_is_unlocked()) {
-            password_gui_wipe_auth_input(gui);
-            gui->status[0] = '\0';
-            gui->state = ADD_STATE_UNLOCK;
-            return true;
-        }
-        return password_gui_commit_add(gui);
-    }
-    default:
+    bool initialized = false;
+    pm_status_t st = password_manager_vault_probe(&initialized);
+    if (st != PM_OK) {
+        password_gui_set_error(gui, st);
         return false;
     }
+    if (!initialized) {
+        password_gui_wipe_auth_input(gui);
+        pm_secure_zero(gui->pending_local, sizeof(gui->pending_local));
+        gui->pending_local_len = 0;
+        gui->setup_focus = 0;
+        gui->status[0] = '\0';
+        gui->state = ADD_STATE_SETUP;
+        return true;
+    }
+    if (!password_manager_is_unlocked()) {
+        password_gui_wipe_auth_input(gui);
+        gui->status[0] = '\0';
+        gui->state = ADD_STATE_UNLOCK;
+        return true;
+    }
+    return password_gui_commit_add(gui);
 }
 
 static bool password_gui_action_add(password_gui_t *gui)
@@ -2323,7 +2300,6 @@ static bool password_gui_action_add(password_gui_t *gui)
             password_gui_wipe_auth_input(gui);
             pm_secure_zero(gui->pending_local, sizeof(gui->pending_local));
             gui->pending_local_len = 0;
-            gui->auth_focus = 0;
             gui->state = ADD_STATE_UNLOCK;
             gui->status[0] = '\0';
             return true;
@@ -2333,10 +2309,6 @@ static bool password_gui_action_add(password_gui_t *gui)
     }
 
     case ADD_STATE_UNLOCK:
-        if (gui->auth_focus == 2u) {
-            password_gui_cancel_auth(gui);
-            return true;
-        }
         if (pm_validate_local_password(gui->auth_input, gui->auth_input_len) != PM_OK) {
             snprintf(gui->status, sizeof(gui->status), "Use 8-64 chars, no spaces");
             return false;
@@ -2727,10 +2699,22 @@ static bool password_gui_perform_delete(password_gui_t *gui)
          * records can be deleted without re-entering the local password. */
         pm_secure_zero(gui->name, sizeof(gui->name));
         gui->name_len = 0;
-        gui->delete_confirm_cancel = false;
         bool reload_ok = password_gui_load_select(gui);
         if (reload_ok && gui->list_loaded) {
             if (deleted[0] != '\0') {
+                /* Names longer than 7 chars show 7 chars + ".." so the status
+                 * never clips in the 150 px header. Back off to a UTF-8
+                 * boundary defensively; valid names are printable ASCII. */
+                if (deleted_len > PW_DELETED_NAME_MAX_CHARS) {
+                    size_t cut = PW_DELETED_NAME_MAX_CHARS;
+                    while (cut > 0u &&
+                           ((unsigned char)deleted[cut] & 0xC0u) == 0x80u) {
+                        cut--;
+                    }
+                    deleted[cut] = '.';
+                    deleted[cut + 1u] = '.';
+                    deleted[cut + 2u] = '\0';
+                }
                 snprintf(gui->status, sizeof(gui->status), "Deleted %s", deleted);
             } else {
                 snprintf(gui->status, sizeof(gui->status), "Deleted");
@@ -2741,7 +2725,6 @@ static bool password_gui_perform_delete(password_gui_t *gui)
     }
     if (st == PM_ERR_NOT_UNLOCKED || st == PM_ERR_LOCKED) {
         password_gui_set_error(gui, st);
-        gui->delete_confirm_cancel = false;
         password_gui_wipe_auth_input(gui);
         gui->state = DELETE_STATE_UNLOCK;
     } else if (st == PM_ERR_NOT_FOUND) {
@@ -2750,7 +2733,6 @@ static bool password_gui_perform_delete(password_gui_t *gui)
         snprintf(err, sizeof(err), "%s", gui->status);
         pm_secure_zero(gui->name, sizeof(gui->name));
         gui->name_len = 0;
-        gui->delete_confirm_cancel = false;
         (void)password_gui_load_select(gui);
         if (gui->list_loaded) {
             snprintf(gui->status, sizeof(gui->status), "%s", err);
@@ -2766,10 +2748,6 @@ static bool password_gui_action_delete(password_gui_t *gui)
 {
     switch (gui->state) {
     case DELETE_STATE_UNLOCK:
-        if (gui->auth_focus == 2u) {
-            password_gui_cancel_auth(gui);
-            return true;
-        }
         if (pm_validate_local_password(gui->auth_input, gui->auth_input_len) != PM_OK) {
             snprintf(gui->status, sizeof(gui->status), "Use 8-64 chars, no spaces");
             return false;
@@ -2796,19 +2774,14 @@ static bool password_gui_action_delete(password_gui_t *gui)
             return false;
         }
         gui->state = DELETE_STATE_CONFIRM;
-        gui->delete_confirm_cancel = false;
         gui->status[0] = '\0';
         return true;
 
     case DELETE_STATE_CONFIRM:
-        if (gui->delete_confirm_cancel) {
-            return password_gui_delete_cancel(gui);
-        }
         if (password_manager_is_unlocked()) {
             return password_gui_perform_delete(gui);
         }
         password_gui_wipe_auth_input(gui);
-        gui->delete_confirm_cancel = false;
         gui->status[0] = '\0';
         gui->state = DELETE_STATE_UNLOCK;
         return true;
