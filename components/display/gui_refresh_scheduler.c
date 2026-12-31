@@ -34,18 +34,50 @@ static uint32_t gui_refresh_scheduler_effective(const gui_refresh_scheduler_t *s
     return scheduler->base_period_ms;
 }
 
-static esp_err_t gui_refresh_scheduler_apply(gui_refresh_scheduler_t *scheduler)
+static esp_err_t gui_refresh_scheduler_apply(gui_refresh_scheduler_t *scheduler,
+                                             uint32_t period_ms)
 {
-    uint32_t period_ms = gui_refresh_scheduler_effective(scheduler);
-    if (!scheduler || !scheduler->apply) {
-        if (scheduler) {
-            scheduler->applied_period_ms = period_ms;
-        }
+    if (!scheduler) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!scheduler->apply) {
+        scheduler->applied_period_ms = period_ms;
         return ESP_OK;
     }
     esp_err_t err = scheduler->apply(scheduler->ctx, period_ms);
     if (err == ESP_OK) {
         scheduler->applied_period_ms = period_ms;
+    }
+    return err;
+}
+
+static esp_err_t gui_refresh_scheduler_transition(gui_refresh_scheduler_t *scheduler,
+                                                  uint32_t base_period_ms,
+                                                  bool fast_active)
+{
+    uint32_t old_base = scheduler->base_period_ms;
+    bool old_fast = scheduler->fast_active;
+    uint32_t old_applied = scheduler->applied_period_ms;
+
+    scheduler->base_period_ms = base_period_ms;
+    scheduler->fast_active = fast_active;
+    uint32_t new_period = gui_refresh_scheduler_effective(scheduler);
+    esp_err_t err = gui_refresh_scheduler_apply(scheduler, new_period);
+    if (err == ESP_OK) {
+        return ESP_OK;
+    }
+
+    /* Restore logical state first, then put the hardware timer back on the
+     * last applied period (0 means stopped/suspended). */
+    scheduler->base_period_ms = old_base;
+    scheduler->fast_active = old_fast;
+    esp_err_t rollback_err = gui_refresh_scheduler_apply(scheduler, old_applied);
+    if (rollback_err != ESP_OK) {
+        /* Hardware state is no longer known to be running. Never claim the
+         * new or previous period was applied, and do not claim a pulse is
+         * active when the timer may be stopped. */
+        scheduler->applied_period_ms = 0;
+        scheduler->fast_active = false;
     }
     return err;
 }
@@ -93,18 +125,8 @@ esp_err_t gui_refresh_scheduler_set_base(gui_refresh_scheduler_t *scheduler,
     if (!scheduler) {
         return ESP_ERR_INVALID_ARG;
     }
-    uint32_t old_base = scheduler->base_period_ms;
-    bool old_fast = scheduler->fast_active;
-    scheduler->base_period_ms = base_period_ms;
-    if (base_period_ms == 0) {
-        scheduler->fast_active = false;
-    }
-    esp_err_t err = gui_refresh_scheduler_apply(scheduler);
-    if (err != ESP_OK) {
-        scheduler->base_period_ms = old_base;
-        scheduler->fast_active = old_fast;
-    }
-    return err;
+    bool new_fast = base_period_ms == 0 ? false : scheduler->fast_active;
+    return gui_refresh_scheduler_transition(scheduler, base_period_ms, new_fast);
 }
 
 esp_err_t gui_refresh_scheduler_begin_fast(gui_refresh_scheduler_t *scheduler)
@@ -116,12 +138,8 @@ esp_err_t gui_refresh_scheduler_begin_fast(gui_refresh_scheduler_t *scheduler)
         scheduler->fast_active = false;
         return ESP_ERR_INVALID_STATE;
     }
-    scheduler->fast_active = true;
-    esp_err_t err = gui_refresh_scheduler_apply(scheduler);
-    if (err != ESP_OK) {
-        scheduler->fast_active = false;
-    }
-    return err;
+    return gui_refresh_scheduler_transition(scheduler,
+                                            scheduler->base_period_ms, true);
 }
 
 esp_err_t gui_refresh_scheduler_end_fast(gui_refresh_scheduler_t *scheduler)
@@ -132,6 +150,6 @@ esp_err_t gui_refresh_scheduler_end_fast(gui_refresh_scheduler_t *scheduler)
     if (!scheduler->fast_active) {
         return ESP_OK;
     }
-    scheduler->fast_active = false;
-    return gui_refresh_scheduler_apply(scheduler);
+    return gui_refresh_scheduler_transition(scheduler,
+                                            scheduler->base_period_ms, false);
 }

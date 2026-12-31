@@ -112,11 +112,31 @@ static uint32_t s_gui_timer_period_ms;
 static uint32_t s_gui_timer_next_ms;
 static size_t s_gui_timer_apply_calls;
 static size_t s_gui_update_ticks;
+static uint32_t s_gui_fail_period_ms;
+static size_t s_gui_fail_remaining;
+static bool s_gui_fail_any_period;
+static size_t s_refr_now_calls;
+
+static void test_gui_inject_apply_failure(bool any_period, uint32_t period_ms,
+                                          size_t times)
+{
+    s_gui_fail_any_period = any_period;
+    s_gui_fail_period_ms = period_ms;
+    s_gui_fail_remaining = times;
+}
 
 static esp_err_t test_gui_timer_apply(void *ctx, uint32_t period_ms)
 {
     (void)ctx;
     s_gui_timer_apply_calls++;
+    if (s_gui_fail_remaining > 0 &&
+        (s_gui_fail_any_period || s_gui_fail_period_ms == period_ms)) {
+        s_gui_fail_remaining--;
+        /* Model esp_timer stop-then-start failure: hardware left stopped. */
+        s_gui_timer_period_ms = 0;
+        s_gui_timer_next_ms = 0;
+        return ESP_ERR_INVALID_STATE;
+    }
     s_gui_timer_period_ms = period_ms;
     s_gui_timer_next_ms = period_ms > 0 ? s_gui_now_ms + period_ms : 0;
     return ESP_OK;
@@ -152,6 +172,10 @@ static void lv_test_reset(void)
     s_gui_timer_next_ms = 0;
     s_gui_timer_apply_calls = 0;
     s_gui_update_ticks = 0;
+    s_gui_fail_period_ms = 0;
+    s_gui_fail_remaining = 0;
+    s_gui_fail_any_period = false;
+    s_refr_now_calls = 0;
     gui_refresh_scheduler_init(&s_gui_scheduler, test_gui_timer_apply, NULL,
                                250u, GUI_REFRESH_FAST_PERIOD_MS);
     (void)gui_refresh_scheduler_set_base(&s_gui_scheduler, 250u);
@@ -387,6 +411,7 @@ void lv_obj_invalidate(lv_obj_t *obj)
 void lv_refr_now(lv_display_t *disp)
 {
     (void)disp;
+    s_refr_now_calls++;
 }
 
 lv_timer_t *lv_timer_create(lv_timer_cb_t timer_xcb, uint32_t period,
@@ -574,6 +599,10 @@ STUB_PREPARE(keyboard_gui_prepare_led_pattern_settings)
 STUB_PREPARE(keyboard_gui_post_led_pattern_settings)
 STUB_INPUT(keyboard_gui_led_pattern_settings_handle_input)
 STUB_ACTION(keyboard_gui_led_pattern_settings_action)
+/* BT passkey and Snake production actions are stubbed here. Host tests
+ * exercise only the menu-level accepted/rejected return contract; production
+ * return paths are guarded by source inspection in tests/check_static.py, not
+ * by runtime host execution of those production modules. */
 STUB_PREPARE(keyboard_gui_prepare_bt_pair_kb)
 STUB_PREPARE(keyboard_gui_post_bt_pair_kb)
 STUB_INPUT(keyboard_gui_bt_pair_kb_handle_input)
@@ -1025,9 +1054,18 @@ static void test_gui_cadence_renders_fade_frames_and_restores_base(void)
           GUI_REFRESH_FAST_PERIOD_MS);
     CHECK(s_gui_timer_period_ms == GUI_REFRESH_FAST_PERIOD_MS);
     CHECK(s_gui_timer_next_ms == GUI_REFRESH_FAST_PERIOD_MS);
+    /* Trigger only invalidates; no blocking lv_refr_now flush. The first
+     * full-opacity border is rendered by the first 25 ms GUI refresh. */
+    CHECK(s_refr_now_calls == 0u);
 
     size_t fade_frames = 0;
     size_t visible_updates = 0;
+    test_gui_run_until(25u, &fade_frames, &visible_updates);
+    CHECK(visible_updates == 1u);
+    CHECK(fade_frames == 0u);
+    CHECK(menu_enter_feedback_is_active());
+    CHECK(test_overlay()->border_opa == LV_OPA_COVER);
+    CHECK(s_refr_now_calls == 0u);
     test_gui_run_until(200u, &fade_frames, &visible_updates);
     CHECK(fade_frames >= 3u);
     CHECK(visible_updates >= 4u);
@@ -1206,6 +1244,139 @@ static void test_gui_cadence_rapid_retrigger(void)
     menu_item_destroy(parent);
 }
 
+static void test_gui_cadence_apply_failures_rollback(void)
+{
+    /* Fast-start failure: rollback restores hardware and scheduler to base. */
+    lv_test_reset();
+    CHECK(gui_refresh_scheduler_base_period(&s_gui_scheduler) == 250u);
+    CHECK(gui_refresh_scheduler_applied_period(&s_gui_scheduler) == 250u);
+    CHECK(s_gui_timer_period_ms == 250u);
+    test_gui_inject_apply_failure(false, GUI_REFRESH_FAST_PERIOD_MS, 1);
+    CHECK(gui_refresh_scheduler_begin_fast(&s_gui_scheduler) != ESP_OK);
+    CHECK(s_gui_timer_period_ms == 250u);
+    CHECK(gui_refresh_scheduler_base_period(&s_gui_scheduler) == 250u);
+    CHECK(!gui_refresh_scheduler_fast_active(&s_gui_scheduler));
+    CHECK(gui_refresh_scheduler_applied_period(&s_gui_scheduler) == 250u);
+    CHECK(s_gui_timer_next_ms == 250u);
+
+    /* Menu Enter with a failed fast-start runs the action but shows no pulse
+     * and leaves the base timer intact. */
+    struct menu_item *parent = setup_custom_leaf(NULL);
+    s_custom_action_calls = 0;
+    test_gui_inject_apply_failure(false, GUI_REFRESH_FAST_PERIOD_MS, 1);
+    CHECK(menu_state_process_event(INPUT_EVENT_ENTER, 0));
+    CHECK(s_custom_action_calls == 1);
+    CHECK(!menu_enter_feedback_is_active());
+    CHECK(test_overlay_count() == 0u);
+    CHECK(test_timer_count() == 0u);
+    CHECK(s_gui_timer_period_ms == 250u);
+    CHECK(gui_refresh_scheduler_base_period(&s_gui_scheduler) == 250u);
+    CHECK(!gui_refresh_scheduler_fast_active(&s_gui_scheduler));
+    CHECK(gui_refresh_scheduler_applied_period(&s_gui_scheduler) == 250u);
+    menu_item_destroy(parent);
+
+    /* Base-restore failure on pulse end rolls back to the working fast
+     * period and reports the error; a later retry restores base. */
+    parent = setup_custom_leaf(NULL);
+    CHECK(gui_refresh_scheduler_begin_fast(&s_gui_scheduler) == ESP_OK);
+    CHECK(s_gui_timer_period_ms == GUI_REFRESH_FAST_PERIOD_MS);
+    CHECK(gui_refresh_scheduler_fast_active(&s_gui_scheduler));
+    CHECK(gui_refresh_scheduler_applied_period(&s_gui_scheduler) ==
+          GUI_REFRESH_FAST_PERIOD_MS);
+    test_gui_inject_apply_failure(false, 250u, 1);
+    CHECK(gui_refresh_scheduler_end_fast(&s_gui_scheduler) != ESP_OK);
+    CHECK(s_gui_timer_period_ms == GUI_REFRESH_FAST_PERIOD_MS);
+    CHECK(gui_refresh_scheduler_fast_active(&s_gui_scheduler));
+    CHECK(gui_refresh_scheduler_base_period(&s_gui_scheduler) == 250u);
+    CHECK(gui_refresh_scheduler_applied_period(&s_gui_scheduler) ==
+          GUI_REFRESH_FAST_PERIOD_MS);
+    CHECK(gui_refresh_scheduler_end_fast(&s_gui_scheduler) == ESP_OK);
+    CHECK(s_gui_timer_period_ms == 250u);
+    CHECK(!gui_refresh_scheduler_fast_active(&s_gui_scheduler));
+    CHECK(gui_refresh_scheduler_applied_period(&s_gui_scheduler) == 250u);
+    menu_item_destroy(parent);
+
+    /* Cancel path with base-restore failure keeps scheduler/hardware on fast
+     * cadence and hides the overlay; a later end_fast retry recovers base. */
+    parent = setup_custom_leaf(NULL);
+    CHECK(menu_state_process_event(INPUT_EVENT_ENTER, 0));
+    CHECK(menu_enter_feedback_is_active());
+    CHECK(s_gui_timer_period_ms == GUI_REFRESH_FAST_PERIOD_MS);
+    test_gui_inject_apply_failure(false, 250u, 1);
+    menu_enter_feedback_cancel();
+    CHECK(!menu_enter_feedback_is_active());
+    CHECK(test_overlay_hidden());
+    CHECK(s_gui_timer_period_ms == GUI_REFRESH_FAST_PERIOD_MS);
+    CHECK(gui_refresh_scheduler_fast_active(&s_gui_scheduler));
+    CHECK(gui_refresh_scheduler_applied_period(&s_gui_scheduler) ==
+          GUI_REFRESH_FAST_PERIOD_MS);
+    CHECK(gui_refresh_scheduler_end_fast(&s_gui_scheduler) == ESP_OK);
+    CHECK(s_gui_timer_period_ms == 250u);
+    menu_item_destroy(parent);
+
+    /* A rejected rapid retrigger restores the previous fast cadence via
+     * rollback and then ends it back to base because the new pulse aborts. */
+    parent = setup_custom_leaf(NULL);
+    CHECK(menu_state_process_event(INPUT_EVENT_ENTER, 0));
+    CHECK(menu_enter_feedback_is_active());
+    CHECK(s_gui_timer_period_ms == GUI_REFRESH_FAST_PERIOD_MS);
+    test_gui_inject_apply_failure(false, GUI_REFRESH_FAST_PERIOD_MS, 1);
+    s_custom_action_calls = 0;
+    CHECK(menu_state_process_event(INPUT_EVENT_ENTER, 0));
+    CHECK(s_custom_action_calls == 1);
+    CHECK(!menu_enter_feedback_is_active());
+    CHECK(test_overlay_hidden());
+    CHECK(s_gui_timer_period_ms == 250u);
+    CHECK(!gui_refresh_scheduler_fast_active(&s_gui_scheduler));
+    CHECK(gui_refresh_scheduler_base_period(&s_gui_scheduler) == 250u);
+    CHECK(gui_refresh_scheduler_applied_period(&s_gui_scheduler) == 250u);
+    menu_item_destroy(parent);
+
+    /* Base-rate change failure restores old base and hardware period. */
+    parent = setup_custom_leaf(NULL);
+    test_gui_inject_apply_failure(false, 100u, 1);
+    CHECK(gui_refresh_scheduler_set_base(&s_gui_scheduler, 100u) != ESP_OK);
+    CHECK(s_gui_timer_period_ms == 250u);
+    CHECK(gui_refresh_scheduler_base_period(&s_gui_scheduler) == 250u);
+    CHECK(!gui_refresh_scheduler_fast_active(&s_gui_scheduler));
+    CHECK(gui_refresh_scheduler_applied_period(&s_gui_scheduler) == 250u);
+
+    /* Base-rate change failure during an active pulse restores old base and
+     * leaves fast cadence running at its previously applied period. */
+    CHECK(gui_refresh_scheduler_begin_fast(&s_gui_scheduler) == ESP_OK);
+    CHECK(s_gui_timer_period_ms == GUI_REFRESH_FAST_PERIOD_MS);
+    test_gui_inject_apply_failure(false, GUI_REFRESH_FAST_PERIOD_MS, 1);
+    CHECK(gui_refresh_scheduler_set_base(&s_gui_scheduler, 100u) != ESP_OK);
+    CHECK(s_gui_timer_period_ms == GUI_REFRESH_FAST_PERIOD_MS);
+    CHECK(gui_refresh_scheduler_base_period(&s_gui_scheduler) == 250u);
+    CHECK(gui_refresh_scheduler_fast_active(&s_gui_scheduler));
+    CHECK(gui_refresh_scheduler_applied_period(&s_gui_scheduler) ==
+          GUI_REFRESH_FAST_PERIOD_MS);
+    CHECK(gui_refresh_scheduler_end_fast(&s_gui_scheduler) == ESP_OK);
+    CHECK(s_gui_timer_period_ms == 250u);
+
+    /* Suspend failure restores the previous running base period. */
+    test_gui_inject_apply_failure(false, 0u, 1);
+    CHECK(gui_refresh_scheduler_set_base(&s_gui_scheduler, 0u) != ESP_OK);
+    CHECK(s_gui_timer_period_ms == 250u);
+    CHECK(gui_refresh_scheduler_base_period(&s_gui_scheduler) == 250u);
+    CHECK(gui_refresh_scheduler_applied_period(&s_gui_scheduler) == 250u);
+    menu_item_destroy(parent);
+
+    /* If rollback itself fails, do not claim any applied period or active
+     * fast state while hardware is stopped. */
+    lv_test_reset();
+    test_gui_inject_apply_failure(true, 0u, 2);
+    CHECK(gui_refresh_scheduler_begin_fast(&s_gui_scheduler) != ESP_OK);
+    CHECK(s_gui_timer_period_ms == 0u);
+    CHECK(!gui_refresh_scheduler_fast_active(&s_gui_scheduler));
+    CHECK(gui_refresh_scheduler_base_period(&s_gui_scheduler) == 250u);
+    CHECK(gui_refresh_scheduler_applied_period(&s_gui_scheduler) == 0u);
+    CHECK(gui_refresh_scheduler_set_base(&s_gui_scheduler, 250u) == ESP_OK);
+    CHECK(s_gui_timer_period_ms == 250u);
+    CHECK(gui_refresh_scheduler_applied_period(&s_gui_scheduler) == 250u);
+}
+
 int main(void)
 {
     test_accepted_leaf_action_triggers_once();
@@ -1218,6 +1389,7 @@ int main(void)
     test_gui_cadence_renders_fade_frames_and_restores_base();
     test_gui_cadence_cancel_suspend_and_rate_change();
     test_gui_cadence_rapid_retrigger();
+    test_gui_cadence_apply_failures_rollback();
 
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);

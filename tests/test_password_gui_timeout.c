@@ -2685,6 +2685,103 @@ static void test_enter_feedback_password_acceptance(void)
     CHECK(!press_menu_enter()); /* empty select list suppressed */
 }
 
+static void run_input_or_picker_to_result(bool picker, pm_output_state_t result)
+{
+    reset_pm_stubs();
+    const char *names[] = {"alpha"};
+    set_list_entries(names, 1);
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    if (picker) {
+        keyboard_gui_passwords_open_picker();
+        CHECK(current_menu_is("Input Password"));
+    } else {
+        goto_password_screen("Input Password");
+    }
+    menu_enter_feedback_cancel();
+    struct menu_item *item = current_pw_item();
+    CHECK(press_menu_enter()); /* select alpha -> local prompt */
+    CHECK(test_visible_text_contains("Local password"));
+    menu_enter_feedback_cancel();
+    type_string(item->user_ctx, "aaaaaaaa");
+    s_output_state = PM_OUTPUT_TYPING;
+    CHECK(press_menu_enter()); /* unlock + start typing */
+    CHECK(keyboard_gui_passwords_is_typing());
+    menu_enter_feedback_cancel();
+    s_output_state = result;
+    keyboard_gui_passwords_poll();
+    CHECK(!keyboard_gui_passwords_is_typing());
+}
+
+static void test_enter_feedback_password_reload_failures(void)
+{
+    /* Input DONE/FAILED reload failures reject Enter and preserve the error. */
+    run_input_or_picker_to_result(false, PM_OUTPUT_SUCCESS);
+    s_count_status = PM_ERR_STORAGE;
+    CHECK(!press_menu_enter());
+    CHECK(!menu_enter_feedback_is_active());
+    CHECK(test_visible_text_contains("Storage error"));
+
+    run_input_or_picker_to_result(false, PM_OUTPUT_FAILED);
+    s_count_status = PM_ERR_STORAGE;
+    CHECK(!press_menu_enter());
+    CHECK(!menu_enter_feedback_is_active());
+    CHECK(test_visible_text_contains("Storage error"));
+
+    /* Picker DONE/FAILED reload failures likewise reject Enter. */
+    run_input_or_picker_to_result(true, PM_OUTPUT_SUCCESS);
+    s_count_status = PM_ERR_STORAGE;
+    CHECK(!press_menu_enter());
+    CHECK(!menu_enter_feedback_is_active());
+    CHECK(test_visible_text_contains("Storage error"));
+
+    run_input_or_picker_to_result(true, PM_OUTPUT_FAILED);
+    s_count_status = PM_ERR_STORAGE;
+    CHECK(!press_menu_enter());
+    CHECK(!menu_enter_feedback_is_active());
+    CHECK(test_visible_text_contains("Storage error"));
+
+    /* Delete success followed by reload failure preserves the storage error
+     * and suppresses the success border. */
+    reset_pm_stubs();
+    const char *names[] = {"alpha"};
+    set_list_entries(names, 1);
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Delete Password");
+    menu_enter_feedback_cancel();
+    struct menu_item *item = current_pw_item();
+    CHECK(press_menu_enter()); /* select -> confirm */
+    menu_enter_feedback_cancel();
+    CHECK(press_menu_enter()); /* confirm -> auth prompt */
+    menu_enter_feedback_cancel();
+    type_string(item->user_ctx, "aaaaaaaa");
+    s_count_status = PM_ERR_STORAGE;
+    CHECK(!press_menu_enter());
+    CHECK(s_delete_calls == 1);
+    CHECK(!menu_enter_feedback_is_active());
+    CHECK(test_visible_text_contains("Storage error"));
+
+    /* Delete confirm-cancel reload failure likewise suppresses feedback. */
+    reset_pm_stubs();
+    set_list_entries(names, 1);
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Delete Password");
+    menu_enter_feedback_cancel();
+    item = current_pw_item();
+    CHECK(press_menu_enter()); /* select -> confirm */
+    menu_enter_feedback_cancel();
+    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
+    s_count_status = PM_ERR_STORAGE;
+    CHECK(!press_menu_enter());
+    CHECK(!menu_enter_feedback_is_active());
+    CHECK(test_visible_text_contains("Storage error"));
+}
+
 int main(void)
 {
     test_add_unlock_render_refreshes_after_slow_action();
@@ -2702,6 +2799,7 @@ int main(void)
     test_shared_visit_auth_across_submenus_and_lock();
     test_timeout_exit_locks_and_reenter_prompts();
     test_enter_feedback_password_acceptance();
+    test_enter_feedback_password_reload_failures();
     test_password_gui_lifecycle_repeated_cycles();
     test_password_gui_single_active_context_across_modes();
     test_password_gui_allocation_failure_cleanup();

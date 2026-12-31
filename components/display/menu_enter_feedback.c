@@ -109,6 +109,9 @@ void menu_enter_feedback_trigger(void)
             lv_obj_set_style_border_opa(s_overlay, LV_OPA_COVER, 0);
             lv_obj_add_flag(s_overlay, LV_OBJ_FLAG_HIDDEN);
         }
+        /* If a previous pulse's fast cadence was restored by rollback, end
+         * it now so a rejected retrigger does not leave fast refresh running. */
+        keyboard_gui_end_transient_refresh();
         return;
     }
 
@@ -125,12 +128,10 @@ void menu_enter_feedback_trigger(void)
     lv_timer_reset(s_timer);
     lv_timer_resume(s_timer);
     lv_obj_invalidate(s_overlay);
-    lv_refr_now(NULL);
 }
 
 void menu_enter_feedback_cancel(void)
 {
-    bool was_active = s_active;
     s_active = false;
     if (s_timer) {
         lv_timer_pause(s_timer);
@@ -139,9 +140,7 @@ void menu_enter_feedback_cancel(void)
         lv_obj_set_style_border_opa(s_overlay, LV_OPA_COVER, 0);
         lv_obj_add_flag(s_overlay, LV_OBJ_FLAG_HIDDEN);
     }
-    if (was_active) {
-        keyboard_gui_end_transient_refresh();
-    }
+    keyboard_gui_end_transient_refresh();
 }
 
 bool menu_enter_feedback_is_active(void)

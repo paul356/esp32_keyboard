@@ -391,7 +391,11 @@ void keyboard_gui_end_transient_refresh(void)
     if (!s_gui_initialized || s_update_timer == NULL) {
         return;
     }
-    (void)gui_refresh_scheduler_end_fast(&s_refresh_scheduler);
+    esp_err_t ret = gui_refresh_scheduler_end_fast(&s_refresh_scheduler);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to restore LVGL base update cadence: %s",
+                 esp_err_to_name(ret));
+    }
 }
 
 esp_err_t keyboard_gui_set_update_rate(uint32_t period_ms)
@@ -409,6 +413,7 @@ esp_err_t keyboard_gui_set_update_rate(uint32_t period_ms)
     uint32_t old_period_ms = s_current_update_period_ms;
     esp_err_t ret = gui_refresh_scheduler_set_base(&s_refresh_scheduler, period_ms);
     if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to apply LVGL update rate: %s", esp_err_to_name(ret));
         return ret;
     }
 

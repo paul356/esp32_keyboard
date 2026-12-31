@@ -205,9 +205,9 @@ typedef struct {
 
 static void password_gui_render(password_gui_t *gui);
 static bool password_gui_load_list(password_gui_t *gui);
-static void password_gui_load_picker(password_gui_t *gui);
-static void password_gui_load_select(password_gui_t *gui);
-static void password_gui_delete_cancel(password_gui_t *gui);
+static bool password_gui_load_picker(password_gui_t *gui);
+static bool password_gui_load_select(password_gui_t *gui);
+static bool password_gui_delete_cancel(password_gui_t *gui);
 static bool password_gui_commit_add(password_gui_t *gui);
 static bool password_gui_perform_delete(password_gui_t *gui);
 static void password_gui_cancel_auth(password_gui_t *gui);
@@ -1554,14 +1554,14 @@ static void password_gui_cancel_auth(password_gui_t *gui)
         if (gui->state == INPUT_STATE_LOCAL) {
             pm_secure_zero(gui->name, sizeof(gui->name));
             gui->name_len = 0;
-            password_gui_load_select(gui);
+            (void)password_gui_load_select(gui);
         }
         break;
     case PW_GUI_PICKER:
         if (gui->state == PICKER_STATE_LOCAL) {
             pm_secure_zero(gui->name, sizeof(gui->name));
             gui->name_len = 0;
-            password_gui_load_picker(gui);
+            (void)password_gui_load_picker(gui);
         }
         break;
     default:
@@ -1707,9 +1707,9 @@ static esp_err_t password_gui_prepare(struct menu_item *self, password_gui_mode_
     if (mode == PW_GUI_LIST) {
         password_gui_load_list(gui);
     } else if (mode == PW_GUI_PICKER) {
-        password_gui_load_picker(gui);
+        (void)password_gui_load_picker(gui);
     } else if (mode == PW_GUI_INPUT || mode == PW_GUI_DELETE) {
-        password_gui_load_select(gui);
+        (void)password_gui_load_select(gui);
     }
     password_gui_set_hidden(gui->container, false);
     password_gui_render_timed(gui, "prepare");
@@ -2046,7 +2046,7 @@ bool keyboard_gui_passwords_handle_input(void *user_ctx, input_event_e input_eve
             return true;
         case DELETE_STATE_CONFIRM: {
             if (input_event == INPUT_EVENT_BACKSPACE) {
-                password_gui_delete_cancel(gui);
+                (void)password_gui_delete_cancel(gui);
                 password_gui_render(gui);
                 return true;
             }
@@ -2080,13 +2080,13 @@ bool keyboard_gui_passwords_handle_input(void *user_ctx, input_event_e input_eve
     }
 }
 
-static void password_gui_delete_cancel(password_gui_t *gui)
+static bool password_gui_delete_cancel(password_gui_t *gui)
 {
     pm_secure_zero(gui->name, sizeof(gui->name));
     gui->name_len = 0;
     gui->delete_confirm_cancel = false;
     gui->status[0] = '\0';
-    password_gui_load_select(gui);
+    return password_gui_load_select(gui);
 }
 
 static bool password_gui_prepare_name(password_gui_t *gui, bool check_exists,
@@ -2449,7 +2449,7 @@ static bool password_gui_load_list(password_gui_t *gui)
     return ok;
 }
 
-static void password_gui_load_select(password_gui_t *gui)
+static bool password_gui_load_select(password_gui_t *gui)
 {
     if (gui->mode == PW_GUI_DELETE) {
         gui->state = DELETE_STATE_SELECT;
@@ -2458,19 +2458,21 @@ static void password_gui_load_select(password_gui_t *gui)
     }
     pm_picker_init(&gui->picker, 0, PW_LIST_VISIBLE_ITEMS);
     if (!password_gui_load_entries_timed(gui)) {
-        return;
+        return false;
     }
     pm_picker_init(&gui->picker, gui->entry_count, PW_LIST_VISIBLE_ITEMS);
+    return true;
 }
 
-static void password_gui_load_picker(password_gui_t *gui)
+static bool password_gui_load_picker(password_gui_t *gui)
 {
     gui->state = PICKER_STATE_LIST;
     pm_picker_init(&gui->picker, 0, PW_LIST_VISIBLE_ITEMS);
     if (!password_gui_load_entries_timed(gui)) {
-        return;
+        return false;
     }
     pm_picker_init(&gui->picker, gui->entry_count, PW_LIST_VISIBLE_ITEMS);
+    return true;
 }
 
 static bool password_gui_action_list(password_gui_t *gui)
@@ -2625,8 +2627,7 @@ static bool password_gui_action_input(password_gui_t *gui)
     case INPUT_STATE_FAILED:
     case INPUT_STATE_DONE:
         password_gui_reset_flow(gui);
-        password_gui_load_select(gui);
-        return true;
+        return password_gui_load_select(gui);
 
     default:
         return false;
@@ -2700,8 +2701,7 @@ static bool password_gui_action_picker(password_gui_t *gui)
     case PICKER_STATE_DONE:
     case PICKER_STATE_FAILED:
         password_gui_reset_flow(gui);
-        password_gui_load_picker(gui);
-        return true;
+        return password_gui_load_picker(gui);
 
     default:
         return false;
@@ -2728,8 +2728,8 @@ static bool password_gui_perform_delete(password_gui_t *gui)
         pm_secure_zero(gui->name, sizeof(gui->name));
         gui->name_len = 0;
         gui->delete_confirm_cancel = false;
-        password_gui_load_select(gui);
-        if (gui->list_loaded) {
+        bool reload_ok = password_gui_load_select(gui);
+        if (reload_ok && gui->list_loaded) {
             if (deleted[0] != '\0') {
                 snprintf(gui->status, sizeof(gui->status), "Deleted %s", deleted);
             } else {
@@ -2737,7 +2737,7 @@ static bool password_gui_perform_delete(password_gui_t *gui)
             }
         }
         pm_secure_zero(deleted, sizeof(deleted));
-        return true;
+        return reload_ok;
     }
     if (st == PM_ERR_NOT_UNLOCKED || st == PM_ERR_LOCKED) {
         password_gui_set_error(gui, st);
@@ -2751,7 +2751,7 @@ static bool password_gui_perform_delete(password_gui_t *gui)
         pm_secure_zero(gui->name, sizeof(gui->name));
         gui->name_len = 0;
         gui->delete_confirm_cancel = false;
-        password_gui_load_select(gui);
+        (void)password_gui_load_select(gui);
         if (gui->list_loaded) {
             snprintf(gui->status, sizeof(gui->status), "%s", err);
         }
@@ -2802,8 +2802,7 @@ static bool password_gui_action_delete(password_gui_t *gui)
 
     case DELETE_STATE_CONFIRM:
         if (gui->delete_confirm_cancel) {
-            password_gui_delete_cancel(gui);
-            return true;
+            return password_gui_delete_cancel(gui);
         }
         if (password_manager_is_unlocked()) {
             return password_gui_perform_delete(gui);
