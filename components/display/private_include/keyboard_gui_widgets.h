@@ -353,7 +353,6 @@ esp_err_t keyboard_gui_post_about(struct menu_item *self);
  * @brief Prepare/Post functions for the secure password manager screens
  */
 esp_err_t keyboard_gui_prepare_passwords_add(struct menu_item *self);
-esp_err_t keyboard_gui_prepare_passwords_list(struct menu_item *self);
 esp_err_t keyboard_gui_prepare_passwords_input(struct menu_item *self);
 esp_err_t keyboard_gui_prepare_passwords_delete(struct menu_item *self);
 esp_err_t keyboard_gui_passwords_prepare_picker(struct menu_item *self);

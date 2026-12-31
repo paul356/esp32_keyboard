@@ -2333,12 +2333,12 @@ def check_menu_enter_feedback_invariants(root, errors):
                          pw_action):
             errors.append(
                 "keyboard_gui_passwords.c: rejected/no-op password Enter must return non-OK")
-        for mode in ("add", "list", "input", "picker", "delete"):
+        for mode in ("add", "input", "picker", "delete"):
             if not re.search(r"handled\s*=\s*password_gui_action_" + mode +
                              r"\s*\(\s*gui\s*\)", pw_action):
                 errors.append(
                     f"keyboard_gui_passwords.c: {mode} action must report handled result")
-    for func in ("add", "list", "input", "picker", "delete", "form"):
+    for func in ("add", "input", "picker", "delete", "form"):
         if not re.search(r"static\s+bool\s+password_gui_action_" + func +
                          r"\s*\(\s*password_gui_t\s*\*gui\s*\)", pw):
             errors.append(
@@ -2988,7 +2988,6 @@ def check_menu_timeout_invariants(root, errors):
 _PASSWORD_ICON_ITEMS = (
     ("Passwords", "password_icon"),
     ("Add Password", "password_add_icon"),
-    ("List Passwords", "password_list_icon"),
     ("Input Password", "password_input_icon"),
     ("Delete Password", "password_delete_icon"),
 )
@@ -3018,7 +3017,6 @@ _EXPECTED_ICON_FORMATS = {
     "password_delete_icon.c": ("LV_COLOR_FORMAT_RGB565A8", 76, 76, 5776 * 3),
     "password_icon.c": ("LV_COLOR_FORMAT_RGB565A8", 76, 76, 5776 * 3),
     "password_input_icon.c": ("LV_COLOR_FORMAT_RGB565A8", 76, 76, 5776 * 3),
-    "password_list_icon.c": ("LV_COLOR_FORMAT_RGB565A8", 76, 76, 5776 * 3),
     "plug_on.c": ("LV_COLOR_FORMAT_A8", 45, 45, 2025),
     "snake_icon.c": ("LV_COLOR_FORMAT_RGB565", 76, 76, 5776 * 2),
     "switch_icon.c": ("LV_COLOR_FORMAT_RGB565A8", 76, 76, 5776 * 3),
@@ -3182,6 +3180,135 @@ def check_board_flash_and_partition_invariants(root, errors):
             )
 
 
+def check_password_menu_cleanup_invariants(root, errors):
+    display_dir = root / "components" / "display"
+    icons_dir = display_dir / "icons"
+    menu_path = display_dir / "menu_state_machine.c"
+    gui_path = display_dir / "keyboard_gui_passwords.c"
+    cmake_path = display_dir / "CMakeLists.txt"
+    generator_path = root / "tools" / "generate_password_icons.py"
+    for label, path in (
+        ("menu_state_machine.c", menu_path),
+        ("keyboard_gui_passwords.c", gui_path),
+        ("CMakeLists.txt", cmake_path),
+        ("generate_password_icons.py", generator_path),
+    ):
+        if not path.is_file():
+            errors.append(f"password menu cleanup: missing {label}")
+            return
+
+    if (icons_dir / "password_list_icon.c").exists():
+        errors.append(
+            "components/display/icons/password_list_icon.c: unused List Passwords icon must be removed"
+        )
+    if "password_list_icon" in cmake_path.read_text(encoding="utf-8"):
+        errors.append("CMakeLists.txt: removed password_list_icon.c source remains")
+
+    forbidden_tokens = (
+        "PW_GUI_LIST",
+        "keyboard_gui_prepare_passwords_list",
+        "password_list_icon",
+        "List Passwords",
+    )
+    scan_paths = []
+    for suffix in ("*.c", "*.h"):
+        scan_paths.extend(sorted(display_dir.rglob(suffix)))
+    scan_paths.append(generator_path)
+    scan_paths.extend(sorted((root / "tests").glob("*.c")))
+    for path in scan_paths:
+        code = path.read_text(encoding="utf-8")
+        for token in forbidden_tokens:
+            if token in code:
+                errors.append(
+                    f"{path.relative_to(root)}: removed List Passwords token {token!r} remains"
+                )
+    for name in ("README.md", "README_CN.md"):
+        doc_path = root / name
+        if doc_path.is_file():
+            text = doc_path.read_text(encoding="utf-8")
+            for token in ("List Passwords", "密码列表"):
+                if token in text:
+                    errors.append(f"{name}: removed List Passwords entry {token!r} remains")
+
+    menu_raw = menu_path.read_text(encoding="utf-8")
+    creates = dict(
+        re.findall(
+            r'struct\s+menu_item\s*\*\s*(\w+)\s*=\s*menu_item_create\s*\(\s*"([^"]+)"',
+            menu_raw,
+        )
+    )
+    added = re.findall(
+        r"\bmenu_item_add_child\s*\(\s*passwords_menu\s*,\s*(\w+)\s*\)", menu_raw
+    )
+    submenu_items = [creates.get(variable) for variable in added]
+    if submenu_items != ["Add Password", "Input Password", "Delete Password"]:
+        errors.append(
+            "menu_state_machine.c: Passwords submenu must contain exactly "
+            "Add Password, Input Password, Delete Password in order "
+            f"(found {submenu_items})"
+        )
+
+    gui = strip_c(gui_path.read_text(encoding="utf-8"))
+    render_body = _c_function_body(gui, "password_gui_render")
+    if render_body is None:
+        errors.append("keyboard_gui_passwords.c: missing password_gui_render")
+    else:
+        for mode in ("PW_GUI_INPUT", "PW_GUI_PICKER", "PW_GUI_DELETE"):
+            if f"case {mode}:" not in render_body:
+                errors.append(
+                    f"keyboard_gui_passwords.c: password_gui_render must keep {mode}"
+                )
+        if render_body.count("password_gui_render_list(gui)") != 3:
+            errors.append(
+                "keyboard_gui_passwords.c: Input/Picker/Delete list screens must all "
+                "use the shared password_gui_render_list"
+            )
+    for func_name in (
+        "password_gui_load_select",
+        "password_gui_load_picker",
+        "password_gui_render_list",
+        "password_gui_action_input",
+        "password_gui_action_delete",
+        "password_gui_action_picker",
+    ):
+        if _c_function_body(gui, func_name) is None:
+            errors.append(f"keyboard_gui_passwords.c: missing shared helper {func_name}")
+    load_select_body = _c_function_body(gui, "password_gui_load_select") or ""
+    load_picker_body = _c_function_body(gui, "password_gui_load_picker") or ""
+    if "password_gui_load_entries_timed" not in load_select_body:
+        errors.append(
+            "keyboard_gui_passwords.c: Input/Delete list loading must use the shared "
+            "password_gui_load_entries_timed"
+        )
+    if "password_gui_load_entries_timed" not in load_picker_body:
+        errors.append(
+            "keyboard_gui_passwords.c: Picker list loading must use the shared "
+            "password_gui_load_entries_timed"
+        )
+    for symbol in ("keyboard_gui_prepare_passwords_input",
+                   "keyboard_gui_prepare_passwords_delete",
+                   "keyboard_gui_passwords_prepare_picker"):
+        if symbol not in gui:
+            errors.append(f"keyboard_gui_passwords.c: missing {symbol}")
+
+    generated_icons = {
+        path.name
+        for path in icons_dir.glob("password*.c")
+        if "icon" in path.name
+    }
+    expected_generated = {
+        "password_icon.c",
+        "password_add_icon.c",
+        "password_input_icon.c",
+        "password_delete_icon.c",
+    }
+    if generated_icons != expected_generated:
+        errors.append(
+            "components/display/icons: generated Password icon set must be exactly "
+            f"the four remaining icons (found {sorted(generated_icons)})"
+        )
+
+
 def check_password_icon_invariants(root, errors):
     display_dir = root / "components" / "display"
     icons_dir = display_dir / "icons"
@@ -3309,7 +3436,7 @@ def check_password_icon_invariants(root, errors):
     if generator_module is not None:
         if tuple(getattr(generator_module, "ICONS", ())) != expected_icons:
             errors.append(
-                "generate_password_icons.py: ICONS must match the five Password menu entries"
+                "generate_password_icons.py: ICONS must match the four Password menu entries"
             )
         for attribute, expected in (
             ("IMAGE_W", 76),
@@ -3339,12 +3466,12 @@ def check_password_icon_invariants(root, errors):
         if set(glyphs) != set(symbols):
             errors.append(
                 "generate_password_icons.py: GLYPH_SVGS must define exactly "
-                "the five Password icons"
+                "the four Password icons"
             )
         expected_tiles = {symbol: "#1E3247" for symbol in symbols}
         if getattr(generator_module, "TILE_COLORS", {}) != expected_tiles:
             errors.append(
-                "generate_password_icons.py: all five TILE_COLORS must share one "
+                "generate_password_icons.py: all four TILE_COLORS must share one "
                 "unified neutral #1E3247 tile"
             )
         allowed_fill_colors = {"#F5F0E5", "#D8D0BF", "#F2BE4A", "#C98A26"}
@@ -3355,7 +3482,6 @@ def check_password_icon_invariants(root, errors):
                 "gold_shade": "#C98A26",
                 "badge": "#F5F0E5",
             },
-            "password_list_icon": {"page": "#F5F0E5", "accent": "#F2BE4A"},
             "password_input_icon": {
                 "body": "#F5F0E5",
                 "accent": "#F2BE4A",
@@ -3385,7 +3511,7 @@ def check_password_icon_invariants(root, errors):
         if set(tile_svgs) != set(symbols):
             errors.append(
                 "generate_password_icons.py: TILE_SVGS must define exactly "
-                "the five Password icons"
+                "the four Password icons"
             )
         for symbol in symbols:
             tile_body = tile_svgs.get(symbol, "")
@@ -3774,10 +3900,6 @@ def check_password_icon_invariants(root, errors):
                 ("golden key", gold_pred, 150),
                 ("warm-white plus badge", warm_pred, 200),
             ),
-            "password_list_icon": (
-                ("warm-white list page", warm_pred, 500),
-                ("gold list header/bullets", gold_pred, 200),
-            ),
             "password_input_icon": (
                 ("warm-white keyboard body", warm_pred, 600),
                 ("gold keyboard accent", gold_pred, 120),
@@ -3840,14 +3962,6 @@ def check_password_icon_invariants(root, errors):
                 (28, 35, "gold"),
                 (45, 25, "gold_shade"),
             ),
-            "password_list_icon": (
-                (43, 17, "gold"),
-                (27, 44, "gold"),
-                (43, 48, "warm"),
-                (52, 28, "warm"),
-                (42, 44, "outline"),
-                (42, 55, "outline"),
-            ),
             "password_input_icon": (
                 (38, 20, "warm"),
                 (23, 21, "warm"),
@@ -3888,7 +4002,7 @@ def check_password_icon_invariants(root, errors):
                     f"({probe_x}, {probe_y}): RGB ({red}, {green}, {blue})"
                 )
 
-        # All five icons must share one flat matte midnight-navy tile: the same
+        # All four icons must share one flat matte midnight-navy tile: the same
         # exact RGB565 value at multiple glyph-free tile samples.
         sample_points = [(15, 3), (30, 3), (38, 3), (50, 3), (60, 3), (3, 38), (72, 38)]
         for sample_x, sample_y in sample_points:
@@ -4162,6 +4276,7 @@ def main():
     check_ble_power_and_fsm_invariants(root, errors)
     check_menu_timeout_invariants(root, errors)
     check_menu_enter_feedback_invariants(root, errors)
+    check_password_menu_cleanup_invariants(root, errors)
     check_password_icon_invariants(root, errors)
     check_board_flash_and_partition_invariants(root, errors)
 

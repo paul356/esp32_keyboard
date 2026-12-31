@@ -1,24 +1,26 @@
 # Display icon storage
 
 The display icons are LVGL 9 image descriptors backed by const C arrays. The
-five Password menu icons are original project unified neutral-palette
+four Password menu icons are original project unified neutral-palette
 rounded-tile pictograms (issue #83 redesign, GPL-3.0-or-later); the remaining
 icons are the existing project assets. This note records the storage audit,
 style and conversion rules.
 
 Issue #76 compressed the monochrome display icons to A8 masks and temporarily
-replaced the five Password menu icons with A8 masks to fit the then-current
+replaced the Password menu icons with A8 masks to fit the then-current
 0x1f0000 (2 MB) application partition; the inventory and conversion notes
 below record those changes. Issue #77 enabled 8 MB flash and expanded both OTA
 app slots to 0x3f0000. Issue #79 used that headroom to restore full-color
-RGB565A8 rendering for the five Password menu icons only, keeping the issue
+RGB565A8 rendering for the Password menu icons only, keeping the issue
 #76 A8 compressions for `bluetooth_target`, `bluetooth_on` and `plug_on` and
-keeping every other icon unchanged. Issue #81 restyled only the five Password
+keeping every other icon unchanged. Issue #81 restyled only the Password
 icons as per-icon colored palette-block rounded-tile pictograms; issue #83
 supersedes the #81 Variant B design with a unified neutral restrained dark
 tile, warm-white/cream glyphs and one gold accent (including a key + circular
-plus badge for Add Password). The dimensions, RGB565A8 format and 17328-byte
-size of all five icons are unchanged.
+plus badge for Add Password). Issue #89 removed the separate List Passwords
+menu entry and its `password_list_icon.c` asset, leaving four Password icons.
+The dimensions, RGB565A8 format and 17328-byte size of the four remaining
+Password icons are unchanged.
 
 ## Supported formats
 
@@ -55,20 +57,21 @@ transparent (the unfocused default), so full color is preserved. In the
 focused state the existing `image_recolor_opa = LV_OPA_30` applies a 30% white
 highlight over the color plane together with the 0x404040 container and 1 px
 white border. A8 masks keep their white glyph behavior. In addition to the
-five Password icons, the existing `bluetooth_pc_pair_icon`,
+four Password icons, the existing `bluetooth_pc_pair_icon`,
 `keyboard_lock_icon`, `keyboard_logging_icon`, `keyboard_meter_icon`,
 `keyboard_reset_meter_icon`, `led_pattern_icon` and `switch_icon` keep their
 pre-existing RGB565A8 format.
 
 ## Inventory
 
-The current inventory below is issue #83. All icon formats and byte sizes are
-unchanged from issue #79/#80; issue #83 only replaces the pixel content and
-provenance of the five Password icons (still RGB565A8, 76x76, 17328 bytes
-each). Every other file is unchanged from issue #76. `Linked` means the map
-is present in the baseline `esp32_keyboard.elf`; unlinked files are kept
-intact because they are still declared in `menu_icons.h` and are referenced
-by commented-out menu entries.
+The current inventory below reflects issue #83 and issue #89. All icon formats
+and byte sizes are unchanged from issue #79/#80; issue #83 replaced the pixel
+content and provenance of the Password icons (still RGB565A8, 76x76, 17328
+bytes each), and issue #89 removed `password_list_icon.c` along with the List
+Passwords menu entry. Every other file is unchanged from issue #76. `Linked`
+means the map is present in the baseline `esp32_keyboard.elf`; unlinked files
+are kept intact because they are still declared in `menu_icons.h` and are
+referenced by commented-out menu entries.
 
 | File | Symbol | Current format, dims, bytes | Delta vs #76 | Linked / consumer |
 | --- | --- | --- | ---: | --- |
@@ -95,7 +98,6 @@ by commented-out menu entries.
 | `password_delete_icon.c` | `password_delete_icon` | RGB565A8, 76x76, 17328 | **+11552** | Menu Delete Password; custom unified neutral tile, warm-white trash can with gold lid/handle/ribs |
 | `password_icon.c` | `password_icon` | RGB565A8, 76x76, 17328 | **+11552** | Menu Passwords; custom unified neutral tile, golden key |
 | `password_input_icon.c` | `password_input_icon` | RGB565A8, 76x76, 17328 | **+11552** | Menu Input Password; custom unified neutral tile, warm-white keyboard with gold spacebar |
-| `password_list_icon.c` | `password_list_icon` | RGB565A8, 76x76, 17328 | **+11552** | Menu List Passwords; custom unified neutral tile, warm-white checklist with gold header/bullets |
 | `plug_on.c` | `plug_on` | A8, 45x45, 2025 | 0 | Keyboard info power status; white `image_recolor` |
 | `snake_icon.c` | `snake_icon` | RGB565, 76x76, 11552 | 0 | Menu Snake |
 | `switch_icon.c` | `switch_icon` | RGB565A8, 76x76, 17328 | 0 | Menu Toggle Bluetooth/WiFi/LED; toggle screens |
@@ -105,27 +107,30 @@ by commented-out menu entries.
 | `wifi_on.c` | `wifi_on` | RGB565, 45x45, 4050 | 0 | Keyboard info WiFi status |
 | `wifi_setting_icon.c` | `wifi_setting_icon` | RGB565, 76x76, 11552 | 0 | Menu WiFi Settings |
 
-All 32 `.c` icon files: **326,976 -> 384,736 bytes (+57,760 bytes)** compared
-with issue #76 (`+11,552` bytes for each of the five Password icons). Linked
-firmware icon payload: **280,768 -> 338,528 bytes (+57,760 bytes)**; the three
+The current 31 `.c` icon files vs issue #76's 32-file inventory:
+**326,976 -> 367,408 bytes (+40,432 bytes net)**. This net is `+46,208` bytes
+from the four remaining Password icons growing from A8 to RGB565A8
+(`4 × 11,552`) minus the removed A8 `password_list_icon.c` (`5,776` bytes);
+the other 27 files are unchanged. Linked firmware icon payload:
+**280,768 -> 321,200 bytes (+40,432 bytes)**; the three
 unlinked files account for 46,208 unchanged bytes not present in the ELF. All
-five Password icons are linked from the Password menu entries in
+four Password icons are linked from the Password menu entries in
 `menu_state_machine.c`; no text fallback is used.
 
-Firmware application binary after issue #81/#83: **2,088,608 bytes
-(0x1fdea0)** against the expanded `0x3f0000` (4,128,768-byte) `ota_0`/`ota_1`
-slots, with **2,040,160 bytes (0x1f2160, 49%) free**. Issue #77's base binary
-was 2,030,848 bytes (0x1efd00, 2,097,920 bytes free); the restored Password
-icon payload consumes 57,760 bytes of that headroom. Issue #83 changes only
-icon pixel content/provenance, so the linked icon payload size is unchanged.
-The ELF contains all five `password_*_icon` descriptors and their 17328-byte
-`password_*_icon_map` arrays (each `0x43b0` bytes).
+Firmware application binary after issue #89: **2,071,504 bytes (0x1f9bd0)**
+against the expanded `0x3f0000` (4,128,768-byte) `ota_0`/`ota_1` slots, with
+**2,057,264 bytes (0x1f6430, 50%) free**. Issue #77's base binary was
+2,030,848 bytes (0x1efd00,
+2,097,920 bytes free); the restored Password icon payload consumes 40,432
+bytes of that headroom. The ELF contains the four generated
+`password_*_icon` descriptors and their 17328-byte `password_*_icon_map`
+arrays (each `0x43b0` bytes); `password_list_icon` is removed.
 
 ## Password unified neutral-palette icons (issue #83)
 
 The #81 Variant B per-icon colored palette-block tiles are superseded by the
 issue #83 restrained neutral family. `tools/generate_password_icons.py` draws
-the five Password icons as original flat matte SVG layers embedded in the
+the four Password icons as original flat matte SVG layers embedded in the
 generator (project GPL-3.0-or-later):
 
 - **One shared rounded-square tile**: a full 76x76 midnight-navy tile
@@ -133,7 +138,7 @@ generator (project GPL-3.0-or-later):
   transparent rounded corners (matching the rounded-square tile footprint of
   `games_icon`, `info_icon`, `keyboard_icon`, `wifi_icon` and `switch_icon`,
   and the measured `switch_icon` corner profile). The same exact tile color is
-  used by all five icons; there are no per-icon tile hues and no gradient,
+  used by all four icons; there are no per-icon tile hues and no gradient,
   sheen, rim or glossy bevel.
 - **Shared contour and matte palette**: every glyph has a thick dark-navy
   contour (`#0B1622`, 2.5-2.8 px stroke), at most three flat fill tones from
@@ -144,23 +149,20 @@ generator (project GPL-3.0-or-later):
 - **Semantic shapes, one family**: Passwords is a golden key; Add Password is
   a smaller golden key with a small warm-white circular plus badge (dark-navy
   plus) at the lower right so it reads as key + plus rather than a standalone
-  or medical cross; List Passwords is a warm-white checklist with a gold
-  header and bullets; Input Password is a warm-white keyboard with dark keys
+  or medical cross; Input Password is a warm-white keyboard with dark keys
   and a gold spacebar; Delete Password is a warm-white trash can with a gold
   lid, handle and ribs.
 
-| Icon | Tile (all five) | Shape / semantic look | Fill tones (max 3) + contour | Embedded SVG SHA-256 |
+| Icon | Tile (all four) | Shape / semantic look | Fill tones (max 3) + contour | Embedded SVG SHA-256 |
 | --- | --- | --- | --- | --- |
 | `password_icon` | `#1E3247` | golden diagonal key (round bow, shaft, two teeth) | `#F2BE4A`/`#C98A26` gold, `#0B1622` contour | `29e49ffd8ef39dacd5d2544e7b7162497899ebb0df42f96b6c1ca32f1590b8b6` |
 | `password_add_icon` | `#1E3247` | smaller golden key plus small lower-right warm-white circular badge with dark-navy plus | `#F2BE4A`/`#C98A26` gold, `#F5F0E5` badge, `#0B1622` contour | `73a065a3d58ac779ca1fda5b7e6bd2ba63d24ccc364f4215ab4257c8b3abc021` |
-| `password_list_icon` | `#1E3247` | warm-white checklist page with gold header and bullets, dark-navy bars | `#F5F0E5` page, `#F2BE4A` accent, `#0B1622` contour/bars | `fa3f66d421415bc30f4722362b40d1d646d7620b471515901bf91ace4f84f26e` |
 | `password_input_icon` | `#1E3247` | warm-white keyboard with dark-navy keys and gold spacebar | `#F5F0E5` body, `#D8D0BF` base shade, `#F2BE4A` spacebar, `#0B1622` contour/keys | `04d3aa933680c445c0c7ecdee54c3e31ab790d3a5d6431a6ba24a3ccadc0ab85` |
 | `password_delete_icon` | `#1E3247` | warm-white trash can with gold lid, handle and ribs | `#F5F0E5` body, `#F2BE4A` accents, `#0B1622` contour | `c427c1866e90b32f562fbafbb7ddbb1981890f4dc63093e9fca163e8d27b61b7` |
 
-At 72x72 all five remain legible with flat-tile luminance ranges of
-173.7-221.7 levels in the source plane, 50-125 unique colors, 634-1382
-non-tile dark contour pixels, and glyph bounding boxes 40-62 px wide/tall
-inside the shared tile. The Add Password badge warm-white pixels are confined
+At 72x72 all four remain legible (source-plane flat-tile luminance ranges of
+173.65-221.74 levels, 67-125 unique colors, 4188-5331 dark-outline pixels, and
+glyph bounding boxes 40-62 px wide/tall inside the shared tile). The Add Password badge warm-white pixels are confined
 to the lower-right quadrant (`x=42-63`, `y=41-62`, centroid `52.5, 51.5`),
 while its gold key occupies the upper-left (`x=15-50`, `y=21-43`), and its
 glyph mask differs from the plain Passwords key by 83% symmetric-difference
@@ -196,9 +198,8 @@ Rsvg 2.0 and pycairo.
    provenance without external files.
 
 The generator writes the committed build artifacts; IDF builds and host tests
-never run it. The five generated C files are `password_icon.c`,
-`password_add_icon.c`, `password_list_icon.c`, `password_input_icon.c` and
-`password_delete_icon.c`.
+never run it. The four generated C files are `password_icon.c`,
+`password_add_icon.c`, `password_input_icon.c` and `password_delete_icon.c`.
 
 Regeneration (dev-only):
 
@@ -215,9 +216,9 @@ counts. Normal firmware builds and host tests never run this script.
 
 ## Provenance and licensing
 
-- The five Password icons are original project artwork authored for issue
+- The four Password icons are original project artwork authored for issue
   #81 and redesigned for issue #83 directly in
-  `tools/generate_password_icons.py` and generated into the five
+  `tools/generate_password_icons.py` and generated into the four
   `password_*_icon.c` files, licensed GPL-3.0-or-later (see the repository
   `LICENSE`). The issue #81 Variant B per-icon colored tiles are superseded by
   the issue #83 neutral-palette design. No third-party icon assets, fonts or emoji

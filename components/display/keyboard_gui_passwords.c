@@ -73,7 +73,6 @@ _Static_assert(PW_FORM_CHARSET_WIDTH_PX + PW_FORM_OPTIONS_WIDTH_PX ==
 
 typedef enum {
     PW_GUI_ADD = 0,
-    PW_GUI_LIST,
     PW_GUI_INPUT,
     PW_GUI_PICKER,
     PW_GUI_DELETE
@@ -85,10 +84,6 @@ typedef enum {
     ADD_STATE_SETUP,
     ADD_STATE_DONE
 } add_state_t;
-
-typedef enum {
-    LIST_STATE_ENTRIES = 0
-} list_state_t;
 
 typedef enum {
     INPUT_STATE_SELECT = 0,
@@ -208,7 +203,6 @@ typedef struct {
 } password_gui_t;
 
 static void password_gui_render(password_gui_t *gui);
-static bool password_gui_load_list(password_gui_t *gui);
 static bool password_gui_load_picker(password_gui_t *gui);
 static bool password_gui_load_select(password_gui_t *gui);
 static bool password_gui_delete_cancel(password_gui_t *gui);
@@ -1056,9 +1050,6 @@ static void password_gui_reset_flow(password_gui_t *gui)
         /* Browsing/editing the form never prompts; auth happens on Save. */
         gui->state = ADD_STATE_FORM;
         break;
-    case PW_GUI_LIST:
-        gui->state = LIST_STATE_ENTRIES;
-        break;
     case PW_GUI_INPUT:
         gui->state = INPUT_STATE_SELECT;
         pm_picker_init(&gui->picker, 0, PW_LIST_VISIBLE_ITEMS);
@@ -1409,13 +1400,6 @@ static void password_gui_render(password_gui_t *gui)
         }
         break;
 
-    case PW_GUI_LIST:
-        title = "List Passwords";
-        password_gui_render_list(gui);
-        password_gui_render_list_status(gui, status_text, sizeof(status_text),
-                                        &status_active);
-        break;
-
     case PW_GUI_INPUT:
         title = "Input Password";
         switch (gui->state) {
@@ -1619,7 +1603,6 @@ static bool password_gui_item_is_password_screen(const struct menu_item *item)
         return false;
     }
     return item->prepare_gui_func == keyboard_gui_prepare_passwords_add ||
-           item->prepare_gui_func == keyboard_gui_prepare_passwords_list ||
            item->prepare_gui_func == keyboard_gui_prepare_passwords_input ||
            item->prepare_gui_func == keyboard_gui_prepare_passwords_delete ||
            item->prepare_gui_func == keyboard_gui_passwords_prepare_picker;
@@ -1759,9 +1742,7 @@ static esp_err_t password_gui_prepare(struct menu_item *self, password_gui_mode_
     s_active_input_gui = (mode == PW_GUI_INPUT || mode == PW_GUI_PICKER) ? gui : NULL;
 
     password_gui_reset_flow(gui);
-    if (mode == PW_GUI_LIST) {
-        password_gui_load_list(gui);
-    } else if (mode == PW_GUI_PICKER) {
+    if (mode == PW_GUI_PICKER) {
         (void)password_gui_load_picker(gui);
     } else if (mode == PW_GUI_INPUT || mode == PW_GUI_DELETE) {
         (void)password_gui_load_select(gui);
@@ -2044,13 +2025,6 @@ bool keyboard_gui_passwords_handle_input(void *user_ctx, input_event_e input_eve
         default:
             return true;
         }
-
-    case PW_GUI_LIST:
-        if (gui->state == LIST_STATE_ENTRIES) {
-            (void)password_gui_handle_select_key(gui, input_event);
-            return true;
-        }
-        return true;
 
     case PW_GUI_INPUT:
         switch (gui->state) {
@@ -2413,14 +2387,6 @@ static bool password_gui_load_entries_timed(password_gui_t *gui)
     return ok;
 }
 
-static bool password_gui_load_list(password_gui_t *gui)
-{
-    gui->state = LIST_STATE_ENTRIES;
-    bool ok = password_gui_load_entries_timed(gui);
-    pm_picker_init(&gui->picker, gui->entry_count, PW_LIST_VISIBLE_ITEMS);
-    return ok;
-}
-
 static bool password_gui_load_select(password_gui_t *gui)
 {
     if (gui->mode == PW_GUI_DELETE) {
@@ -2445,11 +2411,6 @@ static bool password_gui_load_picker(password_gui_t *gui)
     }
     pm_picker_init(&gui->picker, gui->entry_count, PW_LIST_VISIBLE_ITEMS);
     return true;
-}
-
-static bool password_gui_action_list(password_gui_t *gui)
-{
-    return password_gui_load_list(gui) && gui->entry_count > 0;
 }
 
 static void password_gui_set_typing_state(password_gui_t *gui)
@@ -2803,9 +2764,6 @@ esp_err_t keyboard_gui_passwords_action(void *user_ctx)
     case PW_GUI_ADD:
         handled = password_gui_action_add(gui);
         break;
-    case PW_GUI_LIST:
-        handled = password_gui_action_list(gui);
-        break;
     case PW_GUI_INPUT:
         handled = password_gui_action_input(gui);
         break;
@@ -2825,11 +2783,6 @@ esp_err_t keyboard_gui_passwords_action(void *user_ctx)
 esp_err_t keyboard_gui_prepare_passwords_add(struct menu_item *self)
 {
     return password_gui_prepare(self, PW_GUI_ADD);
-}
-
-esp_err_t keyboard_gui_prepare_passwords_list(struct menu_item *self)
-{
-    return password_gui_prepare(self, PW_GUI_LIST);
 }
 
 esp_err_t keyboard_gui_prepare_passwords_input(struct menu_item *self)

@@ -427,7 +427,6 @@ STUB_ACTION(keyboard_gui_snake_action)
 STUB_PREPARE(keyboard_gui_prepare_about)
 STUB_PREPARE(keyboard_gui_post_about)
 STUB_PREPARE(keyboard_gui_prepare_passwords_add)
-STUB_PREPARE(keyboard_gui_prepare_passwords_list)
 STUB_PREPARE(keyboard_gui_prepare_passwords_delete)
 
 esp_err_t keyboard_gui_prepare_passwords_input(struct menu_item *self)
@@ -457,7 +456,6 @@ STUB_ICON(keyboard_meter_icon)
 STUB_ICON(keyboard_meter_reset_icon)
 STUB_ICON(password_icon)
 STUB_ICON(password_add_icon)
-STUB_ICON(password_list_icon)
 STUB_ICON(password_input_icon)
 STUB_ICON(password_delete_icon)
 
@@ -763,6 +761,62 @@ static void test_direct_navigation_slow_prepare_refreshes_after_ready(void)
     menu_item_destroy(parent);
 }
 
+static void test_password_submenu_has_three_items_and_wraps(void)
+{
+    set_now_ms(480000);
+    CHECK(menu_state_init());
+    menu_return_to_keyboard_mode();
+
+    CHECK(menu_state_process_event(INPUT_EVENT_ENCODER_CW, 0));
+    CHECK(current_menu_is("Main Menu"));
+
+    struct menu_item *root = menu_state_get_current_menu();
+    for (int i = 0; i < 8; i++) {
+        if (root && root->focused_child &&
+            strcmp(root->focused_child->text, "Passwords") == 0) {
+            break;
+        }
+        set_now_ms(480100u + (uint32_t)i);
+        CHECK(menu_state_process_event(INPUT_EVENT_ENCODER_CW, 0));
+        root = menu_state_get_current_menu();
+    }
+    CHECK(root && root->focused_child &&
+          strcmp(root->focused_child->text, "Passwords") == 0);
+
+    set_now_ms(480200);
+    CHECK(menu_state_process_event(INPUT_EVENT_ENTER, 0));
+    CHECK(current_menu_is("Passwords"));
+
+    struct menu_item *pw_menu = menu_state_get_current_menu();
+    static const char *const expected[] = {
+        "Add Password", "Input Password", "Delete Password"
+    };
+    size_t count = 0;
+    struct menu_item *child;
+    LIST_FOREACH(child, &pw_menu->children, entry) {
+        if (count < sizeof(expected) / sizeof(expected[0])) {
+            CHECK(strcmp(child->text, expected[count]) == 0);
+        }
+        count++;
+    }
+    CHECK(count == 3);
+    CHECK(pw_menu->focused_child &&
+          strcmp(pw_menu->focused_child->text, "Add Password") == 0);
+
+    set_now_ms(480300);
+    CHECK(menu_state_process_event(INPUT_EVENT_RIGHT_ARROW, 0));
+    CHECK(strcmp(pw_menu->focused_child->text, "Input Password") == 0);
+    set_now_ms(480400);
+    CHECK(menu_state_process_event(INPUT_EVENT_RIGHT_ARROW, 0));
+    CHECK(strcmp(pw_menu->focused_child->text, "Delete Password") == 0);
+    set_now_ms(480500);
+    CHECK(menu_state_process_event(INPUT_EVENT_RIGHT_ARROW, 0));
+    CHECK(strcmp(pw_menu->focused_child->text, "Add Password") == 0);
+    set_now_ms(480600);
+    CHECK(menu_state_process_event(INPUT_EVENT_LEFT_ARROW, 0));
+    CHECK(strcmp(pw_menu->focused_child->text, "Delete Password") == 0);
+}
+
 static void test_slow_navigation_prepare_refreshes_after_ready(void)
 {
     menu_state_init();
@@ -785,10 +839,8 @@ static void test_slow_navigation_prepare_refreshes_after_ready(void)
     CHECK(menu_state_process_event(INPUT_EVENT_ENTER, 0));
     CHECK(current_menu_is("Passwords"));
 
-    /* Move focus from Add Password to List to Input Password. */
+    /* Add Password is followed by Input Password. */
     set_now_ms(500300);
-    CHECK(menu_state_process_event(INPUT_EVENT_RIGHT_ARROW, 0));
-    set_now_ms(500400);
     CHECK(menu_state_process_event(INPUT_EVENT_RIGHT_ARROW, 0));
     struct menu_item *pw_menu = menu_state_get_current_menu();
     CHECK(pw_menu && pw_menu->focused_child &&
@@ -1049,6 +1101,7 @@ int main(void)
     test_slow_action_completion_refreshes_activity();
     test_focus_navigation_refreshes_after_prepare();
     test_direct_navigation_slow_prepare_refreshes_after_ready();
+    test_password_submenu_has_three_items_and_wraps();
     test_slow_navigation_prepare_refreshes_after_ready();
     test_picker_prepare_and_navigation_timeouts();
     test_picker_every_input_event_resets_activity();

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Generate the Password menu LVGL icons as unified neutral-palette tiles.
 
-The five Password menu icons are original project artwork (GPL-3.0-or-later)
+The four Password menu icons are original project artwork (GPL-3.0-or-later)
 drawn in this generator as flat matte rounded-square pictograms matching the
 established menu icon family: every icon shares one full 76x76 midnight-navy
 rounded-square tile with transparent corners (radius 9), a thick dark-navy
@@ -63,12 +63,11 @@ SHADOW_SIGMA = 0.8
 ICONS = (
     ("password_icon", "Passwords"),
     ("password_add_icon", "Add Password"),
-    ("password_list_icon", "List Passwords"),
     ("password_input_icon", "Input Password"),
     ("password_delete_icon", "Delete Password"),
 )
 
-# One flat midnight-navy tile shared by all five Password icons. Each tile is
+# One flat midnight-navy tile shared by all four Password icons. Each tile is
 # a full 76x76 rounded square with transparent corners.
 TILE_COLORS = {symbol: TILE_COLOR for symbol, _menu_entry in ICONS}
 
@@ -83,10 +82,6 @@ GLYPH_PALETTES = {
         "gold": GOLD,
         "gold_shade": GOLD_SHADE,
         "badge": WARM_WHITE,
-    },
-    "password_list_icon": {
-        "page": WARM_WHITE,
-        "accent": GOLD,
     },
     "password_input_icon": {
         "body": WARM_WHITE,
@@ -125,27 +120,6 @@ def _add_glyph():
 <circle cx="53" cy="52" r="12.5" fill="{pal['badge']}" stroke="{OUTLINE}" stroke-width="2.8"/>
 <rect x="51.35" y="45.6" width="3.3" height="12.8" rx="1.65" fill="{OUTLINE}"/>
 <rect x="46.6" y="50.35" width="12.8" height="3.3" rx="1.65" fill="{OUTLINE}"/>"""
-
-
-def _list_glyph():
-    pal = GLYPH_PALETTES["password_list_icon"]
-    parts = [
-        f'<rect x="20" y="11" width="36" height="51" rx="7" '
-        f'fill="{pal["page"]}" stroke="{OUTLINE}" stroke-width="2.8"/>',
-        f'<path d="M27 11 H49 Q56 11 56 18 V24 H20 V18 Q20 11 27 11 Z" '
-        f'fill="{pal["accent"]}" stroke="{OUTLINE}" stroke-width="2.8" '
-        f'stroke-linejoin="round"/>',
-    ]
-    for row_y, bar_width in ((32.5, 14.5), (43.5, 14.5), (54.5, 10.5)):
-        parts.append(
-            f'<circle cx="28" cy="{row_y}" r="2.8" fill="{pal["accent"]}" '
-            f'stroke="{OUTLINE}" stroke-width="1.3"/>'
-        )
-        parts.append(
-            f'<rect x="34.5" y="{row_y - 2.7:.1f}" width="{bar_width}" height="5.4" '
-            f'rx="2.7" fill="{OUTLINE}"/>'
-        )
-    return "\n".join(parts)
 
 
 def _keyboard_glyph():
@@ -192,7 +166,6 @@ def _trash_glyph():
 GLYPH_SVGS = {
     "password_icon": _key_glyph(),
     "password_add_icon": _add_glyph(),
-    "password_list_icon": _list_glyph(),
     "password_input_icon": _keyboard_glyph(),
     "password_delete_icon": _trash_glyph(),
 }
