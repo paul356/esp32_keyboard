@@ -16,6 +16,7 @@
 #include "keyboard_gui_internal.h"
 #include "keyboard_gui_widgets.h"
 #include "lvgl.h"
+#include "menu_enter_feedback.h"
 #include "menu_icons.h"
 #include "menu_state_machine.h"
 #include "password_manager.h"
@@ -89,6 +90,7 @@ struct _lv_obj_t {
     lv_color_t border_color;
     lv_color_t text_color;
     lv_opa_t bg_opa;
+    lv_opa_t border_opa;
     int32_t border_width;
     int32_t radius;
     int32_t pad_all;
@@ -109,6 +111,18 @@ struct _lv_obj_t {
 
 static struct _lv_obj_t s_lv_pool[TEST_LV_MAX_OBJS];
 static struct _lv_obj_t s_screen;
+static struct _lv_obj_t s_layer_top;
+
+#define TEST_LV_MAX_TIMERS 4
+struct _lv_timer_t {
+    bool in_use;
+    lv_timer_cb_t cb;
+    uint32_t period;
+    uint32_t last_run;
+    bool paused;
+    void *user_data;
+};
+static struct _lv_timer_t s_lv_timers[TEST_LV_MAX_TIMERS];
 static size_t s_lv_live;
 static size_t s_lv_total_allocations;
 static size_t s_lv_total_deletions;
@@ -181,9 +195,18 @@ static struct _lv_obj_t *lv_test_alloc(lv_obj_t *parent, bool is_label)
 
 static void lv_test_reset(void)
 {
+    struct menu_item *current = menu_state_get_current_menu();
+    if (current && current->user_ctx &&
+        current->post_gui_func == keyboard_gui_post_passwords) {
+        current->post_gui_func(current);
+    }
+    menu_enter_feedback_reset();
     memset(s_lv_pool, 0, sizeof(s_lv_pool));
+    memset(s_lv_timers, 0, sizeof(s_lv_timers));
     memset(&s_screen, 0, sizeof(s_screen));
+    memset(&s_layer_top, 0, sizeof(s_layer_top));
     s_screen.in_use = true;
+    s_layer_top.in_use = true;
     s_lv_live = 0;
     s_lv_total_allocations = 0;
     s_lv_total_deletions = 0;
@@ -329,6 +352,16 @@ lv_obj_t *lv_screen_active(void)
     return &s_screen;
 }
 
+lv_obj_t *lv_layer_top(void)
+{
+    return &s_layer_top;
+}
+
+uint32_t lv_tick_get(void)
+{
+    return (uint32_t)(s_now_us / 1000);
+}
+
 lv_obj_t *lv_obj_create(lv_obj_t *parent)
 {
     return lv_test_alloc(parent, false);
@@ -456,6 +489,21 @@ void lv_obj_set_style_border_color(lv_obj_t *obj, lv_color_t color,
     if (obj) {
         obj->border_color = color;
     }
+}
+
+void lv_obj_set_style_border_opa(lv_obj_t *obj, lv_opa_t opa,
+                                 lv_style_selector_t selector)
+{
+    (void)selector;
+    if (obj) {
+        obj->border_opa = opa;
+    }
+}
+
+void lv_obj_set_style_opa(lv_obj_t *obj, lv_opa_t opa,
+                          lv_style_selector_t selector)
+{
+    lv_obj_set_style_border_opa(obj, opa, selector);
 }
 
 void lv_obj_set_style_radius(lv_obj_t *obj, int32_t radius,
@@ -636,6 +684,82 @@ void lv_obj_remove_state(lv_obj_t *obj, lv_state_t state)
 bool lv_obj_has_state(const lv_obj_t *obj, lv_state_t state)
 {
     return obj && (obj->state & state) == state;
+}
+
+void lv_obj_invalidate(lv_obj_t *obj)
+{
+    (void)obj;
+}
+
+void lv_refr_now(lv_display_t *disp)
+{
+    (void)disp;
+}
+
+lv_timer_t *lv_timer_create(lv_timer_cb_t timer_xcb, uint32_t period,
+                            void *user_data)
+{
+    for (size_t i = 0; i < TEST_LV_MAX_TIMERS; i++) {
+        if (!s_lv_timers[i].in_use) {
+            s_lv_timers[i].in_use = true;
+            s_lv_timers[i].cb = timer_xcb;
+            s_lv_timers[i].period = period;
+            s_lv_timers[i].last_run = lv_tick_get();
+            s_lv_timers[i].paused = false;
+            s_lv_timers[i].user_data = user_data;
+            return &s_lv_timers[i];
+        }
+    }
+    return NULL;
+}
+
+void lv_timer_delete(lv_timer_t *timer)
+{
+    if (timer) {
+        memset(timer, 0, sizeof(*timer));
+    }
+}
+
+void lv_timer_pause(lv_timer_t *timer)
+{
+    if (timer) {
+        timer->paused = true;
+    }
+}
+
+void lv_timer_resume(lv_timer_t *timer)
+{
+    if (timer) {
+        timer->paused = false;
+    }
+}
+
+void lv_timer_reset(lv_timer_t *timer)
+{
+    if (timer) {
+        timer->last_run = lv_tick_get();
+    }
+}
+
+void lv_timer_set_period(lv_timer_t *timer, uint32_t period)
+{
+    if (timer) {
+        timer->period = period;
+    }
+}
+
+void *lv_timer_get_user_data(lv_timer_t *timer)
+{
+    return timer ? timer->user_data : NULL;
+}
+
+esp_err_t keyboard_gui_begin_transient_refresh(void)
+{
+    return ESP_OK;
+}
+
+void keyboard_gui_end_transient_refresh(void)
+{
 }
 
 /* Password manager facade stubs for host tests. */
@@ -1226,6 +1350,17 @@ static void press_enter(void *ctx)
     CHECK(keyboard_gui_passwords_action(ctx) == ESP_OK);
 }
 
+static void press_enter_rejected(void *ctx)
+{
+    CHECK(keyboard_gui_passwords_action(ctx) == ESP_ERR_INVALID_STATE);
+}
+
+static bool press_menu_enter(void)
+{
+    CHECK(menu_state_process_event(INPUT_EVENT_ENTER, 0));
+    return menu_enter_feedback_is_active();
+}
+
 static void press_event(void *ctx, input_event_e event)
 {
     CHECK(keyboard_gui_passwords_handle_input(ctx, event, 0));
@@ -1547,7 +1682,7 @@ static void test_local_setup_two_fields_inline_mismatch_and_success(void)
 
     /* Too-short local password is rejected inline without setup. */
     type_string(item->user_ctx, "short");
-    press_enter(item->user_ctx);
+    press_enter_rejected(item->user_ctx);
     CHECK(test_visible_text_contains("Use 8-64 chars, no spaces"));
     CHECK(s_setup_calls == 0);
     CHECK(test_visible_text_contains("Local password"));
@@ -1561,7 +1696,7 @@ static void test_local_setup_two_fields_inline_mismatch_and_success(void)
 
     type_string(item->user_ctx, "secret13");
     CHECK(test_visible_text_contains("Mismatch"));
-    press_enter(item->user_ctx);
+    press_enter_rejected(item->user_ctx);
     CHECK(test_visible_text_contains("Passwords do not match"));
     CHECK(s_setup_calls == 0);
     /* Both fields keep their masked contents for correction. */
@@ -1660,7 +1795,7 @@ static void test_add_form_generate_length_and_charset(void)
     CHECK(test_checkbox_is("Digit", false));
 
     press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Symbols */
-    press_enter(item->user_ctx);
+    press_enter_rejected(item->user_ctx);
     CHECK(test_visible_text_contains("Keep at least one set"));
     CHECK(test_checkbox_is("Symbol", true));
 
@@ -1721,16 +1856,16 @@ static void test_add_form_manual_and_name_validation(void)
     struct menu_item *item = current_pw_item();
 
     /* Name validation inline. */
-    press_enter(item->user_ctx);
+    press_enter_rejected(item->user_ctx);
     CHECK(test_visible_text_contains("Name 1-15 printable"));
     type_string(item->user_ctx, "  meta  ");
-    press_enter(item->user_ctx);
+    press_enter_rejected(item->user_ctx);
     CHECK(test_visible_text_contains("Name meta is reserved"));
     CHECK(s_add_calls == 0);
 
     press_backspace_n(item->user_ctx, 8);
     type_string(item->user_ctx, "beta");
-    press_enter(item->user_ctx);
+    press_enter_rejected(item->user_ctx);
     CHECK(test_visible_text_contains("Name already exists"));
     CHECK(s_add_calls == 0);
 
@@ -1749,7 +1884,7 @@ static void test_add_form_manual_and_name_validation(void)
 
     type_string(item->user_ctx, "short");
     CHECK(test_visible_masked_textarea_value_len(5));
-    press_enter(item->user_ctx);
+    press_enter_rejected(item->user_ctx);
     CHECK(test_visible_text_contains("Password 8-64 no spaces"));
     CHECK(s_add_calls == 0);
 
@@ -1832,7 +1967,7 @@ static void test_continuous_delete_flow(void)
     CHECK(s_delete_calls == 0);
     s_delete_status = PM_ERR_STORAGE;
     type_string(item->user_ctx, "aaaaaaaa");
-    press_enter(item->user_ctx);
+    press_enter_rejected(item->user_ctx);
     CHECK(s_unlock_calls == 1);
     CHECK(s_delete_calls == 1);
     CHECK(test_visible_text_contains("Delete alpha?"));
@@ -1863,7 +1998,7 @@ static void test_continuous_delete_flow(void)
     CHECK(test_visible_text_contains("Deleted beta"));
 
     /* Enter on the empty list preserves the deletion status. */
-    press_enter(item->user_ctx);
+    press_enter_rejected(item->user_ctx);
     CHECK(test_visible_text_contains("Deleted beta"));
     CHECK(s_delete_calls == 3);
 
@@ -2117,13 +2252,13 @@ static void test_unlock_error_and_lockout_display(void)
     CHECK(s_add_calls == 0);
 
     type_string(item->user_ctx, "short");
-    press_enter(item->user_ctx);
+    press_enter_rejected(item->user_ctx);
     CHECK(test_visible_text_contains("Use 8-64 chars, no spaces"));
     CHECK(s_unlock_calls == 0);
 
     press_backspace_n(item->user_ctx, 5);
     type_string(item->user_ctx, "aaaaaaaa");
-    press_enter(item->user_ctx);
+    press_enter_rejected(item->user_ctx);
     CHECK(s_unlock_calls == 1);
     CHECK(test_visible_text_contains("Wrong password"));
     CHECK(test_visible_text_contains("Locked 60s"));
@@ -2325,7 +2460,7 @@ static void test_shared_visit_auth_across_submenus_and_lock(void)
     /* Wrong password keeps the prompt and allows retry. */
     s_unlock_status = PM_ERR_AUTH;
     type_string(item->user_ctx, "aaaaaaaa");
-    press_enter(item->user_ctx);
+    press_enter_rejected(item->user_ctx);
     CHECK(s_unlock_calls == 2);
     CHECK(test_visible_text_contains("Wrong password"));
     CHECK(s_add_calls == 2);
@@ -2387,6 +2522,266 @@ static void test_timeout_exit_locks_and_reenter_prompts(void)
     CHECK(s_add_calls == 0);
 }
 
+static void test_enter_feedback_password_acceptance(void)
+{
+    /* Add Password: form validation, auth transition, unlock/save, done. */
+    reset_pm_stubs();
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Add Password");
+    CHECK(menu_enter_feedback_is_active());
+    menu_enter_feedback_cancel();
+
+    struct menu_item *item = current_pw_item();
+    CHECK(!press_menu_enter()); /* empty name rejected */
+    CHECK(test_visible_text_contains("Name 1-15 printable"));
+    type_string(item->user_ctx, "site");
+    CHECK(press_menu_enter()); /* Name -> Mode accepted */
+    menu_enter_feedback_cancel();
+    press_event_n(item->user_ctx, INPUT_EVENT_DOWN_ARROW, 6); /* Add row */
+    CHECK(press_menu_enter()); /* Save -> auth prompt accepted */
+    menu_enter_feedback_cancel();
+    CHECK(test_visible_text_contains("Local password"));
+    type_string(item->user_ctx, "short");
+    CHECK(!press_menu_enter()); /* short local password rejected */
+    CHECK(test_visible_text_contains("Use 8-64 chars, no spaces"));
+    press_backspace_n(item->user_ctx, 5);
+    type_string(item->user_ctx, "aaaaaaaa");
+    s_unlock_status = PM_ERR_AUTH;
+    CHECK(!press_menu_enter()); /* wrong local password rejected */
+    CHECK(test_visible_text_contains("Wrong password"));
+    s_unlock_status = PM_OK;
+    type_string(item->user_ctx, "aaaaaaaa");
+    CHECK(press_menu_enter()); /* unlock + save accepted */
+    CHECK(s_add_calls == 1);
+    CHECK(test_visible_text_contains("Saved: site"));
+    menu_enter_feedback_cancel();
+    CHECK(press_menu_enter()); /* Done -> fresh form accepted */
+    CHECK(test_visible_text_contains("Name:"));
+
+    /* List Passwords: empty/list-error refresh suppressed, populated refresh
+     * accepted. */
+    reset_pm_stubs();
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("List Passwords");
+    menu_enter_feedback_cancel();
+    item = current_pw_item();
+    CHECK(!press_menu_enter());
+    CHECK(test_visible_text_contains("No saved passwords"));
+
+    reset_pm_stubs();
+    s_count_status = PM_ERR_STORAGE;
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("List Passwords");
+    menu_enter_feedback_cancel();
+    item = current_pw_item();
+    CHECK(!press_menu_enter());
+    CHECK(test_visible_text_contains("Load failed"));
+
+    reset_pm_stubs();
+    const char *names[] = {"alpha"};
+    set_list_entries(names, 1);
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("List Passwords");
+    menu_enter_feedback_cancel();
+    item = current_pw_item();
+    CHECK(press_menu_enter()); /* refresh with entries accepted */
+
+    /* Input Password: select, rejected local password/unlock, typing start,
+     * typing-state suppression, done -> new flow. */
+    reset_pm_stubs();
+    set_list_entries(names, 1);
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Input Password");
+    menu_enter_feedback_cancel();
+    item = current_pw_item();
+    CHECK(press_menu_enter()); /* select alpha -> local prompt accepted */
+    CHECK(test_visible_text_contains("Local password"));
+    menu_enter_feedback_cancel();
+    type_string(item->user_ctx, "short");
+    CHECK(!press_menu_enter());
+    press_backspace_n(item->user_ctx, 5);
+    type_string(item->user_ctx, "aaaaaaaa");
+    s_unlock_status = PM_ERR_AUTH;
+    CHECK(!press_menu_enter());
+    s_unlock_status = PM_OK;
+    type_string(item->user_ctx, "aaaaaaaa");
+    s_output_state = PM_OUTPUT_TYPING;
+    CHECK(press_menu_enter()); /* typing job started accepted */
+    CHECK(keyboard_gui_passwords_is_typing());
+    menu_enter_feedback_cancel();
+    CHECK(!press_menu_enter()); /* Enter while typing suppressed */
+    CHECK(keyboard_gui_passwords_is_typing());
+    s_output_state = PM_OUTPUT_SUCCESS;
+    keyboard_gui_passwords_poll();
+    CHECK(!keyboard_gui_passwords_is_typing());
+    CHECK(press_menu_enter()); /* DONE -> new selection accepted */
+
+    /* Direct Password picker: select accepted, empty list suppressed. */
+    reset_pm_stubs();
+    set_list_entries(names, 1);
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    keyboard_gui_passwords_open_picker();
+    CHECK(current_menu_is("Input Password"));
+    CHECK(!menu_enter_feedback_is_active());
+    item = current_pw_item();
+    CHECK(press_menu_enter()); /* select alpha -> local prompt accepted */
+    CHECK(test_visible_text_contains("Local password"));
+    menu_enter_feedback_cancel();
+
+    reset_pm_stubs();
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    keyboard_gui_passwords_open_picker();
+    item = current_pw_item();
+    CHECK(!press_menu_enter()); /* empty picker list suppressed */
+
+    /* Delete Password: select, confirm cancel, auth prompt, rejected password,
+     * failed delete, successful delete, empty list suppression. */
+    reset_pm_stubs();
+    set_list_entries(names, 1);
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Delete Password");
+    menu_enter_feedback_cancel();
+    item = current_pw_item();
+    CHECK(press_menu_enter()); /* select alpha -> confirm accepted */
+    CHECK(test_visible_text_contains("Delete alpha?"));
+    menu_enter_feedback_cancel();
+    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
+    CHECK(press_menu_enter()); /* confirm Cancel accepted */
+    CHECK(test_visible_text_exact("alpha"));
+    menu_enter_feedback_cancel();
+    CHECK(press_menu_enter()); /* select alpha */
+    menu_enter_feedback_cancel();
+    CHECK(press_menu_enter()); /* confirm Delete -> auth prompt accepted */
+    CHECK(test_visible_text_contains("Local password"));
+    menu_enter_feedback_cancel();
+    type_string(item->user_ctx, "short");
+    CHECK(!press_menu_enter());
+    press_backspace_n(item->user_ctx, 5);
+    type_string(item->user_ctx, "aaaaaaaa");
+    s_delete_status = PM_ERR_STORAGE;
+    CHECK(!press_menu_enter()); /* delete storage failure suppressed */
+    CHECK(test_visible_text_contains("Storage error"));
+    s_delete_status = PM_OK;
+    CHECK(press_menu_enter()); /* delete succeeds accepted */
+    CHECK(s_delete_calls == 2);
+    CHECK(test_visible_text_contains("Deleted alpha"));
+    menu_enter_feedback_cancel();
+    CHECK(!press_menu_enter()); /* empty select list suppressed */
+}
+
+static void run_input_or_picker_to_result(bool picker, pm_output_state_t result)
+{
+    reset_pm_stubs();
+    const char *names[] = {"alpha"};
+    set_list_entries(names, 1);
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    if (picker) {
+        keyboard_gui_passwords_open_picker();
+        CHECK(current_menu_is("Input Password"));
+    } else {
+        goto_password_screen("Input Password");
+    }
+    menu_enter_feedback_cancel();
+    struct menu_item *item = current_pw_item();
+    CHECK(press_menu_enter()); /* select alpha -> local prompt */
+    CHECK(test_visible_text_contains("Local password"));
+    menu_enter_feedback_cancel();
+    type_string(item->user_ctx, "aaaaaaaa");
+    s_output_state = PM_OUTPUT_TYPING;
+    CHECK(press_menu_enter()); /* unlock + start typing */
+    CHECK(keyboard_gui_passwords_is_typing());
+    menu_enter_feedback_cancel();
+    s_output_state = result;
+    keyboard_gui_passwords_poll();
+    CHECK(!keyboard_gui_passwords_is_typing());
+}
+
+static void test_enter_feedback_password_reload_failures(void)
+{
+    /* Input DONE/FAILED reload failures reject Enter and preserve the error. */
+    run_input_or_picker_to_result(false, PM_OUTPUT_SUCCESS);
+    s_count_status = PM_ERR_STORAGE;
+    CHECK(!press_menu_enter());
+    CHECK(!menu_enter_feedback_is_active());
+    CHECK(test_visible_text_contains("Storage error"));
+
+    run_input_or_picker_to_result(false, PM_OUTPUT_FAILED);
+    s_count_status = PM_ERR_STORAGE;
+    CHECK(!press_menu_enter());
+    CHECK(!menu_enter_feedback_is_active());
+    CHECK(test_visible_text_contains("Storage error"));
+
+    /* Picker DONE/FAILED reload failures likewise reject Enter. */
+    run_input_or_picker_to_result(true, PM_OUTPUT_SUCCESS);
+    s_count_status = PM_ERR_STORAGE;
+    CHECK(!press_menu_enter());
+    CHECK(!menu_enter_feedback_is_active());
+    CHECK(test_visible_text_contains("Storage error"));
+
+    run_input_or_picker_to_result(true, PM_OUTPUT_FAILED);
+    s_count_status = PM_ERR_STORAGE;
+    CHECK(!press_menu_enter());
+    CHECK(!menu_enter_feedback_is_active());
+    CHECK(test_visible_text_contains("Storage error"));
+
+    /* Delete success followed by reload failure preserves the storage error
+     * and suppresses the success border. */
+    reset_pm_stubs();
+    const char *names[] = {"alpha"};
+    set_list_entries(names, 1);
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Delete Password");
+    menu_enter_feedback_cancel();
+    struct menu_item *item = current_pw_item();
+    CHECK(press_menu_enter()); /* select -> confirm */
+    menu_enter_feedback_cancel();
+    CHECK(press_menu_enter()); /* confirm -> auth prompt */
+    menu_enter_feedback_cancel();
+    type_string(item->user_ctx, "aaaaaaaa");
+    s_count_status = PM_ERR_STORAGE;
+    CHECK(!press_menu_enter());
+    CHECK(s_delete_calls == 1);
+    CHECK(!menu_enter_feedback_is_active());
+    CHECK(test_visible_text_contains("Storage error"));
+
+    /* Delete confirm-cancel reload failure likewise suppresses feedback. */
+    reset_pm_stubs();
+    set_list_entries(names, 1);
+    lv_test_reset();
+    menu_state_init();
+    menu_return_to_keyboard_mode();
+    goto_password_screen("Delete Password");
+    menu_enter_feedback_cancel();
+    item = current_pw_item();
+    CHECK(press_menu_enter()); /* select -> confirm */
+    menu_enter_feedback_cancel();
+    press_event(item->user_ctx, INPUT_EVENT_RIGHT_ARROW);
+    s_count_status = PM_ERR_STORAGE;
+    CHECK(!press_menu_enter());
+    CHECK(!menu_enter_feedback_is_active());
+    CHECK(test_visible_text_contains("Storage error"));
+}
+
 int main(void)
 {
     test_add_unlock_render_refreshes_after_slow_action();
@@ -2403,6 +2798,8 @@ int main(void)
     test_cancel_setup_returns_to_form();
     test_shared_visit_auth_across_submenus_and_lock();
     test_timeout_exit_locks_and_reenter_prompts();
+    test_enter_feedback_password_acceptance();
+    test_enter_feedback_password_reload_failures();
     test_password_gui_lifecycle_repeated_cycles();
     test_password_gui_single_active_context_across_modes();
     test_password_gui_allocation_failure_cleanup();

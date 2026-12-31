@@ -1,5 +1,7 @@
 idf_component_register(SRCS "lcd_hardware.c"
                               "menu_state_machine.c"
+                              "menu_enter_feedback.c"
+                              "gui_refresh_scheduler.c"
                               "keyboard_gui.c"
                               "keyboard_gui_keyboard_info.c"
                               "keyboard_gui_bluetooth.c"

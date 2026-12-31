@@ -27,6 +27,7 @@
 #include "menu_state_machine.h"
 #include "keyboard_gui_widgets.h"
 #include "keyboard_gui_internal.h"
+#include "menu_enter_feedback.h"
 #include "menu_icons.h"
 
 static const char *TAG = "menu_state";
@@ -59,6 +60,7 @@ bool menu_state_init(void)
 {
     ESP_LOGI(TAG, "Initializing menu state machine with tree structure");
 
+    menu_enter_feedback_reset();
     memset(&s_menu_context, 0, sizeof(s_menu_context));
     s_menu_context.timeout_ms = 5000; // 5 seconds
 
@@ -134,12 +136,22 @@ bool menu_state_process_event(input_event_e event, unsigned char ch)
             struct menu_item *target = s_menu_context.current_menu->focused_child;
 
             menu_navigate_to(target);
+            if (s_menu_context.menu_active &&
+                s_menu_context.current_menu != s_menu_context.keyboard_info)
+            {
+                menu_enter_feedback_trigger();
+            }
         }
         else if (s_menu_context.current_menu->user_action)
         {
             // Current menu item has an action
             ESP_LOGI(TAG, "Executing action for current menu: %s", s_menu_context.current_menu->text);
-            s_menu_context.current_menu->user_action(s_menu_context.current_menu->user_ctx);
+            esp_err_t action_ret = s_menu_context.current_menu->user_action(s_menu_context.current_menu->user_ctx);
+            if (action_ret == ESP_OK && s_menu_context.menu_active &&
+                s_menu_context.current_menu != s_menu_context.keyboard_info)
+            {
+                menu_enter_feedback_trigger();
+            }
         }
         event_consumed = true;
         break;
@@ -463,6 +475,8 @@ void menu_navigate_to(struct menu_item *target)
         return;
     }
 
+    menu_enter_feedback_cancel();
+
     struct menu_item *from = s_menu_context.current_menu;
 
     // Call post_gui_func of current menu before navigating
@@ -495,6 +509,7 @@ void menu_navigate_to(struct menu_item *target)
 
 void menu_return_to_keyboard_mode(void)
 {
+    menu_enter_feedback_cancel();
     menu_navigate_to(s_menu_context.keyboard_info);
 }
 

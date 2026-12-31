@@ -599,9 +599,10 @@ esp_err_t keyboard_gui_bt_pair_kb_action(void *user_ctx)
         return ret;
     }
 
-    // If not in passkey mode, this could initiate pairing or perform other actions
-    ESP_LOGI(TAG, "BT pair keyboard action completed");
-    return ESP_OK;
+    // No active passkey prompt or no entered passkey: Enter is a no-op and
+    // must not be reported as an accepted confirmation.
+    ESP_LOGI(TAG, "BT pair keyboard action ignored (no active passkey input)");
+    return ESP_ERR_INVALID_STATE;
 }
 
 // ============================================================================

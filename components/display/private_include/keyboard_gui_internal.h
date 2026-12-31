@@ -25,3 +25,15 @@
 #include "menu_state_machine.h"
 
 esp_err_t keyboard_gui_post_prompt_for_passkey_event(struct menu_item *bt_pair_pc, enum passkey_event_e event, esp_bd_addr_t bd_addr);
+
+/**
+ * @brief Start/restart the transient fast LVGL refresh cadence used by the
+ * Enter-confirm feedback pulse. Does not change the logical update rate.
+ * Fails without waking the display when the base update rate is 0.
+ */
+esp_err_t keyboard_gui_begin_transient_refresh(void);
+
+/**
+ * @brief Restore the configured base LVGL refresh cadence after the pulse.
+ */
+void keyboard_gui_end_transient_refresh(void);

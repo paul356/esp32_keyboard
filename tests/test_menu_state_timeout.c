@@ -55,6 +55,242 @@ void heap_caps_free(void *ptr)
     free(ptr);
 }
 
+/* Minimal LVGL model for the shared menu Enter feedback overlay/timer. */
+struct _lv_obj_t {
+    bool in_use;
+    lv_obj_t *parent;
+    lv_obj_t *first_child;
+    lv_obj_t *next_sibling;
+    uint32_t flags;
+    int32_t width;
+    int32_t height;
+    int32_t x;
+    int32_t y;
+    lv_color_t bg_color;
+    lv_color_t border_color;
+    lv_opa_t bg_opa;
+    lv_opa_t border_opa;
+    int32_t border_width;
+    int32_t radius;
+    int32_t pad_all;
+};
+
+struct _lv_timer_t {
+    bool in_use;
+    lv_timer_cb_t cb;
+    uint32_t period;
+    uint32_t last_run;
+    bool paused;
+    void *user_data;
+};
+
+static struct _lv_obj_t s_lv_pool[8];
+static struct _lv_obj_t s_lv_layer_top;
+static struct _lv_timer_t s_lv_timer;
+
+lv_color_t lv_color_black(void)
+{
+    lv_color_t c = {0x000000u};
+    return c;
+}
+
+lv_color_t lv_color_white(void)
+{
+    lv_color_t c = {0xFFFFFFu};
+    return c;
+}
+
+lv_color_t lv_color_hex(uint32_t hex)
+{
+    lv_color_t c = {hex};
+    return c;
+}
+
+uint32_t lv_tick_get(void)
+{
+    return (uint32_t)(s_now_us / 1000);
+}
+
+lv_obj_t *lv_layer_top(void)
+{
+    return &s_lv_layer_top;
+}
+
+lv_obj_t *lv_obj_create(lv_obj_t *parent)
+{
+    for (size_t i = 0; i < 8; i++) {
+        if (!s_lv_pool[i].in_use) {
+            memset(&s_lv_pool[i], 0, sizeof(s_lv_pool[i]));
+            s_lv_pool[i].in_use = true;
+            s_lv_pool[i].parent = parent;
+            if (parent) {
+                s_lv_pool[i].next_sibling = parent->first_child;
+                parent->first_child = &s_lv_pool[i];
+            }
+            return &s_lv_pool[i];
+        }
+    }
+    return NULL;
+}
+
+void lv_obj_delete(lv_obj_t *obj)
+{
+    if (!obj || !obj->in_use) {
+        return;
+    }
+    while (obj->first_child) {
+        lv_obj_delete(obj->first_child);
+    }
+    if (obj->parent) {
+        lv_obj_t **link = &obj->parent->first_child;
+        while (*link && *link != obj) {
+            link = &(*link)->next_sibling;
+        }
+        if (*link == obj) {
+            *link = obj->next_sibling;
+        }
+    }
+    memset(obj, 0, sizeof(*obj));
+}
+
+void lv_obj_set_size(lv_obj_t *obj, int32_t w, int32_t h)
+{
+    if (obj) { obj->width = w; obj->height = h; }
+}
+
+void lv_obj_set_pos(lv_obj_t *obj, int32_t x, int32_t y)
+{
+    if (obj) { obj->x = x; obj->y = y; }
+}
+
+void lv_obj_set_style_bg_color(lv_obj_t *obj, lv_color_t color,
+                               lv_style_selector_t selector)
+{
+    (void)selector;
+    if (obj) { obj->bg_color = color; }
+}
+
+void lv_obj_set_style_bg_opa(lv_obj_t *obj, lv_opa_t opa,
+                             lv_style_selector_t selector)
+{
+    (void)selector;
+    if (obj) { obj->bg_opa = opa; }
+}
+
+void lv_obj_set_style_border_width(lv_obj_t *obj, int32_t width,
+                                   lv_style_selector_t selector)
+{
+    (void)selector;
+    if (obj) { obj->border_width = width; }
+}
+
+void lv_obj_set_style_border_color(lv_obj_t *obj, lv_color_t color,
+                                   lv_style_selector_t selector)
+{
+    (void)selector;
+    if (obj) { obj->border_color = color; }
+}
+
+void lv_obj_set_style_border_opa(lv_obj_t *obj, lv_opa_t opa,
+                                 lv_style_selector_t selector)
+{
+    (void)selector;
+    if (obj) { obj->border_opa = opa; }
+}
+
+void lv_obj_set_style_radius(lv_obj_t *obj, int32_t radius,
+                             lv_style_selector_t selector)
+{
+    (void)selector;
+    if (obj) { obj->radius = radius; }
+}
+
+void lv_obj_set_style_pad_all(lv_obj_t *obj, int32_t pad,
+                              lv_style_selector_t selector)
+{
+    (void)selector;
+    if (obj) { obj->pad_all = pad; }
+}
+
+void lv_obj_add_flag(lv_obj_t *obj, lv_obj_flag_t flag)
+{
+    if (obj) { obj->flags |= (uint32_t)flag; }
+}
+
+void lv_obj_remove_flag(lv_obj_t *obj, lv_obj_flag_t flag)
+{
+    if (obj) { obj->flags &= ~(uint32_t)flag; }
+}
+
+void lv_obj_clear_flag(lv_obj_t *obj, lv_obj_flag_t flag)
+{
+    lv_obj_remove_flag(obj, flag);
+}
+
+void lv_obj_invalidate(lv_obj_t *obj)
+{
+    (void)obj;
+}
+
+void lv_refr_now(lv_display_t *disp)
+{
+    (void)disp;
+}
+
+lv_timer_t *lv_timer_create(lv_timer_cb_t timer_xcb, uint32_t period,
+                            void *user_data)
+{
+    if (s_lv_timer.in_use) {
+        return NULL;
+    }
+    s_lv_timer.in_use = true;
+    s_lv_timer.cb = timer_xcb;
+    s_lv_timer.period = period;
+    s_lv_timer.last_run = lv_tick_get();
+    s_lv_timer.paused = false;
+    s_lv_timer.user_data = user_data;
+    return &s_lv_timer;
+}
+
+void lv_timer_delete(lv_timer_t *timer)
+{
+    if (timer) { memset(timer, 0, sizeof(*timer)); }
+}
+
+void lv_timer_pause(lv_timer_t *timer)
+{
+    if (timer) { timer->paused = true; }
+}
+
+void lv_timer_resume(lv_timer_t *timer)
+{
+    if (timer) { timer->paused = false; }
+}
+
+void lv_timer_reset(lv_timer_t *timer)
+{
+    if (timer) { timer->last_run = lv_tick_get(); }
+}
+
+void lv_timer_set_period(lv_timer_t *timer, uint32_t period)
+{
+    if (timer) { timer->period = period; }
+}
+
+void *lv_timer_get_user_data(lv_timer_t *timer)
+{
+    return timer ? timer->user_data : NULL;
+}
+
+esp_err_t keyboard_gui_begin_transient_refresh(void)
+{
+    return ESP_OK;
+}
+
+void keyboard_gui_end_transient_refresh(void)
+{
+}
+
 static int s_picker_prepare_calls;
 static int s_picker_post_calls;
 static int s_picker_input_calls;
