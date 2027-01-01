@@ -96,6 +96,8 @@ struct _lv_obj_t {
     int32_t radius;
     int32_t pad_all;
     int32_t pad_all_indicator;
+    int32_t pad_top;
+    int32_t pad_bottom;
     int32_t pad_row;
     int32_t pad_column;
     int32_t width;
@@ -130,6 +132,7 @@ static size_t s_lv_total_deletions;
 static size_t s_lv_alloc_attempts;
 static size_t s_lv_fail_at;
 
+const lv_font_t lv_font_montserrat_8 = {0};
 const lv_font_t lv_font_montserrat_10 = {0};
 const lv_font_t lv_font_montserrat_12 = {0};
 
@@ -330,6 +333,20 @@ static bool test_visible_text_parent_border(const char *text, uint32_t expected)
     return false;
 }
 
+static bool test_visible_text_parent_border_width(const char *text,
+                                                  int32_t expected)
+{
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (s_lv_pool[i].in_use &&
+            strcmp(s_lv_pool[i].text, text) == 0 &&
+            lv_obj_is_visible(&s_lv_pool[i]) && s_lv_pool[i].parent &&
+            s_lv_pool[i].parent->border_width == expected) {
+            return true;
+        }
+    }
+    return false;
+}
+
 lv_color_t lv_color_black(void)
 {
     lv_color_t color = {0x000000u};
@@ -525,6 +542,24 @@ void lv_obj_set_style_pad_all(lv_obj_t *obj, int32_t pad,
         } else {
             obj->pad_all = pad;
         }
+    }
+}
+
+void lv_obj_set_style_pad_top(lv_obj_t *obj, int32_t pad,
+                              lv_style_selector_t selector)
+{
+    (void)selector;
+    if (obj) {
+        obj->pad_top = pad;
+    }
+}
+
+void lv_obj_set_style_pad_bottom(lv_obj_t *obj, int32_t pad,
+                                 lv_style_selector_t selector)
+{
+    (void)selector;
+    if (obj) {
+        obj->pad_bottom = pad;
     }
 }
 
@@ -1408,11 +1443,36 @@ static bool test_visible_textarea_password_mode(const char *value, bool expected
     return false;
 }
 
-/* ASCII advance widths in px for LVGL 9's bundled lv_font_montserrat_10,
- * derived from glyph_dsc[].adv_w via (adv_w + 8) >> 4. Summing advances
- * without kerning is conservative for the header status strings (kerning is
- * zero or negative after LVGL rounding for these characters) and matches the
+/* ASCII advance widths in px for LVGL 9's bundled Montserrat fonts, derived
+ * from glyph_dsc[].adv_w via (adv_w + 8) >> 4. Summing advances without
+ * kerning is conservative for the header status strings (kerning is zero or
+ * negative after LVGL rounding for these characters) and matches the
  * measured bundled widths. */
+static int test_montserrat_width(const uint8_t adv_px[95], const char *text)
+{
+    int width = 0;
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+        if (*p < 32u || *p > 126u) {
+            return -1;
+        }
+        width += adv_px[*p - 32u];
+    }
+    return width;
+}
+
+static int test_montserrat_8_width(const char *text)
+{
+    static const uint8_t adv_px[95] = {
+        2, 2, 3, 6, 5, 7, 6, 2, 3, 3, 3, 5, 2, 3, 2, 3,
+        5, 3, 5, 5, 5, 5, 5, 5, 5, 5, 2, 2, 5, 5, 5, 5,
+        8, 6, 6, 6, 7, 5, 5, 6, 7, 3, 4, 6, 5, 8, 7, 7,
+        6, 7, 6, 5, 5, 6, 6, 9, 5, 5, 5, 3, 3, 3, 5, 4,
+        5, 5, 5, 5, 5, 5, 3, 6, 5, 2, 2, 5, 2, 8, 5, 5,
+        5, 5, 3, 4, 3, 5, 5, 7, 4, 5, 4, 3, 2, 3, 5
+    };
+    return test_montserrat_width(adv_px, text);
+}
+
 static int test_montserrat_10_width(const char *text)
 {
     static const uint8_t adv_px[95] = {
@@ -1423,14 +1483,7 @@ static int test_montserrat_10_width(const char *text)
         6, 6, 7, 6, 7, 6, 4, 7, 7, 3, 3, 6, 3, 11, 7, 6,
         7, 7, 4, 5, 4, 7, 6, 9, 6, 6, 5, 4, 3, 4, 6
     };
-    int width = 0;
-    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
-        if (*p < 32u || *p > 126u) {
-            return -1;
-        }
-        width += adv_px[*p - 32u];
-    }
-    return width;
+    return test_montserrat_width(adv_px, text);
 }
 
 static bool test_visible_text_object_bg(const char *text, uint32_t expected)
@@ -1453,8 +1506,15 @@ static bool test_checkbox_style_ok(const char *text)
         if (s_lv_pool[i].in_use && s_lv_pool[i].is_checkbox &&
             strcmp(s_lv_pool[i].text, text) == 0 &&
             lv_obj_is_visible(&s_lv_pool[i])) {
-            return s_lv_pool[i].pad_all == 0 &&
-                   s_lv_pool[i].pad_all_indicator == 0;
+            return s_lv_pool[i].pad_all ==
+                       (int32_t)PW_FORM_CHECKBOX_PAD_ALL_PX &&
+                   s_lv_pool[i].pad_all_indicator == 0 &&
+                   s_lv_pool[i].font == &lv_font_montserrat_8 &&
+                   s_lv_pool[i].height ==
+                       (int32_t)PW_FORM_CHECKBOX_HEIGHT_PX &&
+                   s_lv_pool[i].height >=
+                       (int32_t)PW_FORM_CHECKBOX_LINE_HEIGHT_PX +
+                           2 * s_lv_pool[i].pad_all;
         }
     }
     return false;
@@ -1490,6 +1550,110 @@ static struct _lv_obj_t *test_find_visible_label(const char *text)
     return NULL;
 }
 
+static bool test_label_font_height(const char *text, const lv_font_t *font,
+                                   int32_t height)
+{
+    struct _lv_obj_t *label = test_find_visible_label(text);
+    return label && label->font == font && label->height == height;
+}
+
+static size_t test_visible_textarea_font_height_count(const lv_font_t *font,
+                                                      int32_t height)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        if (s_lv_pool[i].in_use && s_lv_pool[i].is_textarea &&
+            lv_obj_is_visible(&s_lv_pool[i]) &&
+            s_lv_pool[i].font == font &&
+            s_lv_pool[i].height == height) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static bool test_visible_confirm_card_ok(const char *text)
+{
+    struct _lv_obj_t *label = test_find_visible_label(text);
+    if (!label || !label->parent || !label->parent->parent) {
+        return false;
+    }
+    struct _lv_obj_t *card = label->parent->parent;
+    return label->font == &lv_font_montserrat_10 &&
+           label->height == (int32_t)PW_CARD_LINE_HEIGHT_PX &&
+           card->height == (int32_t)PW_CONFIRM_CARD_HEIGHT_PX &&
+           card->height >= label->height + 2 * (int32_t)PW_CARD_BORDER_PX +
+                                2 * (int32_t)PW_TEXT_TARGET_PAD_Y_PX;
+}
+
+static bool test_visible_message_card_ok(const char *text)
+{
+    struct _lv_obj_t *label = test_find_visible_label(text);
+    if (!label || !label->parent || !label->parent->parent) {
+        return false;
+    }
+    struct _lv_obj_t *card = label->parent->parent;
+    return label->font == &lv_font_montserrat_10 &&
+           label->height == (int32_t)PW_CARD_LINE_HEIGHT_PX &&
+           card->height == (int32_t)PW_MESSAGE_CARD_HEIGHT_PX &&
+           card->height >= label->height + 2 * (int32_t)PW_CARD_BORDER_PX +
+                                2 * (int32_t)PW_TEXT_TARGET_PAD_Y_PX;
+}
+
+static bool test_title_widths_fit(void)
+{
+    static const char *const titles[] = {
+        "Passwords", "Add Password", "Input Password",
+        "Select Password", "Delete Password"
+    };
+    for (size_t i = 0; i < sizeof(titles) / sizeof(titles[0]); i++) {
+        int width = test_montserrat_10_width(titles[i]);
+        if (width <= 0 || width > (int)PW_HEADER_TITLE_WIDTH_PX) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool test_field_row_font_fit(const char *label_text)
+{
+    struct _lv_obj_t *label = test_find_visible_label(label_text);
+    if (!label || !label->parent || !label->parent->parent) {
+        return false;
+    }
+    bool compact = strcmp(label_text, "Name:") == 0;
+    const lv_font_t *font = compact ? &lv_font_montserrat_8
+                                    : &lv_font_montserrat_10;
+    int32_t line_height = compact ? (int32_t)PW_FORM_NAME_LINE_HEIGHT_PX
+                                  : (int32_t)PW_FIELD_LINE_HEIGHT_PX;
+    if (label->font != font || label->height != line_height ||
+        label->parent->height < line_height) {
+        return false;
+    }
+    struct _lv_obj_t *row = label->parent->parent;
+    for (struct _lv_obj_t *child = row->first_child; child;
+         child = child->next_sibling) {
+        if (child == label->parent || child->is_label) {
+            continue;
+        }
+        if (child->border_width <= 0) {
+            continue;
+        }
+        if (child->height < line_height +
+                                   2 * (int32_t)PW_FIELD_BORDER_PX +
+                                   2 * (int32_t)PW_TEXT_TARGET_PAD_Y_PX) {
+            continue;
+        }
+        for (struct _lv_obj_t *value = child->first_child; value;
+             value = value->next_sibling) {
+            if (value->is_textarea) {
+                return value->font == font && value->height == line_height;
+            }
+        }
+    }
+    return false;
+}
+
 static bool test_list_row_card(const char *name, bool selected, bool muted)
 {
     struct _lv_obj_t *label = test_find_visible_label(name);
@@ -1510,6 +1674,8 @@ static bool test_list_row_card(const char *name, bool selected, bool muted)
         row->bg_color.value != expected_bg ||
         row->border_color.value != expected_border ||
         inner->pad_column < (int32_t)PW_LIST_ROW_INNER_GAP_PX ||
+        label->font != &lv_font_montserrat_10 ||
+        label->height != (int32_t)PW_LIST_ROW_LINE_HEIGHT_PX ||
         label->text_color.value != expected_text) {
         return false;
     }
@@ -1527,10 +1693,14 @@ static bool test_list_row_card(const char *name, bool selected, bool muted)
             accent_ok = true;
         }
         if (child->is_label && strcmp(child->text, ">") == 0) {
+            bool cue_font_ok =
+                child->font == &lv_font_montserrat_10 &&
+                child->height == (int32_t)PW_LIST_ROW_LINE_HEIGHT_PX;
             if (muted) {
-                cue_ok = (child->flags & LV_OBJ_FLAG_HIDDEN) != 0u;
+                cue_ok = cue_font_ok &&
+                         (child->flags & LV_OBJ_FLAG_HIDDEN) != 0u;
             } else {
-                cue_ok = lv_obj_is_visible(child) &&
+                cue_ok = cue_font_ok && lv_obj_is_visible(child) &&
                          child->text_color.value ==
                              (selected ? 0xFFFFFFu : 0x808080u);
             }
@@ -1553,7 +1723,10 @@ static bool test_unlock_stack_geometry(const char *error_text)
         content->height != (int32_t)PW_CONTENT_HEIGHT_PX ||
         content->pad_row != (int32_t)PW_FIELD_ROW_GAP_PX ||
         field_row->height != (int32_t)PW_FIELD_ROW_HEIGHT_PX ||
-        error_label->height != (int32_t)PW_INLINE_ERROR_HEIGHT_PX) {
+        error_label->height != (int32_t)PW_INLINE_ERROR_HEIGHT_PX ||
+        error_label->font != &lv_font_montserrat_8 ||
+        error_label->pad_top != (int32_t)PW_INLINE_ERROR_PAD_Y_PX ||
+        error_label->pad_bottom != (int32_t)PW_INLINE_ERROR_PAD_Y_PX) {
         return false;
     }
     int total = field_row->height + content->pad_row + error_label->height;
@@ -1585,7 +1758,12 @@ static bool test_local_stack_geometry(const char *name_text,
         field_row->width != (int32_t)PW_CONTENT_WIDTH_PX ||
         field_row->height != (int32_t)PW_FIELD_ROW_HEIGHT_PX ||
         error_label->width != (int32_t)PW_CONTENT_WIDTH_PX ||
-        error_label->height != (int32_t)PW_INLINE_ERROR_HEIGHT_PX) {
+        error_label->height != (int32_t)PW_INLINE_ERROR_HEIGHT_PX ||
+        error_label->font != &lv_font_montserrat_8 ||
+        error_label->pad_top != (int32_t)PW_INLINE_ERROR_PAD_Y_PX ||
+        error_label->pad_bottom != (int32_t)PW_INLINE_ERROR_PAD_Y_PX ||
+        name_label->font != &lv_font_montserrat_10 ||
+        name_label->height != (int32_t)PW_CARD_LINE_HEIGHT_PX) {
         return false;
     }
     int total = name_card->height + content->pad_row +
@@ -1667,7 +1845,24 @@ static bool test_only_compact_mode_buttons_visible(void)
             if (child->is_label &&
                 (strcmp(child->text, "Generate") == 0 ||
                  strcmp(child->text, "Manual") == 0)) {
-                label_ok = true;
+                int32_t border = s_lv_pool[i].border_width;
+                int32_t interior = s_lv_pool[i].height - 2 * border;
+                bool border_ok =
+                    border == 0 ||
+                    border == (int32_t)PW_FORM_MODE_FOCUS_BORDER_PX;
+                bool padding_ok =
+                    border == 0
+                        ? interior >=
+                              child->height +
+                                  2 * (int32_t)PW_TEXT_TARGET_PAD_Y_PX
+                        : interior ==
+                                  (int32_t)
+                                      PW_FORM_MODE_FOCUS_CONTENT_HEIGHT_PX &&
+                              interior >= child->height + 2;
+                label_ok =
+                    child->font == &lv_font_montserrat_8 &&
+                    child->height == (int32_t)PW_FORM_MODE_LINE_HEIGHT_PX &&
+                    border_ok && padding_ok;
             }
         }
         if (!label_ok) {
@@ -1761,6 +1956,19 @@ static void test_add_unlock_render_refreshes_after_slow_action(void)
     CHECK(test_no_action_buttons_visible());
     CHECK(test_no_footer_hints_visible());
     CHECK(test_field_row_separated("Name:", true));
+    CHECK(test_field_row_font_fit("Name:"));
+    CHECK(test_visible_textarea_font_height_count(
+              &lv_font_montserrat_8,
+              (int32_t)PW_FORM_NAME_LINE_HEIGHT_PX) == 1u);
+    CHECK(test_visible_textarea_font_height_count(
+              &lv_font_montserrat_10, (int32_t)PW_FIELD_LINE_HEIGHT_PX) == 0u);
+    CHECK(test_label_font_height("Add Password", &lv_font_montserrat_10,
+                                 (int32_t)PW_HEADER_TITLE_LINE_HEIGHT_PX));
+    CHECK(test_label_font_height("Name:", &lv_font_montserrat_8,
+                                 (int32_t)PW_FORM_NAME_LINE_HEIGHT_PX));
+    CHECK(test_label_font_height("Length 16", &lv_font_montserrat_10,
+                                 (int32_t)PW_FORM_LENGTH_LINE_HEIGHT_PX));
+    CHECK(test_title_widths_fit());
 
     struct menu_item *item = current_pw_item();
     type_string(item->user_ctx, "site");
@@ -1772,6 +1980,12 @@ static void test_add_unlock_render_refreshes_after_slow_action(void)
     CHECK(test_no_action_buttons_visible());
     CHECK(test_no_footer_hints_visible());
     CHECK(test_field_row_separated("Local password", true));
+    CHECK(test_field_row_font_fit("Local password"));
+    CHECK(test_visible_textarea_font_height_count(
+              &lv_font_montserrat_10, (int32_t)PW_FIELD_LINE_HEIGHT_PX) == 1u);
+    CHECK(test_visible_textarea_font_height_count(
+              &lv_font_montserrat_8,
+              (int32_t)PW_FORM_NAME_LINE_HEIGHT_PX) == 0u);
 
     type_string(item->user_ctx, "aaaaaaaa");
     CHECK(test_visible_masked_textarea_value_len(8));
@@ -2023,6 +2237,9 @@ static void test_add_form_generate_length_and_charset(void)
     /* Focus on Mode is drawn on the selected segment itself, distinct from
      * the segment's selected accent background. */
     CHECK(test_visible_text_parent_border("Generate", 0xFFFFFF));
+    CHECK(test_visible_text_parent_border_width(
+        "Generate", (int32_t)PW_FORM_MODE_FOCUS_BORDER_PX));
+    CHECK(test_visible_text_parent_border_width("Manual", 0));
     CHECK(test_visible_text_parent_bg("Generate", 0x00AAFF));
     CHECK(!test_visible_text_parent_border("Manual", 0xFFFFFF));
     CHECK(test_visible_text_parent_bg("Manual", 0x333333));
@@ -2042,6 +2259,9 @@ static void test_add_form_generate_length_and_charset(void)
     CHECK(!test_visible_text_contains("Upper"));
     CHECK(!test_visible_text_contains("Length 16"));
     CHECK(test_visible_text_parent_border("Manual", 0xFFFFFF));
+    CHECK(test_visible_text_parent_border_width(
+        "Manual", (int32_t)PW_FORM_MODE_FOCUS_BORDER_PX));
+    CHECK(test_visible_text_parent_border_width("Generate", 0));
     CHECK(test_visible_text_parent_bg("Manual", 0x00AAFF));
     CHECK(!test_visible_text_parent_border("Generate", 0xFFFFFF));
     CHECK(test_visible_text_parent_bg("Generate", 0x333333));
@@ -2056,6 +2276,8 @@ static void test_add_form_generate_length_and_charset(void)
     press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Upper */
     CHECK(test_visible_text_parent_bg("Generate", 0x00AAFF));
     CHECK(!test_visible_text_parent_border("Generate", 0xFFFFFF));
+    CHECK(test_visible_text_parent_border_width("Generate", 0));
+    CHECK(test_visible_text_parent_border_width("Manual", 0));
     /* Space toggles a focused checkbox just like Left/Right. */
     CHECK(keyboard_gui_passwords_handle_input(item->user_ctx,
                                               INPUT_EVENT_KEYCODE, ' '));
@@ -2105,6 +2327,7 @@ static void test_add_form_generate_length_and_charset(void)
     CHECK(s_lock_calls == 0);
     CHECK(password_manager_is_unlocked());
     CHECK(test_visible_text_contains("Saved: site"));
+    CHECK(test_visible_message_card_ok("Saved: site"));
     CHECK(!test_any_text_contains("aaaaaaaa"));
 
     /* Done -> fresh form while visit auth remains unlocked (no prompt/lock). */
@@ -2152,6 +2375,12 @@ static void test_add_form_manual_and_name_validation(void)
     CHECK(test_visible_text_exact("Password"));
     CHECK(!test_visible_text_contains("Upper"));
     CHECK(test_no_action_buttons_visible());
+    CHECK(test_field_row_font_fit("Password"));
+    CHECK(test_visible_textarea_font_height_count(
+              &lv_font_montserrat_10, (int32_t)PW_FIELD_LINE_HEIGHT_PX) == 1u);
+    CHECK(test_visible_textarea_font_height_count(
+              &lv_font_montserrat_8,
+              (int32_t)PW_FORM_NAME_LINE_HEIGHT_PX) == 1u);
     press_event(item->user_ctx, INPUT_EVENT_DOWN_ARROW); /* Manual field */
     CHECK(test_field_row_separated("Password", true));
 
@@ -2535,6 +2764,11 @@ static void test_unlock_error_and_lockout_display(void)
     press_enter_rejected(item->user_ctx);
     CHECK(test_visible_text_exact("Use 8-64 chars, no spaces"));
     CHECK(test_visible_text_exact("Locked 60s"));
+    CHECK(test_label_font_height("Locked 60s", &lv_font_montserrat_8,
+                                 (int32_t)PW_HEADER_STATUS_LINE_HEIGHT_PX));
+    CHECK(test_label_font_height("Use 8-64 chars, no spaces",
+                                 &lv_font_montserrat_8,
+                                 (int32_t)PW_INLINE_ERROR_HEIGHT_PX));
     CHECK(test_unlock_stack_geometry("Use 8-64 chars, no spaces"));
     CHECK(!test_any_text_contains("Locked 60s  "));
     CHECK(test_no_footer_hints_visible());
@@ -2549,9 +2783,9 @@ static void test_unlock_error_and_lockout_display(void)
     CHECK(test_visible_text_exact("Locked 60s"));
     CHECK(test_unlock_stack_geometry("Wrong password"));
     CHECK(!test_any_text_contains("Wrong password  Locked"));
-    CHECK(test_montserrat_10_width("Wrong password") <=
+    CHECK(test_montserrat_8_width("Wrong password") <=
           (int)PW_HEADER_STATUS_WIDTH_PX);
-    CHECK(test_montserrat_10_width("Locked 60s") <=
+    CHECK(test_montserrat_8_width("Locked 60s") <=
           (int)PW_HEADER_STATUS_WIDTH_PX);
     CHECK(!test_visible_masked_textarea_value_len(8));
     CHECK(s_add_calls == 0);
@@ -2601,7 +2835,7 @@ static void test_lockout_status_priority_and_width(void)
         "120/120"
     };
     for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
-        int width = test_montserrat_10_width(patterns[i]);
+        int width = test_montserrat_8_width(patterns[i]);
         CHECK(width > 0);
         CHECK(width <= (int)PW_HEADER_STATUS_WIDTH_PX);
     }
@@ -2611,18 +2845,21 @@ static void test_lockout_status_priority_and_width(void)
     for (uint32_t seconds = 1u; seconds <= PM_LOCKOUT_MAX_S; seconds++) {
         char lockout[24];
         snprintf(lockout, sizeof(lockout), "Locked %us", (unsigned)seconds);
-        int width = test_montserrat_10_width(lockout);
+        int width = test_montserrat_8_width(lockout);
         CHECK(width > 0);
         CHECK(width <= (int)PW_HEADER_STATUS_WIDTH_PX);
     }
-    CHECK(test_montserrat_10_width("Locked 60s") > 0);
-    CHECK(test_montserrat_10_width("Locked 60s") <=
+    CHECK(test_montserrat_8_width("Locked 60s") > 0);
+    CHECK(test_montserrat_8_width("Locked 60s") <=
           (int)PW_HEADER_STATUS_WIDTH_PX);
     /* Concatenating any error with lockout would overflow the 150 px box and
      * clip the seconds tail, so the UI must never render a combined string. */
-    CHECK(test_montserrat_10_width("Wrong password  Locked 60s") >
+    /* Every single status fits the 150 px box with the 8 px font; the
+     * longest error-plus-lockout string still overflows it, and behavior
+     * tests/static checks require lockout to be rendered alone. */
+    CHECK(test_montserrat_8_width("Wrong password  Locked 60s") <=
           (int)PW_HEADER_STATUS_WIDTH_PX);
-    CHECK(test_montserrat_10_width("Use 8-64 chars, no spaces  Locked 60s") >
+    CHECK(test_montserrat_8_width("Use 8-64 chars, no spaces  Locked 60s") >
           (int)PW_HEADER_STATUS_WIDTH_PX);
 
     reset_pm_stubs();
@@ -2636,7 +2873,7 @@ static void test_lockout_status_priority_and_width(void)
     type_string(item->user_ctx, "site");
     press_enter(item->user_ctx); /* valid form -> unlock prompt while locked */
     CHECK(test_visible_text_exact("Locked 60s"));
-    CHECK(test_montserrat_10_width("Locked 60s") <=
+    CHECK(test_montserrat_8_width("Locked 60s") <=
           (int)PW_HEADER_STATUS_WIDTH_PX);
 
     /* Validation error while locked: header keeps the readable lockout, and
@@ -2645,7 +2882,7 @@ static void test_lockout_status_priority_and_width(void)
     CHECK(test_visible_text_exact("Locked 60s"));
     CHECK(test_visible_text_exact("Use 8-64 chars, no spaces"));
     CHECK(!test_any_text_contains("Locked 60s  "));
-    CHECK(test_montserrat_10_width("Use 8-64 chars, no spaces") <=
+    CHECK(test_montserrat_8_width("Use 8-64 chars, no spaces") <=
           (int)PW_CONTENT_WIDTH_PX);
 
     /* Back to the Add form with lockout active: there is no inline line, so
@@ -2784,9 +3021,9 @@ static void test_deleted_status_truncation_marker(void)
     CHECK(s_delete_calls == 1);
     CHECK(test_visible_text_exact("Deleted WWWWWWW.."));
     CHECK(!test_visible_text_contains("Deleted WWWWWWWWW"));
-    CHECK(test_montserrat_10_width("Deleted WWWWWWW..") <=
+    CHECK(test_montserrat_8_width("Deleted WWWWWWW..") <=
           (int)PW_HEADER_STATUS_WIDTH_PX);
-    CHECK(test_montserrat_10_width("Deleted WWWWWWWWWWWWWWW") >
+    CHECK(test_montserrat_8_width("Deleted WWWWWWWWWWWWWWW") >
           (int)PW_HEADER_STATUS_WIDTH_PX);
 }
 
@@ -3257,6 +3494,7 @@ static void test_enter_feedback_password_acceptance(void)
     item = current_pw_item();
     CHECK(press_menu_enter()); /* select alpha -> confirm accepted */
     CHECK(test_visible_text_contains("Delete alpha?"));
+    CHECK(test_visible_confirm_card_ok("Delete alpha?"));
     menu_enter_feedback_cancel();
     CHECK(menu_state_process_event(INPUT_EVENT_ESC, 0));
     CHECK(test_visible_text_exact("alpha"));

@@ -37,7 +37,7 @@
 #define PW_LIST_RETRY_LIMIT   4
 #define PW_MASK_MAX_STARS     28u
 /* Longest deleted-name prefix shown in the 150 px header: "Deleted " + 7
- * chars + ".." = 126 px worst case with lv_font_montserrat_10. */
+ * chars + ".." = 101 px worst case with the 8 px header status font. */
 #define PW_DELETED_NAME_MAX_CHARS 7u
 
 #define PW_COLOR_HEADER       0x202020u
@@ -118,7 +118,7 @@ typedef struct {
     lv_obj_t *status_label;
     lv_obj_t *content;
 
-    /* Single-field auth/unlock screens have room for a separate 11 px error
+    /* Single-field auth/unlock screens have room for a separate 14 px error
      * line while the header stays reserved for lockout remaining. */
     lv_obj_t *inline_error_label;
 
@@ -259,7 +259,8 @@ static void password_gui_mode_segment_style(lv_obj_t *btn, bool selected, bool f
     lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(btn,
                               lv_color_hex(selected ? PW_COLOR_ACCENT : PW_COLOR_CARD_ALT), 0);
-    lv_obj_set_style_border_width(btn, focused ? 1 : 0, 0);
+    lv_obj_set_style_border_width(
+        btn, focused ? PW_FORM_MODE_FOCUS_BORDER_PX : 0, 0);
     lv_obj_set_style_border_color(btn,
                                   lv_color_hex(focused ? PW_COLOR_TEXT : PW_COLOR_CARD_ALT), 0);
 }
@@ -364,7 +365,7 @@ static lv_obj_t *password_gui_make_button(lv_obj_t *parent, int width, int heigh
 }
 
 static lv_obj_t *password_gui_make_textarea(lv_obj_t *parent, int width, int height,
-                                            bool secret)
+                                            bool secret, const lv_font_t *font)
 {
     if (!parent) {
         return NULL;
@@ -383,7 +384,7 @@ static lv_obj_t *password_gui_make_textarea(lv_obj_t *parent, int width, int hei
     lv_obj_set_style_border_width(field, 0, 0);
     lv_obj_set_style_pad_all(field, 0, 0);
     lv_obj_set_style_text_color(field, lv_color_hex(PW_COLOR_TEXT), 0);
-    lv_obj_set_style_text_font(field, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(field, font, 0);
     lv_obj_remove_flag(field, LV_OBJ_FLAG_SCROLLABLE);
     return field;
 }
@@ -406,15 +407,16 @@ static lv_obj_t *password_gui_make_checkbox(lv_obj_t *parent, int width, int hei
     lv_obj_set_style_bg_color(cb, lv_color_hex(PW_COLOR_CARD_ALT), 0);
     lv_obj_set_style_border_width(cb, 0, 0);
     lv_obj_set_style_radius(cb, 2, 0);
-    lv_obj_set_style_pad_all(cb, 0, 0);
+    lv_obj_set_style_pad_all(cb, PW_FORM_CHECKBOX_PAD_ALL_PX, 0);
     /* The default theme gives LV_PART_INDICATOR 2 px padding at 130 DPI,
-     * making an 11 px font produce a 15 px marker and clipping it. Zeroing
-     * indicator padding keeps both marker and label at 11 px. */
+     * making a 10 px marker 14 px and clipping it. Zeroing indicator padding
+     * keeps marker and label at the 10 px Montserrat 8 line inside the 13 px
+     * row; the main padding adds horizontal/vertical breathing room. */
     lv_obj_set_style_pad_all(cb, 0, LV_PART_INDICATOR);
-    lv_obj_set_style_text_font(cb, &lv_font_montserrat_10, LV_PART_INDICATOR);
+    lv_obj_set_style_text_font(cb, &lv_font_montserrat_8, LV_PART_INDICATOR);
     lv_obj_set_style_pad_column(cb, 2, 0);
     lv_obj_set_style_text_color(cb, lv_color_hex(PW_COLOR_TEXT), 0);
-    lv_obj_set_style_text_font(cb, &lv_font_montserrat_10, 0);
+    lv_obj_set_style_text_font(cb, &lv_font_montserrat_8, 0);
     lv_obj_remove_flag(cb, LV_OBJ_FLAG_SCROLLABLE);
     return cb;
 }
@@ -439,6 +441,7 @@ static lv_obj_t *password_gui_make_label(lv_obj_t *parent, const lv_font_t *font
 }
 
 static bool password_gui_make_label_cell(lv_obj_t *parent, int width, int height,
+                                         const lv_font_t *font, int text_height,
                                          lv_obj_t **cell_out,
                                          lv_obj_t **label_out)
 {
@@ -453,9 +456,9 @@ static bool password_gui_make_label_cell(lv_obj_t *parent, int width, int height
     lv_obj_set_flex_flow(cell, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(cell, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
-    lv_obj_t *label = password_gui_make_label(cell, &lv_font_montserrat_10,
-                                              PW_COLOR_MUTED,
-                                              width - 2 * PW_FIELD_LABEL_PAD_PX, 11);
+    lv_obj_t *label = password_gui_make_label(cell, font, PW_COLOR_MUTED,
+                                              width - 2 * PW_FIELD_LABEL_PAD_PX,
+                                              text_height);
     if (!label) {
         return false;
     }
@@ -466,7 +469,8 @@ static bool password_gui_make_label_cell(lv_obj_t *parent, int width, int height
 }
 
 static bool password_gui_make_input_box(lv_obj_t *parent, int width, int height,
-                                        bool secret, lv_obj_t **box_out,
+                                        bool secret, const lv_font_t *font,
+                                        int text_height, lv_obj_t **box_out,
                                         lv_obj_t **value_out)
 {
     lv_obj_t *box = password_gui_make_box(parent, width, height, 0, 0, 0);
@@ -482,7 +486,8 @@ static bool password_gui_make_input_box(lv_obj_t *parent, int width, int height,
     lv_obj_set_flex_align(box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
     int text_width = width - 2 * (PW_FIELD_INPUT_PAD_PX + PW_FIELD_BORDER_PX);
-    lv_obj_t *value = password_gui_make_textarea(box, text_width, 11, secret);
+    lv_obj_t *value = password_gui_make_textarea(box, text_width, text_height,
+                                                 secret, font);
     if (!value) {
         return false;
     }
@@ -497,7 +502,8 @@ static bool password_gui_make_field_row(lv_obj_t *parent, lv_obj_t **row_out,
                                         lv_obj_t **input_box_out,
                                         lv_obj_t **value_out,
                                         int width, int height, int label_width,
-                                        int gap, bool secret)
+                                        int gap, bool secret,
+                                        const lv_font_t *font, int text_height)
 {
     lv_obj_t *row = password_gui_make_box(parent, width, height, 0, 0, gap);
     if (!row) {
@@ -513,12 +519,12 @@ static bool password_gui_make_field_row(lv_obj_t *parent, lv_obj_t **row_out,
     if (input_width <= 0) {
         return false;
     }
-    if (!password_gui_make_label_cell(row, label_width, height,
-                                      label_cell_out, label_out)) {
+    if (!password_gui_make_label_cell(row, label_width, height, font,
+                                      text_height, label_cell_out, label_out)) {
         return false;
     }
-    if (!password_gui_make_input_box(row, input_width, height, secret,
-                                     input_box_out, value_out)) {
+    if (!password_gui_make_input_box(row, input_width, height, secret, font,
+                                     text_height, input_box_out, value_out)) {
         return false;
     }
     *row_out = row;
@@ -568,13 +574,15 @@ static bool password_gui_make_list_row(lv_obj_t *parent, lv_obj_t **row_out,
 
     lv_obj_t *label = password_gui_make_label(inner, &lv_font_montserrat_10,
                                               PW_COLOR_TEXT,
-                                              PW_LIST_LABEL_WIDTH_PX, 11);
+                                              PW_LIST_LABEL_WIDTH_PX,
+                                              PW_LIST_ROW_LINE_HEIGHT_PX);
     if (!label) {
         return false;
     }
     lv_obj_t *cue = password_gui_make_label(inner, &lv_font_montserrat_10,
                                             PW_COLOR_MUTED,
-                                            PW_LIST_ROW_CUE_WIDTH_PX, 11);
+                                            PW_LIST_ROW_CUE_WIDTH_PX,
+                                            PW_LIST_ROW_LINE_HEIGHT_PX);
     if (!cue) {
         return false;
     }
@@ -624,7 +632,7 @@ static bool password_gui_make_card(lv_obj_t *parent, int width, int height,
 
     lv_obj_t *label = password_gui_make_label(
         inner, &lv_font_montserrat_10, PW_COLOR_TEXT,
-        PW_CARD_LABEL_WIDTH_PX(width), 11);
+        PW_CARD_LABEL_WIDTH_PX(width), PW_CARD_LINE_HEIGHT_PX);
     if (!label) {
         return false;
     }
@@ -691,16 +699,15 @@ static password_gui_t *password_gui_create(void)
     lv_obj_set_flex_flow(header_inner, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(header_inner, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
-    gui->title_label = password_gui_make_label(header_inner, &lv_font_montserrat_12,
-                                               PW_COLOR_TEXT,
-                                               PW_HEADER_TITLE_WIDTH_PX,
-                                               PW_HEADER_HEIGHT_PX);
+    gui->title_label = password_gui_make_label(
+        header_inner, &lv_font_montserrat_10, PW_COLOR_TEXT,
+        PW_HEADER_TITLE_WIDTH_PX, PW_HEADER_TITLE_LINE_HEIGHT_PX);
     if (!gui->title_label) {
         goto fail;
     }
-    gui->status_label = password_gui_make_label(header_inner, &lv_font_montserrat_10,
-                                                PW_COLOR_MUTED,
-                                                PW_HEADER_STATUS_WIDTH_PX, 11);
+    gui->status_label = password_gui_make_label(
+        header_inner, &lv_font_montserrat_8, PW_COLOR_MUTED,
+        PW_HEADER_STATUS_WIDTH_PX, PW_HEADER_STATUS_LINE_HEIGHT_PX);
     if (!gui->status_label) {
         goto fail;
     }
@@ -728,7 +735,9 @@ static password_gui_t *password_gui_create(void)
                                      &gui->field_a_input_box, &gui->field_a_value,
                                      PW_CONTENT_WIDTH_PX, PW_FIELD_ROW_HEIGHT_PX,
                                      PW_FIELD_LABEL_WIDTH_PX,
-                                     PW_FIELD_LABEL_GAP_PX, true)) {
+                                     PW_FIELD_LABEL_GAP_PX, true,
+                                     &lv_font_montserrat_10,
+                                     PW_FIELD_LINE_HEIGHT_PX)) {
         goto fail;
     }
     if (!password_gui_make_field_row(gui->content, &gui->field_b_row,
@@ -736,7 +745,9 @@ static password_gui_t *password_gui_create(void)
                                      &gui->field_b_input_box, &gui->field_b_value,
                                      PW_CONTENT_WIDTH_PX, PW_FIELD_ROW_HEIGHT_PX,
                                      PW_FIELD_LABEL_WIDTH_PX,
-                                     PW_FIELD_LABEL_GAP_PX, true)) {
+                                     PW_FIELD_LABEL_GAP_PX, true,
+                                     &lv_font_montserrat_10,
+                                     PW_FIELD_LINE_HEIGHT_PX)) {
         goto fail;
     }
 
@@ -772,12 +783,16 @@ static password_gui_t *password_gui_create(void)
 
     /* Inline error line for single-field auth/unlock prompts. */
     gui->inline_error_label = password_gui_make_label(
-        gui->content, &lv_font_montserrat_10, PW_COLOR_ACCENT,
+        gui->content, &lv_font_montserrat_8, PW_COLOR_ACCENT,
         PW_CONTENT_WIDTH_PX, PW_INLINE_ERROR_HEIGHT_PX);
     if (!gui->inline_error_label) {
         goto fail;
     }
     lv_obj_set_style_text_align(gui->inline_error_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_pad_top(gui->inline_error_label,
+                             PW_INLINE_ERROR_PAD_Y_PX, 0);
+    lv_obj_set_style_pad_bottom(gui->inline_error_label,
+                                PW_INLINE_ERROR_PAD_Y_PX, 0);
 
     /* Combined Add Password form (no action row). */
     gui->form_panel = password_gui_make_box(gui->content, PW_CONTENT_WIDTH_PX,
@@ -796,7 +811,9 @@ static password_gui_t *password_gui_create(void)
                                      PW_CONTENT_WIDTH_PX,
                                      PW_FORM_NAME_ROW_HEIGHT_PX,
                                      PW_FORM_NAME_LABEL_WIDTH_PX,
-                                     PW_FORM_NAME_LABEL_GAP_PX, false)) {
+                                     PW_FORM_NAME_LABEL_GAP_PX, false,
+                                     &lv_font_montserrat_8,
+                                     PW_FORM_NAME_LINE_HEIGHT_PX)) {
         goto fail;
     }
     lv_label_set_text(gui->form_name_label, "Name:");
@@ -816,10 +833,9 @@ static password_gui_t *password_gui_create(void)
     if (!gui->form_gen_btn) {
         goto fail;
     }
-    gui->form_gen_seg_label = password_gui_make_label(gui->form_gen_btn,
-                                                      &lv_font_montserrat_10,
-                                                      PW_COLOR_TEXT,
-                                                      PW_FORM_MODE_SEG_WIDTH_PX, 11);
+    gui->form_gen_seg_label = password_gui_make_label(
+        gui->form_gen_btn, &lv_font_montserrat_8, PW_COLOR_TEXT,
+        PW_FORM_MODE_SEG_WIDTH_PX, PW_FORM_MODE_LINE_HEIGHT_PX);
     if (!gui->form_gen_seg_label) {
         goto fail;
     }
@@ -832,10 +848,9 @@ static password_gui_t *password_gui_create(void)
     if (!gui->form_manual_btn) {
         goto fail;
     }
-    gui->form_manual_seg_label = password_gui_make_label(gui->form_manual_btn,
-                                                         &lv_font_montserrat_10,
-                                                         PW_COLOR_TEXT,
-                                                         PW_FORM_MODE_SEG_WIDTH_PX, 11);
+    gui->form_manual_seg_label = password_gui_make_label(
+        gui->form_manual_btn, &lv_font_montserrat_8, PW_COLOR_TEXT,
+        PW_FORM_MODE_SEG_WIDTH_PX, PW_FORM_MODE_LINE_HEIGHT_PX);
     if (!gui->form_manual_seg_label) {
         goto fail;
     }
@@ -901,7 +916,7 @@ static password_gui_t *password_gui_create(void)
     gui->form_length_label = password_gui_make_label(
         gui->form_length_row, &lv_font_montserrat_10, PW_COLOR_TEXT,
         PW_FORM_OPTIONS_WIDTH_PX - 2 * (PW_FIELD_INPUT_PAD_PX + PW_FIELD_BORDER_PX),
-        11);
+        PW_FORM_LENGTH_LINE_HEIGHT_PX);
     if (!gui->form_length_label) {
         goto fail;
     }
@@ -920,7 +935,9 @@ static password_gui_t *password_gui_create(void)
                                      PW_CONTENT_WIDTH_PX,
                                      PW_FORM_MANUAL_ROW_HEIGHT_PX,
                                      PW_FORM_MANUAL_LABEL_WIDTH_PX,
-                                     PW_FORM_MANUAL_LABEL_GAP_PX, true)) {
+                                     PW_FORM_MANUAL_LABEL_GAP_PX, true,
+                                     &lv_font_montserrat_10,
+                                     PW_FIELD_LINE_HEIGHT_PX)) {
         goto fail;
     }
     lv_label_set_text(gui->form_manual_field_label, "Password");
@@ -1074,7 +1091,7 @@ static void password_gui_reset_flow(password_gui_t *gui)
  * "Locked 60s" (the highest possible lockout value) and every single error
  * message, but not an error-plus-lockout combination. All single-field
  * local-password prompts (Add/Delete unlock, Input/Picker local) render a
- * pending error on the separate 11 px inline line beneath the field and
+ * pending error on the separate 14 px inline line beneath the field and
  * reserve the header for lockout only (blank when no lockout), so the error
  * is never duplicated or hidden by a lockout. Screens without an inline line
  * show lockout while it is active and surface the pending error again once it
@@ -1315,8 +1332,8 @@ static void password_gui_render_message(password_gui_t *gui, const char *message
 
 static void password_gui_render_selected_local(password_gui_t *gui)
 {
-    /* Compact stack: 18 px name card + 2 + 24 px field + 2 + 11 px inline
-     * error = 57 px <= 59 px content height. */
+    /* Compact stack: 18 px name card + 1 + 24 px field + 1 + 14 px inline
+     * error = 58 px <= 59 px content height. */
     lv_obj_set_style_pad_row(gui->content, PW_INPUT_LOCAL_GAP_PX, 0);
     password_gui_set_hidden(gui->name_card, false);
     char name_text[PM_NAME_MAX_LEN + 16];

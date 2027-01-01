@@ -25,6 +25,7 @@ typedef uint8_t lv_opa_t;
 typedef uint32_t lv_style_selector_t;
 typedef uint32_t lv_state_t;
 
+extern const lv_font_t lv_font_montserrat_8;
 extern const lv_font_t lv_font_montserrat_10;
 extern const lv_font_t lv_font_montserrat_12;
 
@@ -94,6 +95,8 @@ void lv_obj_set_style_border_opa(lv_obj_t *obj, lv_opa_t opa, lv_style_selector_
 void lv_obj_set_style_opa(lv_obj_t *obj, lv_opa_t opa, lv_style_selector_t selector);
 void lv_obj_set_style_radius(lv_obj_t *obj, int32_t radius, lv_style_selector_t selector);
 void lv_obj_set_style_pad_all(lv_obj_t *obj, int32_t pad, lv_style_selector_t selector);
+void lv_obj_set_style_pad_top(lv_obj_t *obj, int32_t pad, lv_style_selector_t selector);
+void lv_obj_set_style_pad_bottom(lv_obj_t *obj, int32_t pad, lv_style_selector_t selector);
 void lv_obj_set_style_pad_row(lv_obj_t *obj, int32_t pad, lv_style_selector_t selector);
 void lv_obj_set_style_pad_column(lv_obj_t *obj, int32_t pad, lv_style_selector_t selector);
 void lv_obj_set_style_text_color(lv_obj_t *obj, lv_color_t color, lv_style_selector_t selector);
