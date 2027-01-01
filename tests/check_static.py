@@ -1440,7 +1440,7 @@ def check_password_backup_invariants(root, errors):
                     checkbox_maker_body)):
             errors.append(
                 "keyboard_gui_passwords.c: checkbox indicator padding must be zero "
-                "(prevents a 15 px marker clipping in 11 px rows)"
+                "(prevents the 10 px marker clipping in 13 px rows)"
             )
         if not re.search(
                 r"password_gui_make_checkbox\s*\([^;]*PW_FORM_CHECKBOX_HEIGHT_PX",
@@ -1783,6 +1783,195 @@ def check_password_backup_invariants(root, errors):
             errors.append("password_layout.h: content height must be 59 px")
         if "PW_FIELD_LABEL_GAP_PX >= 4u" not in layout_raw:
             errors.append("password_layout.h: label/input gap must be at least 4 px")
+
+        # #95 typography invariants: every text control uses a bundled font
+        # whose line height leaves vertical padding inside its control; the
+        # header title/status, form controls, inline error and length control
+        # use the compact fonts selected in password_layout.h.
+        for const_decl in (
+                "#define PW_FONT_8_LINE_HEIGHT_PX      10u",
+                "#define PW_FONT_10_LINE_HEIGHT_PX     11u",
+                "#define PW_TEXT_TARGET_PAD_Y_PX       2u",
+                "#define PW_HEADER_TITLE_LINE_HEIGHT_PX PW_FONT_10_LINE_HEIGHT_PX",
+                "#define PW_HEADER_STATUS_LINE_HEIGHT_PX PW_FONT_8_LINE_HEIGHT_PX",
+                "#define PW_LIST_ROW_LINE_HEIGHT_PX    PW_FONT_10_LINE_HEIGHT_PX",
+                "#define PW_FIELD_LINE_HEIGHT_PX       PW_FONT_10_LINE_HEIGHT_PX",
+                "#define PW_CARD_LINE_HEIGHT_PX        PW_FONT_10_LINE_HEIGHT_PX",
+                "#define PW_INLINE_ERROR_LINE_HEIGHT_PX PW_FONT_8_LINE_HEIGHT_PX",
+                "#define PW_FORM_NAME_LINE_HEIGHT_PX   PW_FONT_8_LINE_HEIGHT_PX",
+                "#define PW_FORM_MODE_LINE_HEIGHT_PX   PW_FONT_8_LINE_HEIGHT_PX",
+                "#define PW_FORM_CHECKBOX_LINE_HEIGHT_PX PW_FONT_8_LINE_HEIGHT_PX",
+                "#define PW_FORM_CHECKBOX_PAD_ALL_PX   1u",
+                "#define PW_FORM_LENGTH_LINE_HEIGHT_PX PW_FONT_10_LINE_HEIGHT_PX",
+        ):
+            if const_decl not in layout_raw:
+                errors.append(
+                    "password_layout.h: missing #95 font/padding constant: "
+                    + const_decl
+                )
+        def layout_has_define(name, value):
+            return re.search(
+                r"(?m)^#define\s+" + re.escape(name) + r"\s+" +
+                re.escape(value) + r"\s*$", layout_raw
+            ) is not None
+
+        for name, value in (
+                ("PW_INLINE_ERROR_PAD_Y_PX", "PW_TEXT_TARGET_PAD_Y_PX"),
+                ("PW_INLINE_ERROR_HEIGHT_PX", "14u"),
+                ("PW_FORM_MODE_FOCUS_BORDER_PX", "1u"),
+        ):
+            if not layout_has_define(name, value):
+                errors.append(
+                    "password_layout.h: missing/incorrect #95 define: "
+                    f"{name} {value}"
+                )
+        if re.search(
+                r"_Static_assert\s*\(\s*PW_INLINE_ERROR_HEIGHT_PX\s*>=\s*"
+                r"PW_INLINE_ERROR_LINE_HEIGHT_PX\s*\+\s*2u\s*\*\s*"
+                r"PW_INLINE_ERROR_PAD_Y_PX\s*,",
+                layout_raw) is None:
+            errors.append(
+                "password_layout.h: inline error height/padding assertion missing"
+            )
+        if re.search(
+                r"_Static_assert\s*\(\s*PW_FORM_MODE_SEG_HEIGHT_PX\s*-\s*"
+                r"2u\s*\*\s*PW_FORM_MODE_FOCUS_BORDER_PX\s*>=\s*"
+                r"PW_FONT_8_LINE_HEIGHT_PX\s*\+\s*2u\s*,",
+                layout_raw) is None:
+            errors.append(
+                "password_layout.h: focused mode border content assertion missing"
+            )
+        if re.search(
+                r"lv_obj_set_style_border_width\s*\(\s*btn\s*,\s*"
+                r"focused\s*\?\s*PW_FORM_MODE_FOCUS_BORDER_PX\s*:\s*0\s*,"
+                r"\s*0\s*\)",
+                gui) is None:
+            errors.append(
+                "keyboard_gui_passwords.c: mode focus border must use "
+                "PW_FORM_MODE_FOCUS_BORDER_PX"
+            )
+        for assert_msg in (
+                "Header title must have vertical padding inside the header",
+                "Header status/page cue must have vertical padding inside the header",
+                "List row name/cue must have vertical padding inside the row border",
+                "Field input text must have vertical padding inside its border",
+                "Field label cell text must have vertical padding inside the row",
+                "Name card text must have vertical padding inside the card border",
+                "Confirmation card text must have vertical padding inside the card border",
+                "Message card text must have vertical padding inside the card border",
+                "Inline error line must have vertical padding for its font",
+                "Add form name input text must have vertical padding inside its border",
+                "Mode segment labels must have vertical padding inside the segment",
+                "Mode segment focused border must leave padding inside the segment",
+                "Mode segment focused content must keep at least 1 px each side",
+                "Checkbox row label and indicator must fit with vertical breathing room",
+                "Checkbox indicator must not exceed the row height",
+                "Length control text must have vertical padding inside its box",
+                "Manual password field text must have vertical padding inside its box",
+        ):
+            if assert_msg not in layout_raw:
+                errors.append(
+                    "password_layout.h: missing #95 static assertion: "
+                    + assert_msg
+                )
+        # No Password screen may use the oversized 12/14 px Montserrat fonts.
+        for big_font in ("lv_font_montserrat_12", "lv_font_montserrat_14"):
+            if big_font in gui:
+                errors.append(
+                    "keyboard_gui_passwords.c: oversized Password UI font "
+                    + big_font
+                )
+        required_font_patterns = (
+            ("header title Montserrat 10",
+             r"password_gui_make_label\s*\(\s*header_inner\s*,\s*"
+             r"&lv_font_montserrat_10\s*,\s*PW_COLOR_TEXT\s*,\s*"
+             r"PW_HEADER_TITLE_WIDTH_PX\s*,\s*"
+             r"PW_HEADER_TITLE_LINE_HEIGHT_PX\s*\)"),
+            ("header status Montserrat 8",
+             r"password_gui_make_label\s*\(\s*header_inner\s*,\s*"
+             r"&lv_font_montserrat_8\s*,\s*PW_COLOR_MUTED\s*,\s*"
+             r"PW_HEADER_STATUS_WIDTH_PX\s*,\s*"
+             r"PW_HEADER_STATUS_LINE_HEIGHT_PX\s*\)"),
+            ("inline error Montserrat 8",
+             r"password_gui_make_label\s*\(\s*gui->content\s*,\s*"
+             r"&lv_font_montserrat_8\s*,\s*PW_COLOR_ACCENT\s*,\s*"
+             r"PW_CONTENT_WIDTH_PX\s*,\s*"
+             r"PW_INLINE_ERROR_HEIGHT_PX\s*\)"),
+            ("Generate segment label Montserrat 8",
+             r"gui->form_gen_btn\s*,\s*&lv_font_montserrat_8\s*,\s*"
+             r"PW_COLOR_TEXT\s*,\s*PW_FORM_MODE_SEG_WIDTH_PX\s*,\s*"
+             r"PW_FORM_MODE_LINE_HEIGHT_PX"),
+            ("Manual segment label Montserrat 8",
+             r"gui->form_manual_btn\s*,\s*&lv_font_montserrat_8\s*,\s*"
+             r"PW_COLOR_TEXT\s*,\s*PW_FORM_MODE_SEG_WIDTH_PX\s*,\s*"
+             r"PW_FORM_MODE_LINE_HEIGHT_PX"),
+            ("Length label Montserrat 10",
+             r"gui->form_length_row\s*,\s*&lv_font_montserrat_10\s*,\s*"
+             r"PW_COLOR_TEXT\s*,\s*"
+             r"PW_FORM_OPTIONS_WIDTH_PX\s*-\s*2\s*\*\s*"
+             r"\(\s*PW_FIELD_INPUT_PAD_PX\s*\+\s*PW_FIELD_BORDER_PX\s*\)"
+             r"\s*,\s*PW_FORM_LENGTH_LINE_HEIGHT_PX"),
+        )
+        for label, pattern in required_font_patterns:
+            if re.search(pattern, gui) is None:
+                errors.append(
+                    f"keyboard_gui_passwords.c: {label} assignment missing"
+                )
+        if re.search(
+                r"lv_obj_set_style_text_font\s*\(\s*cb\s*,\s*"
+                r"&lv_font_montserrat_8\s*,\s*LV_PART_INDICATOR\s*\)",
+                gui) is None or re.search(
+                r"lv_obj_set_style_text_font\s*\(\s*cb\s*,\s*"
+                r"&lv_font_montserrat_8\s*,\s*0\s*\)", gui) is None:
+            errors.append(
+                "keyboard_gui_passwords.c: checkbox label/indicator must use "
+                "Montserrat 8"
+            )
+        if (re.search(
+                r"lv_obj_set_style_pad_all\s*\(\s*cb\s*,\s*"
+                r"PW_FORM_CHECKBOX_PAD_ALL_PX\s*,\s*0\s*\)", gui) is None):
+            errors.append(
+                "keyboard_gui_passwords.c: checkbox row padding must use "
+                "PW_FORM_CHECKBOX_PAD_ALL_PX"
+            )
+        if (re.search(
+                r"lv_obj_set_style_pad_top\s*\(\s*gui->inline_error_label\s*,"
+                r"\s*PW_INLINE_ERROR_PAD_Y_PX\s*,\s*0\s*\)", gui) is None or
+                re.search(
+                r"lv_obj_set_style_pad_bottom\s*\(\s*gui->inline_error_label"
+                r"\s*,\s*PW_INLINE_ERROR_PAD_Y_PX\s*,\s*0\s*\)",
+                gui) is None):
+            errors.append(
+                "keyboard_gui_passwords.c: inline error label must use "
+                "PW_INLINE_ERROR_PAD_Y_PX vertical padding"
+            )
+        for field_call in (
+                r"PW_FORM_NAME_ROW_HEIGHT_PX[\s\S]*?"
+                r"PW_FORM_NAME_LABEL_GAP_PX\s*,\s*false\s*,\s*"
+                r"&lv_font_montserrat_8\s*,\s*PW_FORM_NAME_LINE_HEIGHT_PX",
+                r"PW_FIELD_ROW_HEIGHT_PX[\s\S]*?PW_FIELD_LABEL_GAP_PX\s*,\s*"
+                r"true\s*,\s*&lv_font_montserrat_10\s*,\s*"
+                r"PW_FIELD_LINE_HEIGHT_PX",
+                r"PW_FORM_MANUAL_ROW_HEIGHT_PX[\s\S]*?"
+                r"PW_FORM_MANUAL_LABEL_GAP_PX\s*,\s*true\s*,\s*"
+                r"&lv_font_montserrat_10\s*,\s*PW_FIELD_LINE_HEIGHT_PX",
+        ):
+            if re.search(field_call, gui) is None:
+                errors.append(
+                    "keyboard_gui_passwords.c: field row font/line-height "
+                    "wiring missing"
+                )
+        sdkconfig_path = root / "sdkconfig"
+        if not sdkconfig_path.is_file():
+            errors.append("missing sdkconfig")
+        else:
+            sdkconfig_text = sdkconfig_path.read_text(encoding="utf-8")
+            for en in ("CONFIG_LV_FONT_MONTSERRAT_8=y",
+                       "CONFIG_LV_FONT_MONTSERRAT_10=y"):
+                if en not in sdkconfig_text:
+                    errors.append(
+                        "sdkconfig: Password UI font must stay enabled: " + en
+                    )
 
     if not picker_src.is_file() or not picker_hdr.is_file():
         errors.append("missing password_picker_policy.c/.h")
