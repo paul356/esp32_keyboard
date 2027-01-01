@@ -2605,13 +2605,19 @@ static void test_lockout_status_priority_and_width(void)
         CHECK(width > 0);
         CHECK(width <= (int)PW_HEADER_STATUS_WIDTH_PX);
     }
-    for (uint32_t seconds = 1u; seconds <= 3600u; seconds++) {
+    CHECK(PM_LOCKOUT_THRESHOLD == 5u);
+    CHECK(PM_LOCKOUT_BASE_S == 60u);
+    CHECK(PM_LOCKOUT_MAX_S == 60u);
+    for (uint32_t seconds = 1u; seconds <= PM_LOCKOUT_MAX_S; seconds++) {
         char lockout[24];
         snprintf(lockout, sizeof(lockout), "Locked %us", (unsigned)seconds);
         int width = test_montserrat_10_width(lockout);
         CHECK(width > 0);
         CHECK(width <= (int)PW_HEADER_STATUS_WIDTH_PX);
     }
+    CHECK(test_montserrat_10_width("Locked 60s") > 0);
+    CHECK(test_montserrat_10_width("Locked 60s") <=
+          (int)PW_HEADER_STATUS_WIDTH_PX);
     /* Concatenating any error with lockout would overflow the 150 px box and
      * clip the seconds tail, so the UI must never render a combined string. */
     CHECK(test_montserrat_10_width("Wrong password  Locked 60s") >
@@ -2620,7 +2626,7 @@ static void test_lockout_status_priority_and_width(void)
           (int)PW_HEADER_STATUS_WIDTH_PX);
 
     reset_pm_stubs();
-    s_lockout_remaining = 3600;
+    s_lockout_remaining = 60;
     lv_test_reset();
     menu_state_init();
     menu_return_to_keyboard_mode();
@@ -2629,16 +2635,16 @@ static void test_lockout_status_priority_and_width(void)
     struct menu_item *item = current_pw_item();
     type_string(item->user_ctx, "site");
     press_enter(item->user_ctx); /* valid form -> unlock prompt while locked */
-    CHECK(test_visible_text_exact("Locked 3600s"));
-    CHECK(test_montserrat_10_width("Locked 3600s") <=
+    CHECK(test_visible_text_exact("Locked 60s"));
+    CHECK(test_montserrat_10_width("Locked 60s") <=
           (int)PW_HEADER_STATUS_WIDTH_PX);
 
     /* Validation error while locked: header keeps the readable lockout, and
      * the single-field prompt shows the error on its separate inline line. */
     press_enter_rejected(item->user_ctx);
-    CHECK(test_visible_text_exact("Locked 3600s"));
+    CHECK(test_visible_text_exact("Locked 60s"));
     CHECK(test_visible_text_exact("Use 8-64 chars, no spaces"));
-    CHECK(!test_any_text_contains("Locked 3600s  "));
+    CHECK(!test_any_text_contains("Locked 60s  "));
     CHECK(test_montserrat_10_width("Use 8-64 chars, no spaces") <=
           (int)PW_CONTENT_WIDTH_PX);
 
@@ -2648,7 +2654,7 @@ static void test_lockout_status_priority_and_width(void)
     CHECK(current_menu_is("Add Password"));
     press_backspace_n(item->user_ctx, 4);
     press_enter_rejected(item->user_ctx);
-    CHECK(test_visible_text_exact("Locked 3600s"));
+    CHECK(test_visible_text_exact("Locked 60s"));
     CHECK(!test_visible_text_contains("Name 1-15 printable"));
     CHECK(!test_any_text_contains("Name 1-15 printable  Locked"));
 

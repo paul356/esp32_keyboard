@@ -82,10 +82,12 @@ extern "C" {
 #define PM_RECORD_BLOB_MIN       (PM_RECORD_CIPHER_OFFSET(PM_NAME_MIN_LEN) + PM_RECORD_PASSWORD_MIN + PM_TAG_LEN)
 #define PM_RECORD_BLOB_MAX       (PM_RECORD_CIPHER_OFFSET(PM_NAME_MAX_LEN) + PM_RECORD_PASSWORD_MAX + PM_TAG_LEN)
 
-/* Lockout policy (RAM only) */
+/* Lockout policy (RAM only; a reboot clears the counter and lock).
+ * The lock duration is fixed at 60 s: the first four consecutive failures
+ * do not lock, the fifth and every later failure lock for 60 s. */
 #define PM_LOCKOUT_THRESHOLD   5u
 #define PM_LOCKOUT_BASE_S      60u
-#define PM_LOCKOUT_MAX_S       3600u
+#define PM_LOCKOUT_MAX_S       60u
 
 typedef enum {
     PM_OK = 0,
@@ -214,7 +216,9 @@ bool pm_output_job_take_payload(pm_output_job_t *job,
                                 size_t *out_len);
 bool pm_output_job_complete(pm_output_job_t *job, pm_status_t result);
 
-/* Lockout policy. */
+/* Fixed-window lockout policy: duration is 0 before PM_LOCKOUT_THRESHOLD
+ * consecutive failures and 60 s (capped by PM_LOCKOUT_MAX_S) from the
+ * threshold onward; a success resets the counter and lock. */
 void pm_lockout_init(pm_lockout_t *state);
 bool pm_lockout_can_attempt(pm_lockout_t *state, uint64_t now_ms);
 uint32_t pm_lockout_record_failure(pm_lockout_t *state, uint64_t now_ms);

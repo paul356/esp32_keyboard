@@ -2018,7 +2018,7 @@ static void test_status_precedence_lockout_and_busy(void)
     CHECK(env.pbkdf2_calls == kdf_before);
     CHECK(result_remaining(result) == 59u);
 
-    /* Expiry then failure doubles to 120 s, continuing to 3600 s cap. */
+    /* Expiry then every further failure still locks for the fixed 60 s cap. */
     env.now_ms += 59000;
     CHECK(pm_vault_lockout_remaining_s(&vault) == 0);
     len = make_frame(frame, sizeof(frame), PM_ADMIN_OPCODE_ADD,
@@ -2026,19 +2026,18 @@ static void test_status_precedence_lockout_and_busy(void)
                      wrong, NULL, "Fail", "Secret1!");
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_BAD_AUTH);
-    CHECK(result_remaining(result) == 120u);
-    const uint32_t durations[] = { 240, 480, 960, 1920, 3600, 3600 };
-    for (size_t i = 0; i < sizeof(durations) / sizeof(durations[0]); i++) {
+    CHECK(result_remaining(result) == 60u);
+    for (size_t i = 0; i < 20; i++) {
         env.now_ms += (uint64_t)result_remaining(result) * 1000u;
         run_admin(&vault, frame, len, false, result);
         check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_BAD_AUTH);
-        CHECK(result_remaining(result) == durations[i]);
+        CHECK(result_remaining(result) == 60u);
     }
     /* Locked response reports remaining and skips PBKDF2. */
     kdf_before = env.pbkdf2_calls;
     run_admin(&vault, frame, len, false, result);
     check_result(result, PM_ADMIN_OPCODE_ADD, PM_ADMIN_STATUS_LOCKED);
-    CHECK(result_remaining(result) == 3600u);
+    CHECK(result_remaining(result) == 60u);
     CHECK(env.pbkdf2_calls == kdf_before);
     CHECK(kv_get(&env, "Fail") == NULL);
 
