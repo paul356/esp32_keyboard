@@ -942,6 +942,95 @@ def _char_registration_ok(code, uuid_name, perm, prop):
     return False
 
 
+def check_password_lockout_policy_invariants(root, errors):
+    policy_hdr_path = root / "components" / "password_manager" / "include" / "password_policy.h"
+    policy_src_path = root / "components" / "password_manager" / "password_policy.c"
+    admin_src_path = root / "components" / "password_manager" / "password_admin.c"
+    gui_path = root / "components" / "display" / "keyboard_gui_passwords.c"
+
+    if not policy_hdr_path.is_file() or not policy_src_path.is_file():
+        errors.append("missing password_policy.c/.h for lockout policy")
+        return
+
+    policy_hdr_raw = policy_hdr_path.read_text(encoding="utf-8")
+    policy_hdr = strip_c(policy_hdr_raw)
+    policy_src = strip_c(policy_src_path.read_text(encoding="utf-8"))
+    for name, value in (
+        ("PM_LOCKOUT_THRESHOLD", "5u"),
+        ("PM_LOCKOUT_BASE_S", "60u"),
+        ("PM_LOCKOUT_MAX_S", "60u"),
+    ):
+        if not re.search(
+            r"#\s*define\s+" + name + r"\s+" + re.escape(value) + r"\b",
+            policy_hdr,
+        ):
+            errors.append(f"password_policy.h: {name} must be {value}")
+
+    duration_body = _c_function_body(policy_src, "pm_lockout_duration_s")
+    if not duration_body:
+        errors.append("password_policy.c: missing pm_lockout_duration_s")
+    else:
+        for needed in ("PM_LOCKOUT_THRESHOLD", "PM_LOCKOUT_BASE_S", "PM_LOCKOUT_MAX_S"):
+            if needed not in duration_body:
+                errors.append(
+                    f"password_policy.c: pm_lockout_duration_s must use {needed}"
+                )
+        for pattern, label in (
+            (r"\bexponent\b", "exponent"),
+            (r"\bwhile\b", "looping escalation"),
+            (r"\*\s*2", "doubling escalation"),
+            (r"<<\s*", "shift escalation"),
+            (r"\bdoubl", "doubling escalation"),
+            (r"3600", "3600 s escalation"),
+        ):
+            if re.search(pattern, duration_body):
+                errors.append(
+                    f"password_policy.c: pm_lockout_duration_s must not contain {label}"
+                )
+    if "3600" in policy_src:
+        errors.append("password_policy.c: lockout policy must not reference 3600 s")
+    if re.search(r"exponential|doubling", policy_hdr_raw, re.I):
+        errors.append(
+            "password_policy.h: lockout comments must describe the fixed 60 s cap"
+        )
+
+    if admin_src_path.is_file():
+        admin_src = strip_c(admin_src_path.read_text(encoding="utf-8"))
+        if "PM_LOCKOUT_MAX_S" not in admin_src:
+            errors.append(
+                "password_admin.c: result remaining seconds must clamp via PM_LOCKOUT_MAX_S"
+            )
+    if gui_path.is_file():
+        gui_raw = gui_path.read_text(encoding="utf-8")
+        if "3600" in gui_raw:
+            errors.append(
+                "keyboard_gui_passwords.c: lockout status/comment must not assume 3600 s"
+            )
+
+    doc_paths = [root / "README.md", root / "README_CN.md"]
+    docs_dir = root / "docs"
+    if docs_dir.is_dir():
+        doc_paths.extend(sorted(docs_dir.rglob("*.md")))
+    forbidden_doc = re.compile(r"3600|doubl|exponential|倍增|指数|加倍", re.I)
+    for doc_path in doc_paths:
+        if not doc_path.is_file():
+            continue
+        try:
+            rel = doc_path.relative_to(root)
+        except ValueError:
+            rel = doc_path
+        for lineno, line in enumerate(
+            doc_path.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            if "lockout" not in line.lower() and "锁定" not in line:
+                continue
+            if forbidden_doc.search(line):
+                errors.append(
+                    f"{rel}:{lineno}: lockout docs must describe the fixed 60 s cap, "
+                    "not 3600/escalation"
+                )
+
+
 def check_password_backup_invariants(root, errors):
     header_path = root / "components" / "ble" / "private_include" / "layout_service.h"
     service_path = root / "components" / "ble" / "layout_service.c"
@@ -4388,6 +4477,7 @@ def main():
     check_boot_gate_wiring(root, errors)
     check_mouse_invariants(root, errors)
     check_password_backup_invariants(root, errors)
+    check_password_lockout_policy_invariants(root, errors)
     check_ble_power_and_fsm_invariants(root, errors)
     check_menu_timeout_invariants(root, errors)
     check_menu_enter_feedback_invariants(root, errors)
@@ -4408,6 +4498,7 @@ def main():
         "USB boot gating and deferred-init wiring invariants hold; "
         "mouse report ID/descriptor and mouse-path routing invariants hold; "
         "encrypted vault backup/admin GATT, name-key and read-only invariants hold; "
+        "fixed 60 s local-password lockout cap and non-escalating docs/GUI invariants hold; "
         "BLE battery-idle deinit, pure-C FSM/sequencer, monotonic tokens, teardown sleep-safety and Report Target isolation invariants hold; "
         "menu timeout event/navigation/render refresh, update-rate transitions, typing pause, password timing, "
         "graphical widget (LVGL 9 textarea/checkbox/button/flag, checkbox indicator padding) "

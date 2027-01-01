@@ -1071,13 +1071,14 @@ static void password_gui_reset_flow(password_gui_t *gui)
 
 /* Lockout remaining is the highest-priority header status. It is formatted
  * on its own and never concatenated with an error: the 150 px status box fits
- * "Locked 3600s" (71 px) and every single error message, but not an
- * error-plus-lockout combination. All single-field local-password prompts
- * (Add/Delete unlock, Input/Picker local) render a pending error on the
- * separate 11 px inline line beneath the field and reserve the header for
- * lockout only (blank when no lockout), so the error is never duplicated or
- * hidden by a lockout. Screens without an inline line show lockout while it
- * is active and surface the pending error again once it clears. */
+ * "Locked 60s" (the highest possible lockout value) and every single error
+ * message, but not an error-plus-lockout combination. All single-field
+ * local-password prompts (Add/Delete unlock, Input/Picker local) render a
+ * pending error on the separate 11 px inline line beneath the field and
+ * reserve the header for lockout only (blank when no lockout), so the error
+ * is never duplicated or hidden by a lockout. Screens without an inline line
+ * show lockout while it is active and surface the pending error again once it
+ * clears. */
 static bool password_gui_format_lockout_status(char *buf, size_t cap)
 {
     uint32_t remaining = password_manager_lockout_remaining_s();

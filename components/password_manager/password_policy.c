@@ -560,18 +560,9 @@ bool pm_lockout_can_attempt(pm_lockout_t *state, uint64_t now_ms)
 static uint32_t pm_lockout_duration_s(uint32_t failures)
 {
     if (failures < PM_LOCKOUT_THRESHOLD) {
-        return 0;
+        return 0u;
     }
-    uint32_t exponent = failures - PM_LOCKOUT_THRESHOLD;
     uint32_t duration = PM_LOCKOUT_BASE_S;
-    while (exponent > 0 && duration < PM_LOCKOUT_MAX_S) {
-        if (duration > PM_LOCKOUT_MAX_S / 2u) {
-            duration = PM_LOCKOUT_MAX_S;
-            break;
-        }
-        duration *= 2u;
-        exponent--;
-    }
     if (duration > PM_LOCKOUT_MAX_S) {
         duration = PM_LOCKOUT_MAX_S;
     }

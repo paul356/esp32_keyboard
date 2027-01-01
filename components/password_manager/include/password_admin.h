@@ -61,7 +61,7 @@ extern "C" {
  *   2. reserved canonical name ("meta")                        -> RESERVED_NAME
  *   3. vault state (SETUP initialized / others uninitialized)  -> ALREADY_INITIALIZED / NOT_INITIALIZED
  *   4. concurrent admin command (busy)                         -> BUSY
- *   5. active shared lockout                                   -> LOCKED
+ *   5. active shared lockout (fixed 60 s cap, RAM only)        -> LOCKED
  *   6. shared PBKDF2 authentication/lockout                    -> BAD_AUTH (or LOCKED)
  *   7. vault integrity check (ambiguous names/malformed v3 keys) -> INTERNAL
  *   8. semantic checks (target, duplicate, FULL) and execution -> status

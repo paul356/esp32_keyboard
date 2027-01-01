@@ -1046,6 +1046,9 @@ static void test_meta_and_record_blobs(void)
 static void test_lockout_policy(void)
 {
     pm_lockout_t state;
+    CHECK(PM_LOCKOUT_THRESHOLD == 5u);
+    CHECK(PM_LOCKOUT_BASE_S == 60u);
+    CHECK(PM_LOCKOUT_MAX_S == 60u);
     pm_lockout_init(&state);
     CHECK(!state.locked);
     CHECK(pm_lockout_remaining_s(&state, 0) == 0);
@@ -1055,37 +1058,42 @@ static void test_lockout_policy(void)
     for (uint32_t i = 1; i <= 4; i++) {
         CHECK(pm_lockout_record_failure(&state, now) == 0);
         CHECK(!state.locked);
+        CHECK(pm_lockout_remaining_s(&state, now) == 0);
         CHECK(pm_lockout_can_attempt(&state, now));
     }
     CHECK(pm_lockout_record_failure(&state, now) == 60);
     CHECK(state.locked);
+    CHECK(state.consecutive_failures == PM_LOCKOUT_THRESHOLD);
     CHECK(pm_lockout_remaining_s(&state, now) == 60);
     CHECK(pm_lockout_remaining_s(&state, now + 59999u) == 1);
     CHECK(!pm_lockout_can_attempt(&state, now + 59999u));
     CHECK(state.locked);
     CHECK(pm_lockout_can_attempt(&state, now + 60000u));
     CHECK(!state.locked);
-
-    /* Failure after expiry doubles the lock. */
     now += 60000u;
-    CHECK(pm_lockout_record_failure(&state, now) == 120);
-    CHECK(!pm_lockout_can_attempt(&state, now + 119999u));
-    CHECK(pm_lockout_can_attempt(&state, now + 120000u));
 
-    /* Escalation sequence: 240, 480, 960, 1920, 3600, then capped. */
-    const uint32_t expected[] = { 240, 480, 960, 1920, 3600, 3600, 3600 };
-    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+    /* Every further failure after expiry stays at the fixed 60 s cap. */
+    for (uint32_t i = 0; i < 25; i++) {
         uint32_t duration = pm_lockout_record_failure(&state, now);
-        CHECK(duration == expected[i]);
-        CHECK(pm_lockout_remaining_s(&state, now) == duration);
-        CHECK(!pm_lockout_can_attempt(&state, now + (uint64_t)duration * 1000u - 1u));
-        now += (uint64_t)duration * 1000u;
-        CHECK(pm_lockout_can_attempt(&state, now));
+        CHECK(duration == 60u);
+        CHECK(state.locked);
+        CHECK(state.consecutive_failures == 6u + i);
+        CHECK(pm_lockout_remaining_s(&state, now) == 60u);
+        CHECK(pm_lockout_remaining_s(&state, now + 59999u) == 1u);
+        CHECK(!pm_lockout_can_attempt(&state, now + 59999u));
+        CHECK(state.locked);
+        CHECK(pm_lockout_can_attempt(&state, now + 60000u));
+        CHECK(!state.locked);
+        now += 60000u;
     }
 
-    /* Lockout remains capped while failures keep accruing. */
-    CHECK(pm_lockout_record_failure(&state, now) == 3600);
-    CHECK(state.locked);
+    /* Remaining seconds clamp to PM_LOCKOUT_MAX_S even for a longer deadline. */
+    pm_lockout_t clamped;
+    pm_lockout_init(&clamped);
+    clamped.locked = true;
+    clamped.locked_until_ms = 1000u + (uint64_t)PM_LOCKOUT_MAX_S * 10u * 1000u;
+    CHECK(pm_lockout_remaining_s(&clamped, 1000u) == PM_LOCKOUT_MAX_S);
+    CHECK(pm_lockout_remaining_s(&clamped, 1000u) == 60u);
 
     /* Success resets the failure counter and lock. */
     pm_lockout_record_success(&state);
@@ -1095,15 +1103,15 @@ static void test_lockout_policy(void)
     CHECK(pm_lockout_record_failure(&state, now) == 0);
     CHECK(!state.locked);
 
-    /* A failed attempt during an expired lock window starts from the next count. */
+    /* A failed attempt after an expired lock still locks for 60 s. */
     pm_lockout_init(&state);
     for (uint32_t i = 0; i < 5; i++) {
         CHECK(pm_lockout_record_failure(&state, 0) == (i == 4 ? 60u : 0u));
     }
     CHECK(pm_lockout_can_attempt(&state, 60000));
-    CHECK(pm_lockout_record_failure(&state, 60000) == 120);
+    CHECK(pm_lockout_record_failure(&state, 60000) == 60);
 
-    printf("PASS lockout threshold, expiry and exponential escalation\n");
+    printf("PASS lockout threshold, fixed 60 s cap, expiry, clamp and reset\n");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1477,16 +1485,18 @@ static void test_vault_auth_lockout_and_reboot(void)
     CHECK(pm_vault_lockout_remaining_s(&vault) == 60);
     env.now_ms += 60000;
     CHECK(pm_vault_unlock(&vault, "WrongPass1!", 11) == PM_ERR_AUTH);
-    CHECK(pm_vault_lockout_remaining_s(&vault) == 120);
+    CHECK(pm_vault_lockout_remaining_s(&vault) == 60);
     CHECK(pm_vault_unlock(&vault, local, strlen(local)) == PM_ERR_LOCKED);
 
-    /* Simulated reboot: lockout state is in RAM only, vault records persist. */
+    /* Simulated reboot: RAM-only lockout clears while vault records persist. */
     env.now_ms += 1000;
     pm_vault_t rebooted;
     CHECK(pm_vault_init(&rebooted, &ops) == PM_OK);
     bool initialized = false;
     CHECK(pm_vault_probe(&rebooted, &initialized) == PM_OK && initialized);
     CHECK(pm_vault_lockout_remaining_s(&rebooted) == 0);
+    CHECK(!rebooted.lockout.locked);
+    CHECK(rebooted.lockout.consecutive_failures == 0);
     CHECK(pm_vault_unlock(&rebooted, local, strlen(local)) == PM_OK);
     CHECK(pm_vault_add(&rebooted, "AfterReboot", 11, "RebootPass1!", 12) == PM_OK);
     pm_vault_lock(&rebooted);
@@ -1502,7 +1512,7 @@ static void test_vault_auth_lockout_and_reboot(void)
     CHECK(pm_vault_decrypt(&rebooted, "Site", 4, pw, sizeof(pw), &pw_len) == PM_OK);
     CHECK(strcmp(pw, "StoredPass1!") == 0);
 
-    printf("PASS lockout enforcement, no crypto while locked, reboot persistence\n");
+    printf("PASS lockout enforcement, no crypto while locked, reboot clears lockout\n");
 }
 
 static bool bytes_are_zero(const void *buf, size_t len)
