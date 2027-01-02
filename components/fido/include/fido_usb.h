@@ -31,10 +31,10 @@ extern "C" {
  * main-task path instead. */
 #define FIDO_USB_KEEPALIVE_QUEUE_REQUESTS 8u
 
-/* Maximum deferred response accepted from a worker (U2F responses are <1 KiB;
- * inputs are bounded by the U2F engine and unsupported commands return an
- * immediate CTAPHID error). */
-#define FIDO_USB_DEFERRED_RESPONSE_MAX 1024u
+/* Maximum deferred response accepted from a worker. U2F responses are <1 KiB;
+ * CTAP2 responses (status byte + CBOR) are bounded by
+ * FIDO_SERVICE_MAX_RESPONSE (2048 bytes). */
+#define FIDO_USB_DEFERRED_RESPONSE_MAX 2048u
 
 typedef void (*fido_usb_deferred_notify_fn)(void *ctx);
 

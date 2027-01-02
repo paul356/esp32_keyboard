@@ -251,9 +251,26 @@ static int service_prompt_request(void *ctx, uint32_t token,
     s_prompt_done_ctx = done_ctx;
     portEXIT_CRITICAL(&s_prompt_bridge_lock);
 
-    fido_ui_action_t ui_action = action == FIDO_SERVICE_ACTION_REGISTER
-                                     ? FIDO_UI_ACTION_REGISTER
-                                     : FIDO_UI_ACTION_LOGIN;
+    fido_ui_action_t ui_action;
+    switch (action) {
+    case FIDO_SERVICE_ACTION_REGISTER:
+        ui_action = FIDO_UI_ACTION_REGISTER;
+        break;
+    case FIDO_SERVICE_ACTION_LOGIN:
+        ui_action = FIDO_UI_ACTION_LOGIN;
+        break;
+    case FIDO_SERVICE_ACTION_CTAP2_REGISTER:
+        ui_action = FIDO_UI_ACTION_CTAP2_REGISTER;
+        break;
+    case FIDO_SERVICE_ACTION_CTAP2_LOGIN:
+        ui_action = FIDO_UI_ACTION_CTAP2_LOGIN;
+        break;
+    case FIDO_SERVICE_ACTION_CTAP2_RESET:
+        ui_action = FIDO_UI_ACTION_CTAP2_RESET;
+        break;
+    default:
+        return -1;
+    }
     esp_err_t err =
         fido_ui_prompt_request(ui_action, app_hash, service_prompt_ui_cb,
                                (void *)(uintptr_t)token);
@@ -321,8 +338,8 @@ static esp_err_t backend_get_status(fido_ui_status_t *status)
     status->initializing = snap.lifecycle == FIDO_SERVICE_INITIALIZING ||
                            snap.lifecycle == FIDO_SERVICE_RESETTING;
     status->storage_ok = snap.storage_ok;
-    status->ctap2_supported = false;
-    status->ctap2_enabled = false;
+    status->ctap2_supported = true;
+    status->ctap2_enabled = snap.enabled;
     status->pin_supported = false;
     status->pin_set = false;
     status->pin_locked = false;

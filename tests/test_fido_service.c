@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "fido_common.h"
+#include "fido_crypto.h"
 #include "fido_service_core.h"
 
 static int failures;
@@ -231,8 +232,10 @@ typedef struct {
     int deferred_respond_calls;
     uint32_t resp_cid;
     int resp_rc;
-    uint8_t resp[1024];
+    uint8_t resp[2048];
     uint16_t resp_len;
+    bool check_ssh_hash;
+    uint8_t last_app_hash[FIDO_APP_HASH_SIZE];
     int keepalive_calls;
     uint32_t keepalive_cid[64];
     uint8_t keepalive_status[64];
@@ -334,7 +337,10 @@ static int fake_prompt_request(void *ctx, uint32_t token,
         0x9f, 0x4b, 0x6e, 0x80, 0x20, 0x0d, 0xcb, 0x5e,
         0x5c, 0x32, 0x1c, 0x8a, 0xf1, 0xe2, 0xb1, 0xbf,
     };
-    CHECK(memcmp(app_hash, expected_ssh_hash, FIDO_APP_HASH_SIZE) == 0);
+    memcpy(g_p.last_app_hash, app_hash, FIDO_APP_HASH_SIZE);
+    if (g_p.check_ssh_hash) {
+        CHECK(memcmp(app_hash, expected_ssh_hash, FIDO_APP_HASH_SIZE) == 0);
+    }
     g_p.prompt_token = token;
     g_p.prompt_action = action;
     g_p.prompt_done = done;
@@ -456,6 +462,7 @@ static void setup_core(void)
     g_p.respond_result = true;
     g_p.keepalive_result = true;
     g_p.prompt_request_rc = 0;
+    g_p.check_ssh_hash = true;
     g_rng_state.state = 0x12345678u;
     script_reset();
     g_p.on_wait = script_hook;
@@ -527,6 +534,242 @@ static size_t build_version_apdu(uint8_t *out)
     return 4u;
 }
 
+typedef struct {
+    uint8_t b[1024];
+    size_t n;
+    int err;
+} ct2buf_t;
+
+static void ct2_raw(ct2buf_t *c, const uint8_t *data, size_t len)
+{
+    if (len > sizeof(c->b) - c->n) {
+        c->err = 1;
+        return;
+    }
+    memcpy(c->b + c->n, data, len);
+    c->n += len;
+}
+
+static void ct2_head(ct2buf_t *c, uint8_t major, uint64_t v)
+{
+    uint8_t t[9];
+    size_t n = 0u;
+    if (v < 24u) {
+        t[0] = (uint8_t)((major << 5) | v);
+        n = 1u;
+    } else if (v <= 0xFFu) {
+        t[0] = (uint8_t)((major << 5) | 24u);
+        t[1] = (uint8_t)v;
+        n = 2u;
+    } else if (v <= 0xFFFFu) {
+        t[0] = (uint8_t)((major << 5) | 25u);
+        t[1] = (uint8_t)(v >> 8);
+        t[2] = (uint8_t)v;
+        n = 3u;
+    } else {
+        t[0] = (uint8_t)((major << 5) | 26u);
+        t[1] = (uint8_t)(v >> 24);
+        t[2] = (uint8_t)(v >> 16);
+        t[3] = (uint8_t)(v >> 8);
+        t[4] = (uint8_t)v;
+        n = 5u;
+    }
+    ct2_raw(c, t, n);
+}
+
+static void ct2_uint(ct2buf_t *c, uint64_t v)
+{
+    ct2_head(c, 0u, v);
+}
+
+static void ct2_int(ct2buf_t *c, int64_t v)
+{
+    if (v >= 0) {
+        ct2_head(c, 0u, (uint64_t)v);
+    } else {
+        ct2_head(c, 1u, (uint64_t)(-(v + 1)));
+    }
+}
+
+static void ct2_bytes(ct2buf_t *c, const uint8_t *data, size_t len)
+{
+    ct2_head(c, 2u, len);
+    ct2_raw(c, data, len);
+}
+
+static void ct2_text(ct2buf_t *c, const char *text)
+{
+    size_t len = strlen(text);
+    ct2_head(c, 3u, len);
+    ct2_raw(c, (const uint8_t *)text, len);
+}
+
+static void ct2_bool(ct2buf_t *c, int value)
+{
+    uint8_t t = value ? 0xF5u : 0xF4u;
+    ct2_raw(c, &t, 1u);
+}
+
+static void ct2_arr(ct2buf_t *c, size_t count)
+{
+    ct2_head(c, 4u, count);
+}
+
+static void ct2_map(ct2buf_t *c, size_t count)
+{
+    ct2_head(c, 5u, count);
+}
+
+static void ct2_descriptor(ct2buf_t *c, const uint8_t *id, size_t id_len)
+{
+    ct2_map(c, 2u);
+    ct2_text(c, "id");
+    ct2_bytes(c, id, id_len);
+    ct2_text(c, "type");
+    ct2_text(c, "public-key");
+}
+
+static const uint8_t CT2_CDH[32] = {
+    0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+    0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+    0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+    0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+};
+
+static void ct2_build_mc(ct2buf_t *c, const char *rp, int hmac)
+{
+    static const uint8_t user_id[16] = {0, 1, 2, 3, 4, 5, 6, 7,
+                                        8, 9, 10, 11, 12, 13, 14, 15};
+    memset(c, 0, sizeof(*c));
+    ct2_uint(c, FIDO_CTAP2_CMD_MAKE_CREDENTIAL);
+    ct2_map(c, hmac ? 5u : 4u);
+    ct2_uint(c, 1u);
+    ct2_bytes(c, CT2_CDH, sizeof(CT2_CDH));
+    ct2_uint(c, 2u);
+    ct2_map(c, 1u);
+    ct2_text(c, "id");
+    ct2_text(c, rp);
+    ct2_uint(c, 3u);
+    ct2_map(c, 1u);
+    ct2_text(c, "id");
+    ct2_bytes(c, user_id, sizeof(user_id));
+    ct2_uint(c, 4u);
+    ct2_arr(c, 1u);
+    ct2_map(c, 2u);
+    ct2_text(c, "alg");
+    ct2_int(c, FIDO_CTAP2_ALG_EDDSA);
+    ct2_text(c, "type");
+    ct2_text(c, "public-key");
+    if (hmac) {
+        ct2_uint(c, 6u);
+        ct2_map(c, 1u);
+        ct2_text(c, "hmac-secret");
+        ct2_bool(c, 1);
+    }
+}
+
+static void ct2_build_ga(ct2buf_t *c, const char *rp, const uint8_t *handle,
+                         size_t handle_len)
+{
+    memset(c, 0, sizeof(*c));
+    ct2_uint(c, FIDO_CTAP2_CMD_GET_ASSERTION);
+    ct2_map(c, 3u);
+    ct2_uint(c, 1u);
+    ct2_text(c, rp);
+    ct2_uint(c, 2u);
+    ct2_bytes(c, CT2_CDH, sizeof(CT2_CDH));
+    ct2_uint(c, 3u);
+    ct2_arr(c, 1u);
+    ct2_descriptor(c, handle, handle_len);
+}
+
+static void ct2_build_ga_hmac_bad_auth(ct2buf_t *c, const char *rp,
+                                       const uint8_t *handle, size_t handle_len,
+                                       const uint8_t plat_pub[65])
+{
+    static const uint8_t salt_enc[32] = {0x11};
+    static const uint8_t salt_auth[16] = {0x22};
+    memset(c, 0, sizeof(*c));
+    ct2_uint(c, FIDO_CTAP2_CMD_GET_ASSERTION);
+    ct2_map(c, 4u);
+    ct2_uint(c, 1u);
+    ct2_text(c, rp);
+    ct2_uint(c, 2u);
+    ct2_bytes(c, CT2_CDH, sizeof(CT2_CDH));
+    ct2_uint(c, 3u);
+    ct2_arr(c, 1u);
+    ct2_descriptor(c, handle, handle_len);
+    ct2_uint(c, 4u);
+    ct2_map(c, 1u);
+    ct2_text(c, "hmac-secret");
+    ct2_map(c, 3u);
+    ct2_uint(c, 1u);
+    ct2_map(c, 5u);
+    ct2_uint(c, 1u);
+    ct2_uint(c, 2u);
+    ct2_uint(c, 3u);
+    ct2_int(c, -25);
+    ct2_int(c, -1);
+    ct2_uint(c, 1u);
+    ct2_int(c, -2);
+    ct2_bytes(c, plat_pub + 1u, 32u);
+    ct2_int(c, -3);
+    ct2_bytes(c, plat_pub + 33u, 32u);
+    ct2_uint(c, 2u);
+    ct2_bytes(c, salt_enc, sizeof(salt_enc));
+    ct2_uint(c, 3u);
+    ct2_bytes(c, salt_auth, sizeof(salt_auth));
+}
+
+static int ct2_response_authdata(const uint8_t *resp, uint16_t resp_len,
+                                 const uint8_t **ad, size_t *ad_len)
+{
+    if (resp_len < 2u || resp[0] != FIDO_CTAP2_OK ||
+        fido_cbor_validate(resp + 1u, resp_len - 1u) != FIDO_CBOR_OK) {
+        return -1;
+    }
+    fido_cbor_reader_t r;
+    fido_cbor_reader_init(&r, resp + 1u, resp_len - 1u);
+    size_t count = 0u;
+    if (fido_cbor_read_map_len(&r, &count) != FIDO_CBOR_OK) {
+        return -1;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const char *key = NULL;
+        size_t key_len = 0u;
+        if (fido_cbor_read_text(&r, &key, &key_len) != FIDO_CBOR_OK) {
+            return -1;
+        }
+        if (key_len == 8u && memcmp(key, "authData", 8u) == 0) {
+            if (fido_cbor_read_bytes(&r, ad, ad_len) != FIDO_CBOR_OK) {
+                return -1;
+            }
+            return 0;
+        }
+        if (fido_cbor_skip_item(&r, 1u) != FIDO_CBOR_OK) {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+static int ct2_extract_handle(const uint8_t *resp, uint16_t resp_len,
+                              uint8_t handle[FIDO_CTAP2_CRED_ID_SIZE])
+{
+    const uint8_t *ad = NULL;
+    size_t ad_len = 0u;
+    if (ct2_response_authdata(resp, resp_len, &ad, &ad_len) != 0 ||
+        ad_len < 55u) {
+        return -1;
+    }
+    size_t id_len = ((size_t)ad[53] << 8) | ad[54];
+    if (id_len != FIDO_CTAP2_CRED_ID_SIZE || ad_len < 55u + id_len) {
+        return -1;
+    }
+    memcpy(handle, ad + 55u, id_len);
+    return 0;
+}
+
 static int call_handler_deferred(uint32_t cid, const uint8_t *req,
                                  uint16_t req_len, uint32_t *wake_before)
 {
@@ -538,10 +781,27 @@ static int call_handler_deferred(uint32_t cid, const uint8_t *req,
     if (wake_before != NULL) {
         *wake_before = (uint32_t)g_p.wake_calls;
     }
-    uint8_t resp[1024];
+    uint8_t resp[2048];
     uint16_t resp_len = 0;
     int rc = fido_service_core_handle_ctaphid(
         &g_core, cid, FIDO_CTAPHID_CMD_MSG, req, req_len, resp,
+        sizeof(resp), &resp_len);
+    CHECK(resp_len == 0u);
+    return rc;
+}
+
+static int call_handler_cbor_deferred(uint32_t cid, const uint8_t *req,
+                                      uint16_t req_len)
+{
+    g_p.deferred_cancelled = false;
+    g_p.deferred_respond_calls = 0;
+    g_p.resp_len = 0;
+    g_p.resp_rc = 0;
+    g_p.resp_cid = 0;
+    uint8_t resp[2048];
+    uint16_t resp_len = 0;
+    int rc = fido_service_core_handle_ctaphid(
+        &g_core, cid, FIDO_CTAPHID_CMD_CBOR, req, req_len, resp,
         sizeof(resp), &resp_len);
     CHECK(resp_len == 0u);
     return rc;
@@ -574,7 +834,12 @@ static void expect_sw_response(uint16_t want_sw)
 {
     CHECK(g_p.deferred_respond_calls == 1);
     CHECK(g_p.resp_rc == 0);
-    CHECK(response_sw(g_p.resp, g_p.resp_len) == want_sw);
+    uint16_t got = response_sw(g_p.resp, g_p.resp_len);
+    if (got != want_sw) {
+        fprintf(stderr, "SW got=0x%04x want=0x%04x len=%u\n",
+                (unsigned)got, (unsigned)want_sw, (unsigned)g_p.resp_len);
+        failures++;
+    }
 }
 
 static void do_register(const uint8_t *challenge,
@@ -1261,8 +1526,7 @@ static void test_handler_contracts_and_immediate_paths(void)
                                            FIDO_CTAPHID_CMD_CBOR, req,
                                            sizeof(req), resp, sizeof(resp),
                                            NULL) == FIDO_CTAPHID_ERR_OTHER);
-    CHECK(fido_service_core_handle_ctaphid(&g_core, 1u,
-                                           FIDO_CTAPHID_CMD_CBOR, req,
+    CHECK(fido_service_core_handle_ctaphid(&g_core, 1u, 0x81u, req,
                                            sizeof(req), resp, sizeof(resp),
                                            &resp_len) ==
           FIDO_CTAPHID_ERR_INVALID_COMMAND);
@@ -1320,15 +1584,351 @@ static void test_handler_contracts_and_immediate_paths(void)
     expect_sw_response(FIDO_U2F_SW_WRONG_LENGTH);
     CHECK(g_p.wait_calls == 0);
 
-    /* CBOR is permanently rejected even with worker present. */
+    /* CBOR getInfo is dispatched asynchronously and needs no presence. */
     resp_len = 0u;
-    CHECK(fido_service_core_handle_ctaphid(&g_core, 1u,
-                                           FIDO_CTAPHID_CMD_CBOR, req,
-                                           sizeof(req), resp, sizeof(resp),
-                                           &resp_len) ==
-          FIDO_CTAPHID_ERR_INVALID_COMMAND);
-    CHECK(resp_len == 0u);
+    static const uint8_t getinfo_req[2] = {0x04, 0xA0};
+    CHECK(call_handler_cbor_deferred(0x4444u, getinfo_req,
+                                     sizeof(getinfo_req)) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
     CHECK(g_p.wait_calls == 0);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.resp_rc == 0);
+    CHECK(g_p.resp_len > 20u && g_p.resp[0] == FIDO_CTAP2_OK);
+    CHECK(fido_cbor_validate(g_p.resp + 1u, g_p.resp_len - 1u) ==
+          FIDO_CBOR_OK);
+    CHECK(g_p.wait_calls == 0 && g_p.prompt_active == false);
+
+    /* Malformed CBOR reaches the engine and yields a CTAP2 error payload. */
+    static const uint8_t bad_cbor_req[3] = {0x04, 0x18, 0x17};
+    CHECK(call_handler_cbor_deferred(0x4445u, bad_cbor_req,
+                                     sizeof(bad_cbor_req)) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.resp_rc == 0);
+    CHECK(g_p.resp_len == 1u && g_p.resp[0] ==
+                                    FIDO_CTAP2_ERR_INVALID_CBOR);
+    /* Unsupported command byte -> INVALID_COMMAND. */
+    CHECK(call_handler_cbor_deferred(0x4446u, req, sizeof(req)) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.resp_len == 1u &&
+          g_p.resp[0] == FIDO_CTAP2_ERR_INVALID_COMMAND);
+
+    /* Oversized CBOR request is rejected on the main task before copying. */
+    resp_len = 0u;
+    CHECK(fido_service_core_handle_ctaphid(
+              &g_core, 1u, FIDO_CTAPHID_CMD_CBOR, req, 7610u, resp,
+              sizeof(resp), &resp_len) == 0);
+    CHECK(resp_len == 1u &&
+          resp[0] == FIDO_CTAP2_ERR_REQUEST_TOO_LARGE);
+    CHECK(g_p.wait_calls == 0);
+}
+
+static void ct2_prepare_prompt(fido_service_prompt_result_t result)
+{
+    script_reset();
+    g_p.wait_calls = 0;
+    g_p.prompt_cancel_calls = 0;
+    g_p.report_calls = 0;
+    g_p.keepalive_calls = 0;
+    g_script.kind = SCRIPT_PROMPT_RESULT;
+    g_script.trigger_wait = 1;
+    g_script.result = result;
+    g_p.prompt_active = false;
+    g_p.prompt_done = NULL;
+    g_p.prompt_request_rc = 0;
+}
+
+static void test_ctap2_service_flows(void)
+{
+    init_ready_core();
+    g_p.check_ssh_hash = false;
+    uint8_t rp_hash[FIDO_APP_HASH_SIZE];
+    CHECK(fido_sha256((const uint8_t *)"example.com", 11u, rp_hash) ==
+          FIDO_OK);
+    fido_service_status_t st;
+    uint8_t handle[FIDO_CTAP2_CRED_ID_SIZE];
+    uint8_t u2f_handle[FIDO_KEY_HANDLE_SIZE];
+    ct2buf_t req;
+
+    /* CTAP2 getInfo over CBOR needs no presence prompt. */
+    static const uint8_t getinfo_req[2] = {0x04, 0xA0};
+    CHECK(call_handler_cbor_deferred(0x6001u, getinfo_req,
+                                     sizeof(getinfo_req)) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.resp_rc == 0);
+    CHECK(g_p.resp_len > 100u && g_p.resp[0] == FIDO_CTAP2_OK);
+    CHECK(fido_cbor_validate(g_p.resp + 1u, g_p.resp_len - 1u) ==
+          FIDO_CBOR_OK);
+    CHECK(g_p.wait_calls == 0 && !g_p.prompt_active);
+
+    /* clientPIN getKeyAgreement runs without UP, persists no PIN state and
+     * returns a stable key-agreement key until reset. */
+    static const uint8_t getka_req[] = {0x06, 0xA2, 0x01, 0x01,
+                                        0x02, 0x02};
+    static const uint8_t getka_req_default[] = {0x06, 0xA1, 0x02, 0x02};
+    uint8_t ka_resp[128];
+    uint16_t ka_len = 0u;
+    CHECK(call_handler_cbor_deferred(0x6010u, getka_req,
+                                     sizeof(getka_req)) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.resp_rc == 0);
+    CHECK(g_p.resp_len > 20u && g_p.resp[0] == FIDO_CTAP2_OK);
+    CHECK(fido_cbor_validate(g_p.resp + 1u, g_p.resp_len - 1u) ==
+          FIDO_CBOR_OK);
+    CHECK(g_p.wait_calls == 0 && !g_p.prompt_active);
+    CHECK(g_core.ctap2_key_agreement.ready);
+    ka_len = g_p.resp_len;
+    CHECK(ka_len <= sizeof(ka_resp));
+    memcpy(ka_resp, g_p.resp, ka_len);
+    CHECK(call_handler_cbor_deferred(0x6011u, getka_req_default,
+                                     sizeof(getka_req_default)) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.resp_rc == 0);
+    CHECK(g_p.resp_len == ka_len &&
+          memcmp(g_p.resp, ka_resp, ka_len) == 0);
+    CHECK(g_p.wait_calls == 0 && !g_p.prompt_active);
+
+    /* makeCredential waits for UP, prompts with RP hash, and persists no
+     * resident credential. */
+    ct2_build_mc(&req, "example.com", 1);
+    CHECK(!req.err && fido_cbor_validate(req.b + 1u, req.n - 1u) ==
+                         FIDO_CBOR_OK);
+    ct2_prepare_prompt(FIDO_SERVICE_PROMPT_CONFIRMED);
+    CHECK(call_handler_cbor_deferred(0x6002u, req.b, (uint16_t)req.n) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.resp_rc == 0);
+    CHECK(g_p.resp_len > 200u && g_p.resp[0] == FIDO_CTAP2_OK);
+    CHECK(g_p.prompt_action == FIDO_SERVICE_ACTION_CTAP2_REGISTER);
+    CHECK(memcmp(g_p.last_app_hash, rp_hash, sizeof(rp_hash)) == 0);
+    CHECK(g_p.keepalive_calls == 1 &&
+          g_p.keepalive_status[0] == FIDO_CTAPHID_STATUS_UP_NEEDED);
+    CHECK(g_p.report_calls == 1 && g_p.report_last_success);
+    CHECK(!g_core.busy);
+    CHECK(ct2_extract_handle(g_p.resp, g_p.resp_len, handle) == 0);
+    fido_service_core_get_status(&g_core, &st);
+    CHECK(st.signature_counter == 0u); /* makeCredential never increments */
+
+    /* getAssertion waits for UP, increments the shared global counter and
+     * returns status 0 + CBOR with authData/signature/credential. */
+    ct2_build_ga(&req, "example.com", handle, sizeof(handle));
+    CHECK(!req.err);
+    ct2_prepare_prompt(FIDO_SERVICE_PROMPT_CONFIRMED);
+    CHECK(call_handler_cbor_deferred(0x6003u, req.b, (uint16_t)req.n) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.resp_rc == 0);
+    CHECK(g_p.resp_len > 100u && g_p.resp[0] == FIDO_CTAP2_OK);
+    CHECK(g_p.prompt_action == FIDO_SERVICE_ACTION_CTAP2_LOGIN);
+    CHECK(memcmp(g_p.last_app_hash, rp_hash, sizeof(rp_hash)) == 0);
+    CHECK(g_p.keepalive_calls == 1 && g_p.report_calls == 1 &&
+          g_p.report_last_success);
+    const uint8_t *ad = NULL;
+    size_t ad_len = 0u;
+    CHECK(ct2_response_authdata(g_p.resp, g_p.resp_len, &ad, &ad_len) ==
+          0);
+    CHECK(ad_len == 37u && ad[32] == 0x01u);
+    fido_service_core_get_status(&g_core, &st);
+    CHECK(st.signature_counter == 1u);
+
+    /* CTAP1/U2F remains functional alongside CTAP2 credentials. */
+    uint8_t u2f_challenge[32];
+    fill_bytes(u2f_challenge, sizeof(u2f_challenge), 0x40u);
+    do_register(u2f_challenge, FIDO_SERVICE_PROMPT_CONFIRMED,
+                FIDO_U2F_SW_NO_ERROR, u2f_handle);
+    do_auth(u2f_challenge, FIDO_U2F_P1_AUTHENTICATE, u2f_handle,
+            FIDO_SERVICE_PROMPT_CONFIRMED, FIDO_U2F_SW_NO_ERROR);
+    fido_service_core_get_status(&g_core, &st);
+    CHECK(st.signature_counter == 2u);
+
+    /* Cancelled/timeout prompts map to CTAP2 statuses and never advance the
+     * counter. */
+    uint32_t counter_before = st.signature_counter;
+    ct2_build_ga(&req, "example.com", handle, sizeof(handle));
+    ct2_prepare_prompt(FIDO_SERVICE_PROMPT_CANCELLED);
+    CHECK(call_handler_cbor_deferred(0x6004u, req.b, (uint16_t)req.n) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.resp_rc == 0);
+    CHECK(g_p.resp_len == 1u &&
+          g_p.resp[0] == FIDO_CTAP2_ERR_OPERATION_DENIED);
+    CHECK(g_p.report_calls == 0);
+    fido_service_core_get_status(&g_core, &st);
+    CHECK(st.signature_counter == counter_before);
+
+    ct2_prepare_prompt(FIDO_SERVICE_PROMPT_TIMED_OUT);
+    CHECK(call_handler_cbor_deferred(0x6005u, req.b, (uint16_t)req.n) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1);
+    CHECK(g_p.resp_len == 1u &&
+          g_p.resp[0] == FIDO_CTAP2_ERR_USER_ACTION_TIMEOUT);
+    CHECK(g_p.report_calls == 0);
+
+    /* Host CANCEL while waiting for UP suppresses any response. */
+    script_reset();
+    g_p.wait_calls = 0;
+    g_p.prompt_cancel_calls = 0;
+    g_script.kind = SCRIPT_TRANSPORT_CANCEL;
+    g_script.trigger_wait = 1;
+    g_p.prompt_active = false;
+    g_p.prompt_done = NULL;
+    CHECK(call_handler_cbor_deferred(0x6006u, req.b, (uint16_t)req.n) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 0);
+    CHECK(g_p.prompt_cancel_calls > 0);
+    CHECK(!g_core.busy);
+
+    /* hmac-secret with a bad saltAuth fails before prompting. */
+    uint8_t scalar_one[32];
+    memset(scalar_one, 0, sizeof(scalar_one));
+    scalar_one[31] = 1u;
+    uint8_t plat_pub[65];
+    CHECK(fido_ec_pubkey_from_scalar(scalar_one, plat_pub, &g_rng) == FIDO_OK);
+    ct2_build_ga_hmac_bad_auth(&req, "example.com", handle, sizeof(handle),
+                               plat_pub);
+    CHECK(!req.err);
+    g_p.wait_calls = 0;
+    g_p.report_calls = 0;
+    g_p.prompt_active = false;
+    CHECK(call_handler_cbor_deferred(0x6007u, req.b, (uint16_t)req.n) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.wait_calls == 0);
+    CHECK(g_p.resp_len == 1u &&
+          g_p.resp[0] == FIDO_CTAP2_ERR_PIN_AUTH_INVALID);
+    CHECK(!g_p.prompt_active && g_p.report_calls == 0);
+
+    /* authenticatorReset requires UP, erases only the fido namespace,
+     * creates a fresh identity, and invalidates both CTAP1 and CTAP2
+     * handles. */
+    int erase_before = g_nvs.erase_calls;
+    static const uint8_t reset_req[2] = {0x07, 0xA0};
+    ct2_prepare_prompt(FIDO_SERVICE_PROMPT_CONFIRMED);
+    CHECK(call_handler_cbor_deferred(0x6008u, reset_req,
+                                     sizeof(reset_req)) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.resp_rc == 0);
+    CHECK(g_p.resp_len == 2u && g_p.resp[0] == FIDO_CTAP2_OK &&
+          g_p.resp[1] == 0xA0u);
+    CHECK(g_p.prompt_action == FIDO_SERVICE_ACTION_CTAP2_RESET);
+    static const uint8_t zero_hash[32] = {0};
+    CHECK(memcmp(g_p.last_app_hash, zero_hash, 32u) == 0);
+    CHECK(g_nvs.erase_calls == erase_before + 1);
+    CHECK(g_p.report_calls == 1 && g_p.report_last_success);
+    fido_service_core_get_status(&g_core, &st);
+    CHECK(st.lifecycle == FIDO_SERVICE_READY && st.storage_ok &&
+          st.enabled && st.signature_counter == 0u);
+    fido_ctap2_key_agreement_t zero_ka;
+    memset(&zero_ka, 0, sizeof(zero_ka));
+    CHECK(memcmp(&g_core.ctap2_key_agreement, &zero_ka, sizeof(zero_ka)) ==
+          0);
+    g_p.wait_calls = 0;
+    g_p.prompt_active = false;
+    CHECK(call_handler_cbor_deferred(0x6012u, getka_req,
+                                     sizeof(getka_req)) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.resp_rc == 0);
+    CHECK(g_p.resp_len > 20u && g_p.resp[0] == FIDO_CTAP2_OK);
+    CHECK(g_p.resp_len != ka_len ||
+          memcmp(g_p.resp, ka_resp, ka_len) != 0);
+    CHECK(g_core.ctap2_key_agreement.ready);
+    CHECK(g_p.wait_calls == 0 && !g_p.prompt_active);
+
+    /* Old CTAP2 handle fails with NO_CREDENTIALS; old CTAP1 handle is
+     * rejected as WRONG_DATA after the fresh identity replaces K_master. */
+    ct2_build_ga(&req, "example.com", handle, sizeof(handle));
+    g_p.wait_calls = 0;
+    CHECK(call_handler_cbor_deferred(0x6009u, req.b, (uint16_t)req.n) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.wait_calls == 0);
+    CHECK(g_p.resp_len == 1u &&
+          g_p.resp[0] == FIDO_CTAP2_ERR_NO_CREDENTIALS);
+    do_auth(u2f_challenge, FIDO_U2F_P1_AUTHENTICATE, u2f_handle,
+            FIDO_SERVICE_PROMPT_CONFIRMED, FIDO_U2F_SW_WRONG_DATA);
+
+    /* Create a new CTAP2 credential on the fresh identity, then force the
+     * next counter persistence commit to fail: no signature is returned and
+     * storage fails closed. */
+    ct2_build_mc(&req, "example.com", 0);
+    ct2_prepare_prompt(FIDO_SERVICE_PROMPT_CONFIRMED);
+    CHECK(call_handler_cbor_deferred(0x600Au, req.b, (uint16_t)req.n) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.resp[0] == FIDO_CTAP2_OK);
+    CHECK(ct2_extract_handle(g_p.resp, g_p.resp_len, handle) == 0);
+    g_core.store.counter.next_value = g_core.store.counter.persisted_bound;
+    g_nvs.fail_set_idx = IDX_CTR;
+    g_nvs.fail_err = FIDO_ERR_IO;
+    ct2_build_ga(&req, "example.com", handle, sizeof(handle));
+    ct2_prepare_prompt(FIDO_SERVICE_PROMPT_CONFIRMED);
+    CHECK(call_handler_cbor_deferred(0x600Bu, req.b, (uint16_t)req.n) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.resp_rc == 0);
+    CHECK(g_p.resp_len == 1u && g_p.resp[0] == FIDO_CTAP2_ERR_OTHER);
+    CHECK(g_p.report_calls == 1 && !g_p.report_last_success);
+    fido_service_core_get_status(&g_core, &st);
+    CHECK(st.lifecycle == FIDO_SERVICE_STORAGE_ERROR && !st.storage_ok);
+    g_nvs.fail_set_idx = -1;
+
+    /* Reset erase failure reports CTAP2_ERR_OTHER and leaves storage in
+     * error; a retry succeeds. */
+    g_nvs.fail_erase = true;
+    ct2_prepare_prompt(FIDO_SERVICE_PROMPT_CONFIRMED);
+    CHECK(call_handler_cbor_deferred(0x600Cu, reset_req,
+                                     sizeof(reset_req)) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1);
+    CHECK(g_p.resp_len == 1u && g_p.resp[0] == FIDO_CTAP2_ERR_OTHER);
+    fido_service_core_get_status(&g_core, &st);
+    CHECK(st.lifecycle == FIDO_SERVICE_STORAGE_ERROR && !st.storage_ok);
+    g_nvs.fail_erase = false;
+    ct2_prepare_prompt(FIDO_SERVICE_PROMPT_CONFIRMED);
+    CHECK(call_handler_cbor_deferred(0x600Du, reset_req,
+                                     sizeof(reset_req)) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.resp_len == 2u &&
+          g_p.resp[0] == FIDO_CTAP2_OK && g_p.resp[1] == 0xA0u);
+    fido_service_core_get_status(&g_core, &st);
+    CHECK(st.lifecycle == FIDO_SERVICE_READY && st.storage_ok);
+
+    /* Disabled policy returns OPERATION_DENIED before prompting while
+     * getInfo remains available. */
+    uint32_t seq = fido_service_core_request_enable(&g_core, false);
+    run_worker();
+    int enable_rc = FIDO_OK;
+    CHECK(fido_service_core_enable_completed(&g_core, seq, &enable_rc) &&
+          enable_rc == FIDO_OK);
+    ct2_build_mc(&req, "example.com", 0);
+    g_p.wait_calls = 0;
+    CHECK(call_handler_cbor_deferred(0x600Eu, req.b, (uint16_t)req.n) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 && g_p.wait_calls == 0);
+    CHECK(g_p.resp_len == 1u &&
+          g_p.resp[0] == FIDO_CTAP2_ERR_OPERATION_DENIED);
+    CHECK(!g_p.prompt_active);
+    CHECK(call_handler_cbor_deferred(0x600Fu, getinfo_req,
+                                     sizeof(getinfo_req)) ==
+          FIDO_CTAPHID_HANDLER_DEFER);
+    run_worker();
+    CHECK(g_p.deferred_respond_calls == 1 &&
+          g_p.resp[0] == FIDO_CTAP2_OK);
+    seq = fido_service_core_request_enable(&g_core, true);
+    run_worker();
+    CHECK(fido_service_core_enable_completed(&g_core, seq, &enable_rc) &&
+          enable_rc == FIDO_OK);
 }
 
 int main(void)
@@ -1341,6 +1941,7 @@ int main(void)
     test_enable_disable_jobs_and_disabled_policy();
     test_reset_during_prompt_and_idle();
     test_handler_contracts_and_immediate_paths();
+    test_ctap2_service_flows();
     if (failures > 0) {
         fprintf(stderr, "FIDO service core tests failed: %d\n", failures);
         return 1;

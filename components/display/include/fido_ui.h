@@ -120,6 +120,9 @@ esp_err_t fido_ui_reset_credentials(void);
 typedef enum {
     FIDO_UI_ACTION_REGISTER = 0,
     FIDO_UI_ACTION_LOGIN,
+    FIDO_UI_ACTION_CTAP2_REGISTER,
+    FIDO_UI_ACTION_CTAP2_LOGIN,
+    FIDO_UI_ACTION_CTAP2_RESET,
 } fido_ui_action_t;
 
 typedef enum {

@@ -889,6 +889,30 @@ static void test_deferred_dispatch_and_late_response(void)
     CHECK(s_last_report[6] == 5);
     fido_usb_tx_complete();
     fido_usb_tick(910);
+
+    /* CTAP2-sized deferred response (2048 bytes) is accepted and sent with
+     * the CTAPHID CBOR command and correct BCNT; the next request still works
+     * after the transport drains/resets. */
+    make_initial(pkt, cid, FIDO_CTAPHID_CMD_CBOR, 2, data, 2);
+    feed(pkt);
+    fido_usb_tick(911);
+    CHECK(hs.calls == 3);
+    CHECK(hs.cmd == FIDO_CTAPHID_CMD_CBOR);
+    static uint8_t big_resp[FIDO_USB_DEFERRED_RESPONSE_MAX];
+    memset(big_resp, 0x5A, sizeof(big_resp));
+    s_current_task = &s_other_task_storage;
+    CHECK(!fido_usb_deferred_respond(cid, 0, big_resp,
+                                     FIDO_USB_DEFERRED_RESPONSE_MAX + 1u));
+    CHECK(fido_usb_deferred_respond(cid, 0, big_resp, sizeof(big_resp)));
+    s_current_task = &s_owner_task_storage;
+    reset_capture();
+    fido_usb_tick(912);
+    CHECK(s_report_calls == 1);
+    CHECK(get_be32(s_last_report) == cid);
+    CHECK(s_last_report[4] == FIDO_CTAPHID_CMD_CBOR);
+    CHECK(s_last_report[5] == (uint8_t)(sizeof(big_resp) >> 8));
+    CHECK(s_last_report[6] == (uint8_t)sizeof(big_resp));
+    CHECK(s_last_report[7] == 0x5A);
 }
 
 static void test_deferred_error_and_missing_notify(void)
