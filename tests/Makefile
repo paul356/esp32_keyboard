@@ -19,6 +19,8 @@ FIDO_USB_TEST_WRAP = -Wl,--wrap=fido_ctaphid_handle_packet \
                      -Wl,--wrap=fido_ctaphid_tick \
                      -Wl,--wrap=fido_ctaphid_claim_dispatch \
                      -Wl,--wrap=fido_ctaphid_complete_dispatch \
+                     -Wl,--wrap=fido_ctaphid_complete_dispatch_with \
+                     -Wl,--wrap=fido_ctaphid_dispatch_cancelled \
                      -Wl,--wrap=fido_ctaphid_zeroize_dispatch_buffers \
                      -Wl,--wrap=fido_ctaphid_release_dispatch \
                      -Wl,--wrap=fido_ctaphid_set_handler \
@@ -27,6 +29,16 @@ FIDO_USB_TEST_WRAP = -Wl,--wrap=fido_ctaphid_handle_packet \
                      -Wl,--wrap=fido_ctaphid_tx_pop \
                      -Wl,--wrap=fido_ctaphid_tx_pending \
                      -Wl,--wrap=fido_ctaphid_tx_head_token
+FIDO_U2F_SRCS = ../components/fido_u2f/fido_common.c \
+                ../components/fido_u2f/fido_crypto.c \
+                ../components/fido_u2f/fido_keyhandle.c \
+                ../components/fido_u2f/fido_attest.c \
+                ../components/fido_u2f/fido_counter.c \
+                ../components/fido_u2f/fido_store.c \
+                ../components/fido_u2f/fido_u2f.c
+FIDO_U2F_INCLUDES = -I../components/fido_u2f/include
+FIDO_U2F_TEST_CFLAGS = $(CFLAGS) -Wno-unused-function \
+                       -DMBEDTLS_CONFIG_FILE='"mbedtls_host_config.h"'
 BLE_EVENTS_SRC = ../components/ble/ble_events.c
 BLE_SECURITY_SRC = ../components/ble/ble_hid_security.c
 FUNCTION_CONTROL_SRC = ../components/control/function_control.c
@@ -71,7 +83,26 @@ MBEDTLS_HOST_SRCS = \
     $(MBEDTLS_HOST_DIR)/library/sha256.c \
     $(MBEDTLS_HOST_DIR)/library/constant_time.c \
     $(MBEDTLS_HOST_DIR)/library/platform_util.c \
-    $(MBEDTLS_HOST_DIR)/library/platform.c
+    $(MBEDTLS_HOST_DIR)/library/platform.c \
+    $(MBEDTLS_HOST_DIR)/library/bignum.c \
+    $(MBEDTLS_HOST_DIR)/library/bignum_core.c \
+    $(MBEDTLS_HOST_DIR)/library/ecp.c \
+    $(MBEDTLS_HOST_DIR)/library/ecp_curves.c \
+    $(MBEDTLS_HOST_DIR)/library/ecdsa.c \
+    $(MBEDTLS_HOST_DIR)/library/hmac_drbg.c \
+    $(MBEDTLS_HOST_DIR)/library/asn1parse.c \
+    $(MBEDTLS_HOST_DIR)/library/asn1write.c \
+    $(MBEDTLS_HOST_DIR)/library/oid.c \
+    $(MBEDTLS_HOST_DIR)/library/pk.c \
+    $(MBEDTLS_HOST_DIR)/library/pk_ecc.c \
+    $(MBEDTLS_HOST_DIR)/library/pkparse.c \
+    $(MBEDTLS_HOST_DIR)/library/pkwrite.c \
+    $(MBEDTLS_HOST_DIR)/library/pk_wrap.c \
+    $(MBEDTLS_HOST_DIR)/library/x509.c \
+    $(MBEDTLS_HOST_DIR)/library/x509_create.c \
+    $(MBEDTLS_HOST_DIR)/library/x509_crt.c \
+    $(MBEDTLS_HOST_DIR)/library/x509write.c \
+    $(MBEDTLS_HOST_DIR)/library/x509write_crt.c
 KEY_DEF_INCLUDES = -Istubs -I../components/keymap/include -I../components/quantum \
                    -I../components/tmk_core/common -I../components/display/include
 ACTION_INCLUDES = -Istubs -I../components/keymap/include -I../components/quantum \
@@ -92,14 +123,20 @@ TEST_BINS = test_ble_recovery_policy test_ble_adv_fsm test_ble_adv_sequencer tes
             test_fido_ctaphid test_fido_usb
 MBEDTLS_HOST_OK := $(and $(MBEDTLS_HOST_DIR),$(wildcard $(MBEDTLS_HOST_DIR)/include/mbedtls/gcm.h),$(wildcard $(MBEDTLS_HOST_DIR)/library/gcm.c))
 ifeq ($(MBEDTLS_HOST_OK),)
-TEST_BINS += test_password_crypto_unavailable
+TEST_BINS += test_password_crypto_unavailable test_fido_crypto_unavailable
 CRYPTO_TEST_CMD = ./test_password_crypto_unavailable
+FIDO_CRYPTO_TEST_CMD = ./test_fido_crypto_unavailable
 else
-TEST_BINS += test_password_crypto
+TEST_BINS += test_password_crypto test_fido_keyhandle test_fido_attest \
+             test_fido_store test_fido_u2f test_fido_service
 CRYPTO_TEST_CMD = ./test_password_crypto
+FIDO_CRYPTO_TEST_CMD = ./test_fido_keyhandle && ./test_fido_attest && \
+                      ./test_fido_store && ./test_fido_u2f && \
+                      ./test_fido_service
 endif
 
-.PHONY: all test check clean profile-password test_password_crypto_unavailable
+.PHONY: all test check clean profile-password test_password_crypto_unavailable \
+        test_fido_crypto_unavailable
 
 all: $(TEST_BINS)
 
@@ -202,7 +239,7 @@ FIDO_GUI_TEST_INCLUDES = $(MENU_STATE_TEST_INCLUDES) \
                          -I../components/wifi/include \
                          -I../components/hid_desc/include
 
-FIDO_GUI_TEST_CFLAGS = $(CFLAGS) -Wno-unused-parameter
+FIDO_GUI_TEST_CFLAGS = $(CFLAGS) -Wno-unused-parameter -DFIDO_UI_TEST_HOOKS
 test_fido_ui: test_fido_ui.c $(FIDO_GUI_TEST_SRC) \
               ../components/display/include/fido_ui.h \
               ../components/display/include/fido_layout.h \
@@ -277,6 +314,49 @@ test_fido_usb: test_fido_usb.c $(FIDO_USB_SRC) $(FIDO_CTAPHID_SRC) \
                stubs/tinyusb.h
 	$(CC) $(CFLAGS) -Istubs -I../components/fido/include $(FIDO_USB_TEST_WRAP) \
 		$(FIDO_USB_SRC) $(FIDO_CTAPHID_SRC) test_fido_usb.c -o $@
+
+test_fido_keyhandle: test_fido_keyhandle.c $(FIDO_U2F_SRCS) \
+                     ../components/fido_u2f/include/fido_keyhandle.h \
+                     ../components/fido_u2f/include/fido_crypto.h \
+                     mbedtls_host_config.h
+	$(CC) $(FIDO_U2F_TEST_CFLAGS) -I. $(FIDO_U2F_INCLUDES) \
+		-I$(MBEDTLS_HOST_DIR)/include $(FIDO_U2F_SRCS) $(MBEDTLS_HOST_SRCS) \
+		test_fido_keyhandle.c -o $@
+
+test_fido_attest: test_fido_attest.c $(FIDO_U2F_SRCS) \
+                   ../components/fido_u2f/include/fido_attest.h \
+                   ../components/fido_u2f/include/fido_crypto.h \
+                   mbedtls_host_config.h
+	$(CC) $(FIDO_U2F_TEST_CFLAGS) -I. $(FIDO_U2F_INCLUDES) \
+		-I$(MBEDTLS_HOST_DIR)/include $(FIDO_U2F_SRCS) $(MBEDTLS_HOST_SRCS) \
+		test_fido_attest.c -o $@
+
+test_fido_store: test_fido_store.c $(FIDO_U2F_SRCS) \
+                 ../components/fido_u2f/include/fido_store.h \
+                 ../components/fido_u2f/include/fido_counter.h \
+                 mbedtls_host_config.h
+	$(CC) $(FIDO_U2F_TEST_CFLAGS) -I. $(FIDO_U2F_INCLUDES) \
+		-I$(MBEDTLS_HOST_DIR)/include $(FIDO_U2F_SRCS) $(MBEDTLS_HOST_SRCS) \
+		test_fido_store.c -o $@
+
+test_fido_u2f: test_fido_u2f.c $(FIDO_U2F_SRCS) \
+               ../components/fido_u2f/include/fido_u2f.h \
+               ../components/fido_u2f/include/fido_store.h \
+               ../components/fido_u2f/include/fido_attest.h \
+               mbedtls_host_config.h
+	$(CC) $(FIDO_U2F_TEST_CFLAGS) -I. $(FIDO_U2F_INCLUDES) \
+		-I$(MBEDTLS_HOST_DIR)/include $(FIDO_U2F_SRCS) $(MBEDTLS_HOST_SRCS) \
+		test_fido_u2f.c -o $@
+
+test_fido_service: test_fido_service.c ../components/fido_service/fido_service_core.c \
+                   ../components/fido_service/include/fido_service_core.h \
+                   ../components/fido/include/fido_ctaphid.h \
+                   mbedtls_host_config.h
+	$(CC) $(FIDO_U2F_TEST_CFLAGS) -I. $(FIDO_U2F_INCLUDES) \
+		-I../components/fido_service/include -I../components/fido/include \
+		-I$(MBEDTLS_HOST_DIR)/include \
+		../components/fido_service/fido_service_core.c $(FIDO_U2F_SRCS) \
+		$(MBEDTLS_HOST_SRCS) test_fido_service.c -o $@
 
 test_ble_events_routing: test_ble_events_routing.c $(BLE_EVENTS_SRC) \
                          stubs/hal_ble.h stubs/esp_hidd.h stubs/esp_event.h \
@@ -420,6 +500,7 @@ test: $(TEST_BINS) check
 	./test_fido_ctaphid
 	./test_fido_usb
 	$(CRYPTO_TEST_CMD)
+	$(FIDO_CRYPTO_TEST_CMD)
 
 check:
 	@python3 check_static.py ..
@@ -429,6 +510,13 @@ test_password_crypto_unavailable:
 	@echo "Set MBEDTLS_HOST_DIR to ESP-IDF's components/mbedtls/mbedtls (with include/mbedtls/gcm.h and library/gcm.c)." >&2
 	@exit 1
 
+test_fido_crypto_unavailable:
+	@echo "ERROR: mbedTLS host sources not found for FIDO U2F tests under MBEDTLS_HOST_DIR='$(MBEDTLS_HOST_DIR)'." >&2
+	@echo "Set MBEDTLS_HOST_DIR to ESP-IDF's components/mbedtls/mbedtls (with include/mbedtls/ecdsa.h and library/ecdsa.c)." >&2
+	@exit 1
+
 clean:
-	rm -f $(TEST_BINS) test_password_crypto test_password_profile $(BLE_SECURITY_WRAP_OBJ) $(BLE_SECURITY_WRAP_AR) \
-		test_ble_hid_security_link.o test_ble_hid_security_link_caller.o
+	rm -f $(TEST_BINS) test_password_crypto test_fido_keyhandle test_fido_attest \
+		test_fido_store test_fido_u2f test_fido_service test_password_profile $(BLE_SECURITY_WRAP_OBJ) \
+		$(BLE_SECURITY_WRAP_AR) test_ble_hid_security_link.o \
+		test_ble_hid_security_link_caller.o

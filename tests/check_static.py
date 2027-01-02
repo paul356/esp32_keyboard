@@ -5017,19 +5017,25 @@ def check_fido_ui_invariants(root, errors):
                 "keyboard_gui_fido.c: prompt must serialize with active password typing"
             )
         pending_clear_pos = show_body.find("memset(&s_pending")
-        reserved_release_pos = show_body.find(
-            "__atomic_store_n(&s_prompt_reserved, false")
+        reserved_release_pos = show_body.find("fido_prompt_release_claim(seq)")
         if pending_clear_pos < 0 or reserved_release_pos < 0 or \
                 not (pending_clear_pos < reserved_release_pos):
             errors.append(
                 "keyboard_gui_fido.c: prompt show/reject must clear pending request "
-                "before releasing its reservation"
+                "before releasing its generation claim"
             )
         if show_body.rfind("memset(&s_pending") != pending_clear_pos:
             errors.append(
                 "keyboard_gui_fido.c: prompt show/reject must not wipe pending state "
                 "after a reentrant callback may have enqueued a new request"
             )
+        for marker in ("fido_prompt_claim_seq(claim) != seq",
+                       "FIDO_PROMPT_CLAIM_READY",
+                       "fido_prompt_consume_cancel_target(seq)"):
+            if marker not in show_body:
+                errors.append(
+                    f"keyboard_gui_fido.c: prompt show must enforce generation/token ({marker})"
+                )
     finish_body = _c_function_body(fido_gui, "fido_prompt_finish")
     if finish_body is None:
         errors.append("keyboard_gui_fido.c: missing fido_prompt_finish")
@@ -5041,8 +5047,7 @@ def check_fido_ui_invariants(root, errors):
         callback_pos = finish_body.find(
             "req.callback(req.action, result, req.ctx)")
         pending_clear_pos = finish_body.find("memset(&s_pending")
-        reserved_release_pos = finish_body.find(
-            "__atomic_store_n(&s_prompt_reserved, false")
+        reserved_release_pos = finish_body.find("fido_prompt_release_claim(seq)")
         if callback_pos < 0:
             errors.append(
                 "keyboard_gui_fido.c: prompt end must invoke the callback once"
@@ -5051,7 +5056,7 @@ def check_fido_ui_invariants(root, errors):
                 pending_clear_pos < reserved_release_pos < callback_pos):
             errors.append(
                 "keyboard_gui_fido.c: prompt finish must clear pending state before "
-                "releasing the reservation and invoking the callback"
+                "releasing the generation claim and invoking the callback"
             )
         if finish_body.rfind("memset(&s_pending") > callback_pos:
             errors.append(
@@ -5085,20 +5090,42 @@ def check_fido_ui_invariants(root, errors):
             errors.append(
                 "keyboard_gui_fido.c: prompt request must reject unavailable/disabled backend"
             )
-        if "__atomic_exchange_n" not in request_body or \
+        if "fido_prompt_try_reserve" not in request_body or \
                 "drv_loop_post_event" not in request_body:
             errors.append(
-                "keyboard_gui_fido.c: prompt request must serialize and route via drv_loop"
+                "keyboard_gui_fido.c: prompt request must serialize via generation "
+                "claim and route via drv_loop"
             )
         if "lv_" in request_body:
             errors.append(
                 "keyboard_gui_fido.c: prompt request must not touch LVGL outside GUI context"
             )
         if "__atomic_load_n(&s_gui_ready" not in request_body or \
-                "__atomic_exchange_n(&s_prompt_reserved" not in request_body or \
-                "__atomic_store_n(&s_prompt_event_pending" not in request_body:
+                "fido_prompt_try_reserve" not in request_body or \
+                "fido_prompt_publish_ready(seq)" not in request_body or \
+                "sizeof(token)" not in request_body:
             errors.append(
-                "keyboard_gui_fido.c: prompt request must use atomic cross-task flags"
+                "keyboard_gui_fido.c: prompt request must use atomic generation claim, "
+                "payload publish and token-tagged event"
+            )
+        populate_pos = request_body.find("s_pending.action = action")
+        publish_pos = request_body.find("fido_prompt_publish_ready(seq)")
+        post_pos = request_body.find("drv_loop_post_event")
+        hook_pos = request_body.find("fido_ui_test_prompt_reserved_hook(seq)")
+        if min(populate_pos, publish_pos, post_pos) < 0 or not (
+                populate_pos < publish_pos < post_pos):
+            errors.append(
+                "keyboard_gui_fido.c: pending payload must be populated before READY "
+                "publish, and request event posted only after publish"
+            )
+        if hook_pos < 0 or not (hook_pos < populate_pos):
+            errors.append(
+                "keyboard_gui_fido.c: reservation test hook must run after claim before "
+                "pending payload/publish"
+            )
+        if "#ifdef FIDO_UI_TEST_HOOKS" not in request_body:
+            errors.append(
+                "keyboard_gui_fido.c: reservation test hook must be compile-time guarded"
             )
     active_body = _c_function_definition_body(
         fido_gui, "fido_ui_prompt_is_active")
@@ -5181,9 +5208,11 @@ def check_fido_ui_invariants(root, errors):
                 "keyboard_gui_fido.c: reset cleanup must guard the pending callback "
                 "with have_req && req.callback (not a disabled condition)"
             )
-        if "__atomic_store_n(&s_prompt_reserved, false" not in reset_body:
+        if "fido_prompt_release_claim(0u)" not in reset_body or \
+                "s_cancel_target_seq" not in reset_body:
             errors.append(
-                "keyboard_gui_fido.c: reset cleanup must release reservation atomically"
+                "keyboard_gui_fido.c: reset cleanup must release the generation claim "
+                "and clear the cancel target atomically"
             )
     poll_body = _c_function_body(fido_gui, "fido_ui_poll")
     if poll_body is None:
@@ -5406,9 +5435,9 @@ def check_fido_ui_invariants(root, errors):
         text = doc_path.read_text(encoding="utf-8")
         if "Security Key" not in text:
             errors.append(f"{name}: LCD menu must list Security Key")
-        if ("UI shell" not in text and "UI 外壳" not in text):
+        if not ("Phase 1" in text or "第一阶段" in text) or "U2F" not in text:
             errors.append(
-                f"{name}: Security Key note must state it is a UI shell pending backend integration"
+                f"{name}: Security Key note must document the Phase 1 U2F/CTAP1 backend"
             )
         if "Unsupported" not in text:
             errors.append(
@@ -6286,6 +6315,1001 @@ def check_fido_ctaphid_invariants(root, errors):
                 f"{name}: 32-report main-loop queue and 5 ms tick latency must be documented"
             )
 
+
+def check_fido_u2f_invariants(root, errors):
+    u2f_dir = root / "components" / "fido_u2f"
+    svc_dir = root / "components" / "fido_service"
+    fido_dir = root / "components" / "fido"
+    display_dir = root / "components" / "display"
+    u2f_cmake_path = u2f_dir / "CMakeLists.txt"
+    svc_cmake_path = svc_dir / "CMakeLists.txt"
+    common_h_path = u2f_dir / "include" / "fido_common.h"
+    u2f_h_path = u2f_dir / "include" / "fido_u2f.h"
+    u2f_c_path = u2f_dir / "fido_u2f.c"
+    store_c_path = u2f_dir / "fido_store.c"
+    counter_c_path = u2f_dir / "fido_counter.c"
+    keyhandle_c_path = u2f_dir / "fido_keyhandle.c"
+    attest_c_path = u2f_dir / "fido_attest.c"
+    svc_h_path = svc_dir / "include" / "fido_service.h"
+    svc_c_path = svc_dir / "fido_service.c"
+    svc_core_h_path = svc_dir / "include" / "fido_service_core.h"
+    svc_core_c_path = svc_dir / "fido_service_core.c"
+    ctaphid_h_path = fido_dir / "include" / "fido_ctaphid.h"
+    ctaphid_c_path = fido_dir / "fido_ctaphid.c"
+    usb_h_path = fido_dir / "include" / "fido_usb.h"
+    usb_c_path = fido_dir / "fido_usb.c"
+    display_h_path = display_dir / "include" / "fido_ui.h"
+    display_cmake_path = display_dir / "CMakeLists.txt"
+    gui_path = display_dir / "keyboard_gui_fido.c"
+    main_c_path = root / "main" / "mk32_main.c"
+    main_cmake_path = root / "main" / "CMakeLists.txt"
+    makefile_path = root / "tests" / "Makefile"
+    mbedtls_cfg_path = root / "tests" / "mbedtls_host_config.h"
+
+    required_paths = (
+        ("fido_u2f/CMakeLists.txt", u2f_cmake_path),
+        ("fido_service/CMakeLists.txt", svc_cmake_path),
+        ("fido_common.h", common_h_path),
+        ("fido_u2f.h", u2f_h_path),
+        ("fido_u2f.c", u2f_c_path),
+        ("fido_store.c", store_c_path),
+        ("fido_counter.c", counter_c_path),
+        ("fido_keyhandle.c", keyhandle_c_path),
+        ("fido_attest.c", attest_c_path),
+        ("fido_service.h", svc_h_path),
+        ("fido_service.c", svc_c_path),
+        ("fido_service_core.h", svc_core_h_path),
+        ("fido_service_core.c", svc_core_c_path),
+        ("fido_ctaphid.h", ctaphid_h_path),
+        ("fido_ctaphid.c", ctaphid_c_path),
+        ("fido_usb.h", usb_h_path),
+        ("fido_usb.c", usb_c_path),
+        ("fido_ui.h", display_h_path),
+        ("display/CMakeLists.txt", display_cmake_path),
+        ("keyboard_gui_fido.c", gui_path),
+        ("mk32_main.c", main_c_path),
+        ("main/CMakeLists.txt", main_cmake_path),
+        ("tests/Makefile", makefile_path),
+        ("tests/mbedtls_host_config.h", mbedtls_cfg_path),
+    )
+    missing = False
+    for label, path in required_paths:
+        if not path.is_file():
+            errors.append(f"FIDO U2F: missing {label}")
+            missing = True
+    if missing:
+        return
+
+    common_h = common_h_path.read_text(encoding="utf-8")
+    u2f_h = u2f_h_path.read_text(encoding="utf-8")
+    u2f_c = strip_c(u2f_c_path.read_text(encoding="utf-8"))
+    store_c = strip_c(store_c_path.read_text(encoding="utf-8"))
+    counter_c = strip_c(counter_c_path.read_text(encoding="utf-8"))
+    keyhandle_raw = keyhandle_c_path.read_text(encoding="utf-8")
+    keyhandle_c = strip_c(keyhandle_raw)
+    attest_raw = attest_c_path.read_text(encoding="utf-8")
+    attest_c = strip_c(attest_raw)
+    svc_h = svc_h_path.read_text(encoding="utf-8")
+    svc_c_raw = svc_c_path.read_text(encoding="utf-8")
+    svc_c = strip_c(svc_c_raw)
+    svc_core_h = strip_c(svc_core_h_path.read_text(encoding="utf-8"))
+    svc_core_raw = svc_core_c_path.read_text(encoding="utf-8")
+    svc_core_c = strip_c(svc_core_raw)
+    ctaphid_h = strip_c(ctaphid_h_path.read_text(encoding="utf-8"))
+    ctaphid_c = strip_c(ctaphid_c_path.read_text(encoding="utf-8"))
+    usb_h = strip_c(usb_h_path.read_text(encoding="utf-8"))
+    usb_c = strip_c(usb_c_path.read_text(encoding="utf-8"))
+    display_h = display_h_path.read_text(encoding="utf-8")
+    gui_c = strip_c(gui_path.read_text(encoding="utf-8"))
+    main_c = strip_c(main_c_path.read_text(encoding="utf-8"))
+    makefile_raw = makefile_path.read_text(encoding="utf-8")
+    mbedtls_cfg = mbedtls_cfg_path.read_text(encoding="utf-8")
+
+    # Pure engine must stay host-testable: only mbedTLS/standard headers and
+    # no ESP-IDF/TinyUSB/LVGL/NVS/FreeRTOS dependencies in includes or CMake.
+    forbidden_engine_inc = (
+        "tinyusb", "tusb.h", "esp_", "freertos", "nvs", "lvgl", "driver/",
+        "hal_", "soc/", "sdkconfig", "display", "fido_service",
+    )
+    for path in sorted(u2f_dir.rglob("*")):
+        if path.suffix not in (".c", ".h"):
+            continue
+        raw = path.read_text(encoding="utf-8")
+        for inc in re.findall(r"#\s*include\s*[<\"]([^>\"]+)[>\"]", raw):
+            lower = inc.lower()
+            if any(token in lower for token in forbidden_engine_inc):
+                errors.append(
+                    f"{path.relative_to(root)}: pure U2F engine must not include "
+                    f"TinyUSB/ESP-IDF/LVGL/NVS header {inc!r}"
+                )
+    u2f_cmake = u2f_cmake_path.read_text(encoding="utf-8")
+    for src in ("fido_common.c", "fido_crypto.c", "fido_keyhandle.c",
+                "fido_attest.c", "fido_counter.c", "fido_store.c",
+                "fido_u2f.c"):
+        if src not in u2f_cmake:
+            errors.append(f"fido_u2f/CMakeLists.txt: missing source {src}")
+    if not re.search(r"\bREQUIRES\b[^\n]*\bmbedtls\b", u2f_cmake):
+        errors.append("fido_u2f/CMakeLists.txt: must require mbedtls")
+    for token in ("tinyusb", "nvs_flash", "freeertos", "freertos", "display",
+                  "fido_service", "lvgl"):
+        if token in u2f_cmake.lower():
+            errors.append(
+                f"fido_u2f/CMakeLists.txt: pure engine must not depend on {token}"
+            )
+
+    # Protocol/storage/crypto constants and bounds.
+    constant_patterns = (
+        (r"#\s*define\s+FIDO_U2F_MAX_APDU\s+1024u?\b", "APDU bound 1024"),
+        (r"#\s*define\s+FIDO_U2F_MAX_RESPONSE\s+1024u?\b", "response bound 1024"),
+        (r"#\s*define\s+FIDO_KEY_HANDLE_SIZE\s+64u?\b", "64-byte key handle"),
+        (r"#\s*define\s+FIDO_ATT_KEY_SIZE\s+64u?\b", "64-byte wrapped attestation key"),
+        (r"#\s*define\s+FIDO_ATT_CERT_MAX\s+640u?\b", "attestation cert cap 640"),
+        (r"#\s*define\s+FIDO_META_SIZE\s+44u?\b", "44-byte meta"),
+        (r"#\s*define\s+FIDO_CTR_SIZE\s+12u?\b", "12-byte ctr"),
+        (r"#\s*define\s+FIDO_CTR_WINDOW\s+256u?\b", "counter window 256"),
+        (r"#\s*define\s+FIDO_CTR_MAX_BOUND\s+0xFFFFFF00u?\b", "max counter bound 0xFFFFFF00"),
+        (r"#\s*define\s+FIDO_KEYHANDLE_MAGIC_0\s+0x46u\b", "key handle magic 'F'"),
+        (r"#\s*define\s+FIDO_KEYHANDLE_MAGIC_1\s+0x4Bu\b", "key handle magic 'K'"),
+        (r"#\s*define\s+FIDO_KEYHANDLE_VERSION\s+1u\b", "key handle version 1"),
+        (r"#\s*define\s+FIDO_KEYHANDLE_FLAG_UP_REQUIRED\s+0x01u\b", "UP-required flag"),
+        (r"#\s*define\s+FIDO_KEYHANDLE_NONCE_SIZE\s+12u\b", "12-byte GCM nonce"),
+        (r"#\s*define\s+FIDO_KEYHANDLE_CIPHERTEXT_OFFSET\s+16u\b", "ciphertext offset 16"),
+        (r"#\s*define\s+FIDO_KEYHANDLE_TAG_OFFSET\s+48u\b", "tag offset 48"),
+        (r"#\s*define\s+FIDO_ATTKEY_MAGIC_0\s+0x46u\b", "attestation blob magic 'F'"),
+        (r"#\s*define\s+FIDO_ATTKEY_MAGIC_1\s+0x41u\b", "attestation blob magic 'A'"),
+        (r"#\s*define\s+FIDO_ATTKEY_VERSION\s+1u\b", "attestation blob version 1"),
+        (r"#\s*define\s+FIDO_META_MAGIC_0\s+0x46u\b", "meta magic 'F'"),
+        (r"#\s*define\s+FIDO_META_MAGIC_1\s+0x49u\b", "meta magic 'I'"),
+        (r"#\s*define\s+FIDO_META_MAGIC_2\s+0x44u\b", "meta magic 'D'"),
+        (r"#\s*define\s+FIDO_META_MAGIC_3\s+0x4Du\b", "meta magic 'M'"),
+        (r"#\s*define\s+FIDO_CTR_MAGIC_0\s+0x46u\b", "ctr magic 'F'"),
+        (r"#\s*define\s+FIDO_CTR_MAGIC_1\s+0x43u\b", "ctr magic 'C'"),
+        (r"#\s*define\s+FIDO_CTR_MAGIC_2\s+0x54u\b", "ctr magic 'T'"),
+        (r"#\s*define\s+FIDO_CTR_MAGIC_3\s+0x52u\b", "ctr magic 'R'"),
+        (r'#\s*define\s+FIDO_NVS_NAMESPACE\s+"fido"', "NVS namespace fido"),
+        (r'#\s*define\s+FIDO_NVS_KEY_META\s+"meta"', "NVS key meta"),
+        (r'#\s*define\s+FIDO_NVS_KEY_CTR\s+"ctr"', "NVS key ctr"),
+        (r'#\s*define\s+FIDO_NVS_KEY_ATT_KEY\s+"att_key"', "NVS key att_key"),
+        (r'#\s*define\s+FIDO_NVS_KEY_ATT_CERT\s+"att_cert"', "NVS key att_cert"),
+        (r'#\s*define\s+FIDO_ATT_SUBJECT\s+"O=ESP32 Keyboard,CN=ESP32-S3 FIDO U2F Attestation"',
+         "fixed attestation subject"),
+        (r'#\s*define\s+FIDO_ATT_SUBJECT_DN\s+"O=ESP32 Keyboard, CN=ESP32-S3 FIDO U2F Attestation"',
+         "fixed attestation rendered DN"),
+        (r'#\s*define\s+FIDO_ATT_VALID_FROM\s+"20260101000000"', "fixed validity start"),
+        (r'#\s*define\s+FIDO_ATT_VALID_TO\s+"20460101000000"', "fixed validity end"),
+        (r"#\s*define\s+FIDO_U2F_P1_CHECK_ONLY\s+0x07u\b", "check-only P1 0x07"),
+        (r"#\s*define\s+FIDO_U2F_P1_AUTHENTICATE\s+0x03u\b", "auth P1 0x03"),
+        (r"#\s*define\s+FIDO_U2F_P1_DONT_ENFORCE_UP\s+0x08u\b", "dont-enforce-UP P1 0x08"),
+        (r"#\s*define\s+FIDO_U2F_SW_NO_ERROR\s+0x9000u\b", "SW 0x9000"),
+        (r"#\s*define\s+FIDO_U2F_SW_CONDITIONS_NOT_SATISFIED\s+0x6985u\b", "SW 0x6985"),
+        (r"#\s*define\s+FIDO_U2F_SW_WRONG_DATA\s+0x6A80u\b", "SW 0x6A80"),
+        (r"#\s*define\s+FIDO_U2F_SW_WRONG_P1P2\s+0x6B00u\b", "SW 0x6B00"),
+        (r"#\s*define\s+FIDO_U2F_SW_INS_NOT_SUPPORTED\s+0x6D00u\b", "SW 0x6D00"),
+        (r"#\s*define\s+FIDO_U2F_SW_CLA_NOT_SUPPORTED\s+0x6E00u\b", "SW 0x6E00"),
+        (r"#\s*define\s+FIDO_U2F_SW_WRONG_LENGTH\s+0x6700u\b", "SW 0x6700"),
+        (r"#\s*define\s+FIDO_U2F_SW_INTERNAL_ERROR\s+0x6F00u\b", "SW 0x6F00"),
+    )
+    for pattern, desc in constant_patterns:
+        if not re.search(pattern, common_h):
+            errors.append(f"fido_common.h: missing {desc}")
+
+    if not re.search(r'#\s*define\s+FIDO_KH_LABEL\s+"fido-kh-v1"', keyhandle_raw):
+        errors.append("fido_keyhandle.c: missing key-handle HMAC label fido-kh-v1")
+    if not re.search(r'#\s*define\s+FIDO_ATT_LABEL\s+"fido-att-v1"', attest_raw):
+        errors.append("fido_attest.c: missing attestation HMAC label fido-att-v1")
+    unwrap_body = _c_function_body(keyhandle_c, "fido_keyhandle_unwrap")
+    if unwrap_body is None or "fido_keyhandle" not in keyhandle_c:
+        errors.append("fido_keyhandle.c: missing key-handle unwrap")
+    else:
+        for token in ("FIDO_KEYHANDLE_MAGIC_0", "FIDO_KEYHANDLE_MAGIC_1",
+                      "FIDO_KEYHANDLE_VERSION", "FIDO_KEYHANDLE_FLAG_UP_REQUIRED",
+                      "fido_ec_validate_scalar", "fido_zeroize"):
+            if token not in unwrap_body:
+                errors.append(f"fido_keyhandle.c: unwrap must enforce {token}")
+
+    # U2F engine command/presence policy and response layout.
+    start_body = _c_function_body(u2f_c, "fido_u2f_start")
+    version_body = _c_function_body(u2f_c, "handle_version")
+    auth_body = _c_function_body(u2f_c, "handle_authenticate")
+    confirm_body = _c_function_body(u2f_c, "fido_u2f_confirm")
+    confirm_login_body = _c_function_body(u2f_c, "confirm_login")
+    confirm_reg_body = _c_function_body(u2f_c, "confirm_register")
+    for name, body in (("fido_u2f_start", start_body),
+                       ("handle_version", version_body),
+                       ("handle_authenticate", auth_body),
+                       ("fido_u2f_confirm", confirm_body),
+                       ("confirm_login", confirm_login_body),
+                       ("confirm_register", confirm_reg_body)):
+        if body is None:
+            errors.append(f"fido_u2f.c: missing {name}")
+    if start_body is not None:
+        for token in ("apdu_len > FIDO_U2F_MAX_APDU",
+                      "FIDO_U2F_SW_CLA_NOT_SUPPORTED",
+                      "FIDO_U2F_SW_INS_NOT_SUPPORTED",
+                      "parse_apdu_lengths", "handle_version", "handle_register",
+                      "handle_authenticate"):
+            if token not in start_body:
+                errors.append(f"fido_u2f.c: start missing {token}")
+        if "handle_version(session, p1, p2, data_len)" not in start_body:
+            errors.append("fido_u2f.c: start must dispatch VERSION before policy")
+    if version_body is not None:
+        if "FIDO_U2F_VERSION_STRING" not in version_body or \
+                "set_sw_success" not in version_body:
+            errors.append("fido_u2f.c: VERSION response must be U2F_V2/0x9000")
+    if auth_body is not None:
+        for token in ("FIDO_U2F_P1_DONT_ENFORCE_UP",
+                      "FIDO_U2F_SW_WRONG_P1P2", "FIDO_U2F_P1_CHECK_ONLY",
+                      "FIDO_U2F_SW_CONDITIONS_NOT_SATISFIED",
+                      "FIDO_U2F_SW_WRONG_DATA", "FIDO_U2F_SW_INTERNAL_ERROR"):
+            if token not in auth_body:
+                errors.append(f"fido_u2f.c: authenticate policy missing {token}")
+        # storage/identity check, then disabled policy, then check-only
+        # unwrap; disabled check-only must return uniform 0x6985 without
+        # decrypting/unwrapping the key handle.
+        storage_pos = auth_body.find("if (!ctx->storage_ok")
+        enabled_pos = auth_body.find("if (!ctx->enabled)")
+        check_only_pos = auth_body.find("if (p1 == FIDO_U2F_P1_CHECK_ONLY)")
+        unwrap_pos = auth_body.find("unwrap_key_handle(ctx, app_hash, handle)", check_only_pos + 1)
+        if storage_pos < 0 or enabled_pos < 0 or check_only_pos < 0 or unwrap_pos < 0 or \
+                not (storage_pos < enabled_pos < check_only_pos < unwrap_pos):
+            errors.append("fido_u2f.c: authenticate must order storage, disabled, "
+                          "check-only then unwrap (uniform disabled 0x6985)")
+        disabled_part = auth_body[enabled_pos:check_only_pos]
+        if "FIDO_U2F_SW_CONDITIONS_NOT_SATISFIED" not in disabled_part:
+            errors.append("fido_u2f.c: disabled authenticate/check-only must return 0x6985")
+    if confirm_body is not None:
+        if "up != FIDO_U2F_UP_CONFIRMED" not in confirm_body or \
+                "FIDO_U2F_SW_CONDITIONS_NOT_SATISFIED" not in confirm_body:
+            errors.append("fido_u2f.c: non-confirmed presence must return 0x6985")
+    if confirm_login_body is not None:
+        for token in ("ctx->counter_next", "fido_ecdsa_sign_digest",
+                      "fido_keyhandle_unwrap", "FIDO_U2F_SW_WRONG_DATA",
+                      "FIDO_U2F_SW_INTERNAL_ERROR"):
+            if token not in confirm_login_body:
+                errors.append(f"fido_u2f.c: AUTHENTICATE confirm missing {token}")
+    if confirm_reg_body is not None:
+        for token in ("fido_ec_keygen", "fido_keyhandle_wrap",
+                      "fido_attest_unwrap_key", "fido_ecdsa_sign_digest",
+                      "session->response[off++] = 0x05u",
+                      "FIDO_P256_PUBKEY_SIZE", "FIDO_KEY_HANDLE_SIZE",
+                      "FIDO_U2F_MAX_RESPONSE"):
+            if token not in confirm_reg_body:
+                errors.append(f"fido_u2f.c: REGISTER confirm missing {token}")
+    if len(re.findall(r"ctx->counter_next\s*\(", u2f_c)) != 1:
+        errors.append("fido_u2f.c: counter_next must be called only in confirmed AUTHENTICATE")
+    if "fido_u2f_openssh_app_hash" not in u2f_c or "ssh_application" not in u2f_c:
+        errors.append("fido_u2f.c: missing OpenSSH ssh: app hash helper")
+    if "fido_zeroize(session, sizeof(*session))" not in _c_function_body(u2f_c, "fido_u2f_session_zeroize"):
+        errors.append("fido_u2f.c: session zeroize must wipe the whole session")
+
+    # Attestation compile-time requirements + fixed field validation.
+    for macro in ("MBEDTLS_X509_CRT_WRITE_C", "MBEDTLS_X509_CREATE_C",
+                  "MBEDTLS_ASN1_WRITE_C", "MBEDTLS_PK_WRITE_C"):
+        if not re.search(
+                r"#\s*ifndef\s+" + macro + r"\s*\n\s*#\s*error", attest_raw):
+            errors.append(f"fido_attest.c: missing compile-time #error guard for {macro}")
+    create_body = _c_function_body(attest_c, "fido_attest_create_identity")
+    validate_body = _c_function_definition_body(attest_c, "fido_attest_validate")
+    if create_body is None or "fido_attest_validate(" not in create_body:
+        errors.append("fido_attest.c: create_identity must self-validate generated cert")
+    if validate_body is None:
+        errors.append("fido_attest.c: missing fido_attest_validate")
+    else:
+        for token in ("crt.version != 3", "FIDO_ATT_SUBJECT_DN",
+                      "validity_matches(&crt.valid_from, 2026, 1, 1)",
+                      "validity_matches(&crt.valid_to, 2046, 1, 1)",
+                      "MBEDTLS_X509_KU_DIGITAL_SIGNATURE",
+                      "ca_istrue", "FIDO_ATT_CERT_MAX", "mbedtls_pk_verify"):
+            if token not in validate_body:
+                errors.append(f"fido_attest.c: validation missing {token}")
+    if create_body is not None:
+        for token in ("fido_rng_bytes", "mbedtls_ecp_gen_key",
+                      "mbedtls_x509write_crt_der", "fido_attest_wrap_key",
+                      "FIDO_ATT_SUBJECT", "MBEDTLS_X509_KU_DIGITAL_SIGNATURE",
+                      "calloc(1u, scratch_size)", "fido_zeroize(scratch, scratch_size)",
+                      "free(scratch)"):
+            if token not in create_body:
+                errors.append(f"fido_attest.c: creation missing {token}")
+
+    # Store first-init ordering, fail-closed validation, reset scope.
+    first_init_body = _c_function_body(store_c, "first_init")
+    if first_init_body is None:
+        errors.append("fido_store.c: missing first_init")
+    else:
+        order_tokens = ("FIDO_NVS_KEY_ATT_KEY", "FIDO_NVS_KEY_ATT_CERT",
+                        "FIDO_NVS_KEY_CTR", "FIDO_NVS_KEY_META")
+        positions = [first_init_body.find(token) for token in order_tokens]
+        if any(pos < 0 for pos in positions) or positions != sorted(positions):
+            errors.append(
+                "fido_store.c: first_init must commit att_key, att_cert, ctr "
+                "then meta last"
+            )
+        if first_init_body.count("store_write_commit(") != 4:
+            errors.append("fido_store.c: first_init must commit all four blobs")
+        if "calloc(1u, sizeof(*scratch))" not in first_init_body or \
+                "free(scratch)" not in first_init_body or \
+                "fido_zeroize(scratch, sizeof(*scratch))" not in first_init_body:
+            errors.append("fido_store.c: first_init scratch must be heap-allocated, "
+                          "zeroized and freed (main/worker stack offload)")
+    store_init_body = _c_function_body(store_c, "fido_store_init")
+    if store_init_body is None:
+        errors.append("fido_store.c: missing fido_store_init")
+    else:
+        for token in ("FIDO_ERR_NOT_FOUND", "first_init", "decode_meta",
+                      "decode_ctr", "fido_attest_validate",
+                      "fido_counter_load", "fido_zeroize"):
+            if token not in store_init_body:
+                errors.append(f"fido_store.c: init missing {token}")
+        if "store_write_commit" in store_init_body or "fido_attest_create_identity" in store_init_body:
+            errors.append("fido_store.c: initialized load path must not regenerate/write")
+        if "calloc(1u, sizeof(*scratch))" not in store_init_body or \
+                "free(scratch)" not in store_init_body:
+            errors.append("fido_store.c: init scratch must be heap-allocated/freed")
+    set_enabled_body = _c_function_body(store_c, "fido_store_set_enabled")
+    if set_enabled_body is None or "FIDO_NVS_KEY_META" not in set_enabled_body or \
+            "store_write_commit" not in set_enabled_body:
+        errors.append("fido_store.c: set_enabled must persist meta via commit")
+    reset_body = _c_function_body(store_c, "fido_store_reset")
+    if reset_body is None or "erase_all" not in reset_body or "commit" not in reset_body:
+        errors.append("fido_store.c: reset must erase_all + commit")
+    if "nvs_flash_erase" in store_c or "partition" in store_c:
+        errors.append("fido_store.c: reset must only erase fido namespace")
+    counter_next_body = _c_function_body(store_c, "fido_store_counter_next")
+    if counter_next_body is None or "fido_counter_next" not in counter_next_body:
+        errors.append("fido_store.c: missing counter_next wiring")
+    else:
+        if "storage_ok = false" not in counter_next_body:
+            errors.append("fido_store.c: counter failure must fail closed")
+    counter_next_pure = _c_function_body(counter_c, "fido_counter_next")
+    if counter_next_pure is None:
+        errors.append("fido_counter.c: missing fido_counter_next")
+    else:
+        for token in ("FIDO_CTR_WINDOW", "FIDO_CTR_MAX_BOUND",
+                      "FIDO_ERR_EXHAUSTED", "commit"):
+            if token not in counter_next_pure:
+                errors.append(f"fido_counter.c: counter policy missing {token}")
+    if counter_c.count("FIDO_CTR_MAX_BOUND") < 2 or "FIDO_CTR_WINDOW == 256u" not in counter_c:
+        errors.append("fido_counter.c: missing static assert/guard for 256/max bound")
+
+    # Firmware glue: NVS adapter, UI backend, deferred worker, cancel/epoch.
+    svc_cmake = svc_cmake_path.read_text(encoding="utf-8")
+    for dep in ("fido", "fido_u2f", "display", "mbedtls", "nvs_flash", "freertos"):
+        if not re.search(r"\bREQUIRES\b[^\n]*\b" + dep + r"\b", svc_cmake):
+            errors.append(f"fido_service/CMakeLists.txt: missing REQUIRES {dep}")
+    if "fido_service.c" not in svc_cmake:
+        errors.append("fido_service/CMakeLists.txt: missing fido_service.c")
+    if "fido_service_core.c" not in svc_cmake:
+        errors.append("fido_service/CMakeLists.txt: missing fido_service_core.c")
+    for cmake_name, cmake_text in (("fido_service/CMakeLists.txt", svc_cmake),
+                                   ("fido_u2f/CMakeLists.txt", u2f_cmake)):
+        if "-Wframe-larger-than=2048" not in cmake_text:
+            errors.append(
+                f"{cmake_name}: missing -Wframe-larger-than=2048 stack frame guard"
+            )
+    for inc in re.findall(r"#\s*include\s*[<\"]([^>\"]+)[>\"]", svc_core_raw):
+        if any(tok in inc.lower() for tok in (
+                "esp_", "freertos", "nvs", "lvgl", "tinyusb", "fido_usb", "fido_ui")):
+            errors.append(
+                f"fido_service_core.c: orchestration core must stay pure/host-testable, "
+                f"unexpected include {inc!r}"
+            )
+    stack_match = re.search(
+        r"#\s*define\s+FIDO_SERVICE_WORKER_STACK_SIZE\s+(\d+)u?\b", svc_core_h
+    )
+    if stack_match is None or int(stack_match.group(1)) < 12288:
+        errors.append("fido_service_core.h: worker stack must be >= 12288 bytes")
+    if "FIDO_SERVICE_WORKER_STACK_SIZE >= 12288u" not in svc_core_c:
+        errors.append("fido_service_core.c: missing compile-time worker stack minimum")
+    for macro, value in (("FIDO_SERVICE_KEEPALIVE_INTERVAL_US", "100000u"),
+                         ("FIDO_SERVICE_CANCEL_WAIT_SLICES", "50u"),
+                         ("FIDO_SERVICE_MAX_REQUEST", "FIDO_U2F_MAX_APDU"),
+                         ("FIDO_SERVICE_MAX_RESPONSE", "1024u")):
+        if not re.search(r"#\s*define\s+" + macro + r"\s+" + value + r"\b", svc_core_h):
+            errors.append(f"fido_service_core.h: missing/incorrect constant {macro} {value}")
+    for token in ("fido_store_init(", "fido_store_reset(", "fido_store_set_enabled(",
+                  "fido_store_counter_next(", "fido_u2f_start(", "fido_u2f_confirm(",
+                  "fido_u2f_session_zeroize(", "FIDO_CTAPHID_HANDLER_DEFER",
+                  "FIDO_CTAPHID_STATUS_UP_NEEDED", "FIDO_SERVICE_CANCEL_WAIT_SLICES",
+                  "FIDO_SERVICE_KEEPALIVE_INTERVAL_US"):
+        if token not in svc_core_c:
+            errors.append(f"fido_service_core.c: missing orchestration operation {token}")
+
+    display_cmake = display_cmake_path.read_text(encoding="utf-8")
+    if re.search(r"\b(?:fido_u2f|fido_service)\b", display_cmake) or \
+            re.search(r"\bREQUIRES\b[^\n]*\bfido\b", display_cmake):
+        errors.append("display/CMakeLists.txt: display must not depend on FIDO backend components")
+    main_cmake = main_cmake_path.read_text(encoding="utf-8")
+    if not re.search(r"\bREQUIRES\b[^\n]*\bfido_service\b", main_cmake):
+        errors.append("main/CMakeLists.txt: must require fido_service")
+    if "fido_service_init" not in svc_h or "fido_service_attach_usb" not in svc_h:
+        errors.append("fido_service.h: missing init/attach declarations")
+    for marker in ("1. nvs_flash_init()", "2. fido_service_init()", "3. fido_usb_init()",
+                   "4. fido_service_attach_usb()", "5. enable_usb_hid()"):
+        if marker not in svc_h:
+            errors.append(f"fido_service.h: boot-order contract missing {marker}")
+
+    if "fido_ui_register_backend(&s_backend_ops)" not in svc_c:
+        errors.append("fido_service.c: must register fido_ui backend")
+    if svc_c.count("nvs_open(FIDO_NVS_NAMESPACE") != 1:
+        errors.append("fido_service.c: must open only the fido NVS namespace (once)")
+    for forbidden in ("nvs_flash_erase", "nvs_erase_key", "partition_erase",
+                      "keyboard_gui_fido_reset"):
+        if forbidden in svc_c:
+            errors.append(f"fido_service.c: forbidden storage/UI call {forbidden}")
+    heavy_glue = re.findall(
+        r"\b(?:fido_store_\w+|fido_attest_\w+|mbedtls_\w+|"
+        r"fido_u2f_(?:start|confirm|session_\w+)\w*)\s*\(",
+        svc_c,
+    )
+    if heavy_glue:
+        errors.append(
+            "fido_service.c: glue must not call store/crypto/X.509 directly "
+            f"({sorted(set(heavy_glue))})"
+        )
+    worker_task = _c_function_body(svc_c, "fido_service_worker_task")
+    if worker_task is None:
+        errors.append("fido_service.c: missing worker task")
+    else:
+        for token in ("nvs_open(FIDO_NVS_NAMESPACE", "fido_service_core_worker_store_init",
+                      "xSemaphoreGive(s_init_sem)", "ulTaskNotifyTake(pdTRUE, portMAX_DELAY)",
+                      "fido_service_core_worker_run_pending"):
+            if token not in worker_task:
+                errors.append(f"fido_service.c: worker task missing {token}")
+        init_pos = worker_task.find("fido_service_core_worker_store_init")
+        give_pos = worker_task.find("xSemaphoreGive(s_init_sem)")
+        loop_pos = worker_task.find("ulTaskNotifyTake(pdTRUE, portMAX_DELAY)")
+        if min(init_pos, give_pos, loop_pos) < 0 or not (init_pos < give_pos < loop_pos):
+            errors.append("fido_service.c: worker must init store, signal init, then loop")
+    for call in ("fido_service_core_worker_store_init",
+                 "fido_service_core_worker_run_pending"):
+        if svc_c.count(call + "(") != 1:
+            errors.append(f"fido_service.c: {call} must appear only in worker task")
+        if worker_task is None or call + "(" not in worker_task:
+            errors.append(f"fido_service.c: {call} must run on worker task")
+    prompt_ui_cb = _c_function_body(svc_c, "service_prompt_ui_cb")
+    prompt_req_glue = _c_function_body(svc_c, "service_prompt_request")
+    if prompt_ui_cb is None or prompt_req_glue is None:
+        errors.append("fido_service.c: missing prompt bridge callbacks")
+    else:
+        if "(uint32_t)(uintptr_t)ctx" not in prompt_ui_cb or \
+                "s_prompt_done" not in prompt_ui_cb or \
+                "done(done_ctx, token" not in prompt_ui_cb:
+            errors.append("fido_service.c: prompt UI callback must decode immutable "
+                          "token from ctx and call core done callback")
+        if "(void *)(uintptr_t)token" not in prompt_req_glue or \
+                "s_prompt_done = done" not in prompt_req_glue:
+            errors.append("fido_service.c: prompt request must pass token as callback ctx")
+        if "s_prompt_bridges" in svc_c or "fido_prompt_bridge_t" in svc_c:
+            errors.append("fido_service.c: prompt callback must not reuse a mutable "
+                          "token bridge slot")
+    store_init_body = _c_function_body(svc_core_c, "fido_service_core_worker_store_init")
+    if store_init_body is None:
+        errors.append("fido_service_core.c: missing worker_store_init")
+    else:
+        p_init = store_init_body.find("core_publish_initializing(core)")
+        p_store = store_init_body.find("fido_store_init(")
+        p_pub = store_init_body.find("core_publish_store_status(")
+        if min(p_init, p_store, p_pub) < 0 or not (p_init < p_store < p_pub):
+            errors.append("fido_service_core.c: store init must publish initializing, "
+                          "run store init, then publish result")
+    status_body = _c_function_body(svc_c, "backend_get_status")
+    if status_body is None:
+        errors.append("fido_service.c: missing backend_get_status")
+    else:
+        for pattern in (
+            r"status->enabled\s*=\s*snap\.enabled",
+            r"status->initializing\s*=\s*snap\.lifecycle\s*==\s*FIDO_SERVICE_INITIALIZING",
+            r"status->storage_ok\s*=\s*snap\.storage_ok",
+            r"status->ctap2_supported\s*=\s*false",
+            r"status->ctap2_enabled\s*=\s*false",
+            r"status->pin_supported\s*=\s*false",
+            r"status->pin_set\s*=\s*false",
+            r"status->pin_locked\s*=\s*false",
+            r"status->keys_non_resident\s*=\s*true",
+            r"status->resident_key_count\s*=\s*0u?",
+            r"status->signature_counter\s*=\s*snap\.signature_counter",
+        ):
+            if not re.search(pattern, status_body):
+                errors.append(f"fido_service.c: status backend missing {pattern}")
+    wait_body = _c_function_body(svc_c, "service_wait_for_event")
+    if wait_body is None or \
+            "ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(timeout_ms))" not in wait_body:
+        errors.append("fido_service.c: wait_for_event must block on task notification")
+    control_wait = _c_function_body(svc_c, "wait_for_control_job")
+    if control_wait is None:
+        errors.append("fido_service.c: missing wait_for_control_job")
+    else:
+        for token in ("fido_service_core_reset_completed", "fido_service_core_enable_completed",
+                      "FIDO_SERVICE_JOB_WAIT_SLICES", "xSemaphoreTake(s_job_sem",
+                      "FIDO_SERVICE_JOB_WAIT_SLICE_MS"):
+            if token not in control_wait:
+                errors.append(f"fido_service.c: bounded control wait missing {token}")
+    reset_glue = _c_function_body(svc_c, "backend_reset_credentials")
+    if reset_glue is None:
+        errors.append("fido_service.c: missing backend_reset_credentials")
+    else:
+        for token in ("xSemaphoreTake(s_control_mutex", "fido_service_core_request_reset",
+                      "wait_for_control_job(seq, true", "xSemaphoreGive(s_control_mutex",
+                      "ESP_ERR_TIMEOUT", "ESP_FAIL"):
+            if token not in reset_glue:
+                errors.append(f"fido_service.c: reset glue missing {token}")
+        for forbidden in ("fido_store_", "fido_attest_", "mbedtls_", "fido_usb_reset",
+                          "fido_ui_prompt_cancel", "xTaskCreate"):
+            if forbidden in reset_glue:
+                errors.append(f"fido_service.c: reset glue must not call {forbidden}")
+    set_enabled_glue = _c_function_body(svc_c, "backend_set_enabled")
+    if set_enabled_glue is None:
+        errors.append("fido_service.c: missing backend_set_enabled")
+    else:
+        for token in ("xSemaphoreTake(s_control_mutex", "fido_service_core_request_enable",
+                      "wait_for_control_job(seq, false", "ESP_ERR_TIMEOUT"):
+            if token not in set_enabled_glue:
+                errors.append(f"fido_service.c: enable glue missing {token}")
+        for forbidden in ("fido_store_", "fido_attest_", "mbedtls_"):
+            if forbidden in set_enabled_glue:
+                errors.append(f"fido_service.c: enable glue must not call {forbidden}")
+    core_reset_req = _c_function_body(svc_core_c, "fido_service_core_request_reset")
+    if core_reset_req is None:
+        errors.append("fido_service_core.c: missing request_reset")
+    else:
+        seq = ("reset_pending_seq", "state_epoch", "prompt_cancel", "usb_reset",
+               "wake_worker")
+        pos = [core_reset_req.find(tok) for tok in seq]
+        if any(p < 0 for p in pos) or pos != sorted(pos):
+            errors.append("fido_service_core.c: reset request must enqueue, bump epoch, "
+                          "cancel prompt, reset USB and wake worker")
+        for forbidden in ("wait_for_event", "fido_store_", "fido_u2f_", "xSemaphore"):
+            if forbidden in core_reset_req:
+                errors.append(f"fido_service_core.c: reset request must stay non-blocking "
+                              f"(found {forbidden})")
+    core_enable_req = _c_function_body(svc_core_c, "fido_service_core_request_enable")
+    if core_enable_req is None:
+        errors.append("fido_service_core.c: missing request_enable")
+    else:
+        for token in ("enable_pending_seq", "wake_worker"):
+            if token not in core_enable_req:
+                errors.append(f"fido_service_core.c: enable request missing {token}")
+        for forbidden in ("wait_for_event", "fido_store_", "fido_u2f_", "xSemaphore"):
+            if forbidden in core_enable_req:
+                errors.append(f"fido_service_core.c: enable request must stay non-blocking "
+                              f"(found {forbidden})")
+    core_perform_reset = _c_function_body(svc_core_c, "core_worker_perform_reset")
+    if core_perform_reset is None:
+        errors.append("fido_service_core.c: missing worker reset")
+    else:
+        p_reset = core_perform_reset.find("fido_store_reset(")
+        p_init = core_perform_reset.find("fido_store_init(")
+        if min(p_reset, p_init) < 0 or not (p_reset < p_init):
+            errors.append("fido_service_core.c: worker reset must erase then re-init store")
+    core_perform_enable = _c_function_body(svc_core_c, "core_worker_perform_enable")
+    if core_perform_enable is None or "fido_store_set_enabled(" not in core_perform_enable:
+        errors.append("fido_service_core.c: worker enable must persist store enabled flag")
+    run_pending = _c_function_body(svc_core_c, "fido_service_core_worker_run_pending")
+    if run_pending is None:
+        errors.append("fido_service_core.c: missing worker_run_pending")
+    else:
+        p_lead = run_pending.find("core_worker_perform_reset")
+        p_req = run_pending.find("core_worker_process_request")
+        p_enable = run_pending.find("core_worker_perform_enable")
+        if min(p_lead, p_req, p_enable) < 0 or not (p_lead < p_req < p_enable):
+            errors.append("fido_service_core.c: worker must serialize reset before "
+                          "request processing, then enable jobs")
+        for token in ("reset_result", "reset_done_seq", "enable_result",
+                      "enable_done_seq", "job_done"):
+            if token not in run_pending:
+                errors.append(f"fido_service_core.c: worker job completion missing {token}")
+    handler_body = _c_function_body(svc_c, "fido_service_ctaphid_handler")
+    if handler_body is None:
+        errors.append("fido_service.c: missing CTAPHID handler")
+    else:
+        if "fido_service_core_handle_ctaphid" not in handler_body or \
+                "s_worker_task == NULL" not in handler_body:
+            errors.append("fido_service.c: handler must delegate to pure core")
+        for forbidden in ("wait_for_event", "fido_store_", "fido_attest_", "fido_u2f_",
+                          "prompt_request", "xSemaphore"):
+            if forbidden in handler_body:
+                errors.append("fido_service.c: handler must not block or touch store/crypto "
+                              f"(found {forbidden})")
+    core_handler = _c_function_body(svc_core_c, "fido_service_core_handle_ctaphid")
+    if core_handler is None:
+        errors.append("fido_service_core.c: missing CTAPHID handler")
+    else:
+        for token in ("cmd != FIDO_CTAPHID_CMD_MSG",
+                      "FIDO_CTAPHID_ERR_INVALID_COMMAND",
+                      "req_len > FIDO_SERVICE_MAX_REQUEST",
+                      "FIDO_U2F_SW_WRONG_LENGTH",
+                      "FIDO_CTAPHID_HANDLER_DEFER",
+                      "__atomic_compare_exchange_n(&core->busy",
+                      "FIDO_CTAPHID_ERR_CHANNEL_BUSY",
+                      "FIDO_SERVICE_RESETTING", "reset_pending_seq"):
+            if token not in core_handler:
+                errors.append(f"fido_service_core.c: handler missing {token}")
+        for forbidden in ("wait_for_event", "prompt_request", "fido_store_", "fido_u2f_"):
+            if forbidden in core_handler:
+                errors.append("fido_service_core.c: handler must never block/call store/crypto "
+                              f"(found {forbidden})")
+    core_wait = _c_function_body(svc_core_c, "core_wait_for_user_presence")
+    if core_wait is None:
+        errors.append("fido_service_core.c: missing core_wait_for_user_presence")
+    else:
+        for token in ("core->plat.prompt_request", "core_deferred_cancelled",
+                      "core->plat.prompt_cancel", "FIDO_U2F_UP_CANCELLED",
+                      "FIDO_CTAPHID_STATUS_UP_NEEDED", "FIDO_SERVICE_CANCEL_WAIT_SLICES",
+                      "FIDO_SERVICE_KEEPALIVE_INTERVAL_US", "core_epoch_current(core, epoch)"):
+            if token not in core_wait:
+                errors.append(f"fido_service_core.c: presence wait missing {token}")
+        if "last_keepalive_us = now_us" not in core_wait or \
+                "sent_keepalive = true" not in core_wait:
+            errors.append("fido_service_core.c: keepalive timestamp must advance even if "
+                          "queue rejects")
+    prompt_trampoline = _c_function_body(svc_core_c, "core_prompt_done_trampoline")
+    if prompt_trampoline is None or \
+            "compare_exchange_n(&core->prompt_status" not in prompt_trampoline or \
+            "active_prompt_token" not in prompt_trampoline:
+        errors.append("fido_service_core.c: prompt callback must validate token and CAS "
+                      "exactly one terminal result")
+    core_process = _c_function_body(svc_core_c, "core_worker_process_request")
+    if core_process is None:
+        errors.append("fido_service_core.c: missing core_worker_process_request")
+    else:
+        for token in ("fido_u2f_start", "fido_u2f_confirm", "core_respond_session",
+                      "core_wait_for_user_presence", "report_outcome",
+                      "core_finish_worker_request"):
+            if token not in core_process:
+                errors.append(f"fido_service_core.c: worker process missing {token}")
+        if core_process.count("report_outcome(") < 3 or \
+                "report_outcome(core->plat.ctx, success)" not in core_process or \
+                "prompt_status" not in core_process:
+            errors.append("fido_service_core.c: outcome reporting must be tied to confirmed "
+                          "prompt status (success boolean from response)")
+        for forbidden in ("xSemaphore", "ulTaskNotifyTake", "fido_store_reset"):
+            if forbidden in core_process:
+                errors.append("fido_service_core.c: worker process must not block on RTOS")
+    clear_core = _c_function_body(svc_core_c, "core_finish_worker_request")
+    if clear_core is None or "fido_u2f_session_zeroize" not in clear_core or \
+            any(tok not in clear_core for tok in (
+                "fido_zeroize(core->req", "fido_zeroize(core->resp",
+                "fido_zeroize(&core->counter_ctx", "active_prompt_token")):
+        errors.append("fido_service_core.c: request cleanup must zeroize session/req/resp/"
+                      "counter and clear prompt token")
+    core_status = _c_function_body(svc_core_c, "fido_service_core_get_status")
+    if core_status is None:
+        errors.append("fido_service_core.c: missing get_status")
+    else:
+        for token in ("FIDO_SERVICE_UNINITIALIZED", "FIDO_SERVICE_READY",
+                      "FIDO_SERVICE_STORAGE_ERROR", "snap_storage_ok"):
+            if token not in core_status:
+                errors.append(f"fido_service_core.c: status snapshot missing {token}")
+    if "FIDO_SERVICE_READY" not in svc_core_h or \
+            "FIDO_SERVICE_STORAGE_ERROR" not in svc_core_h or \
+            "FIDO_SERVICE_RESETTING" not in svc_core_h:
+        errors.append("fido_service_core.h: missing lifecycle states")
+    # No CTAP2/CBOR/ed25519/PIN implementation and no secret logging.
+    for label, code in (("fido_service.c", svc_c), ("fido_service_core.c", svc_core_c),
+                        ("fido_u2f.c", u2f_c), ("fido_u2f.h", strip_c(u2f_h))):
+        for token in (r"FIDO_CTAPHID_CMD_CBOR", r"\bcbor_", r"\bed25519\b",
+                      r"\bclientpin\b", r"\bctap2_init\b"):
+            if re.search(token, code, re.IGNORECASE):
+                errors.append(f"{label}: out-of-scope CTAP2/CBOR/PIN/ed25519 logic ({token})")
+    for log_line in re.findall(r"ESP_LOG[EWIDV]\([^;]*\);", svc_c_raw):
+        low = log_line.lower()
+        if any(bad in low for bad in ("master", "att_key", "att_cert",
+                                      "s_worker_req", "s_worker_resp", "blob",
+                                      "secret", "handle", "response")):
+            errors.append("fido_service.c: ESP_LOG must not reference key/blob/request/response material")
+    if "ESP_LOG_BUFFER_HEX" in svc_c:
+        errors.append("fido_service.c: must not hex-dump buffers")
+    attach_body = _c_function_body(svc_c, "fido_service_attach_usb")
+    if attach_body is None or \
+            "fido_usb_set_deferred_notify(service_deferred_notify" not in attach_body or \
+            "fido_usb_set_handler(fido_service_ctaphid_handler" not in attach_body:
+        errors.append("fido_service.c: attach must set deferred notify then handler")
+    init_body = _c_function_body(svc_c, "fido_service_init")
+    if init_body is None or "fido_ui_register_backend(&s_backend_ops)" not in init_body:
+        errors.append("fido_service.c: init must register UI backend")
+    if init_body is not None:
+        for token in ("xSemaphoreCreateMutex", "xSemaphoreCreateBinary",
+                      "fido_service_core_configure", "xTaskCreate",
+                      "FIDO_SERVICE_WORKER_STACK_SIZE", "xSemaphoreTake(s_init_sem",
+                      "FIDO_SERVICE_INIT_WAIT_MS", "FIDO_SERVICE_INIT_WAIT_SLICE_MS"):
+            if token not in init_body:
+                errors.append(f"fido_service.c: init missing {token}")
+        if init_body.find("fido_ui_register_backend") < init_body.find("xTaskCreate"):
+            errors.append("fido_service.c: worker should be created before backend registration")
+        if init_body.find("xTaskCreate") > init_body.find("xSemaphoreTake(s_init_sem"):
+            errors.append("fido_service.c: worker must be created before waiting on init")
+        for forbidden in ("fido_store_", "fido_attest_", "mbedtls_", "fido_u2f_",
+                          "nvs_open(", "nvs_get_blob(", "nvs_set_blob(",
+                          "nvs_erase_all(", "nvs_commit("):
+            if forbidden in init_body:
+                errors.append("fido_service.c: main/init path must not run store/crypto/NVS "
+                              f"work (found {forbidden})")
+
+    # Deferred transport additions and existing invariants.
+    if not re.search(r"#\s*define\s+FIDO_USB_DEFERRED_RESPONSE_MAX\s+1024u?\b", usb_h):
+        errors.append("fido_usb.h: missing 1024-byte deferred response bound")
+    for token in ("fido_usb_deferred_respond", "fido_usb_deferred_cancelled",
+                  "fido_usb_set_deferred_notify"):
+        if token not in usb_h or token not in usb_c:
+            errors.append(f"fido_usb: missing deferred API {token}")
+    if "FIDO_CTAPHID_HANDLER_DEFER" not in ctaphid_h or \
+            "FIDO_CTAPHID_HANDLER_DEFER" not in svc_core_c:
+        errors.append("fido_ctaphid/fido_service: missing HANDLER_DEFER contract")
+    for token in ("fido_ctaphid_complete_dispatch_with",
+                  "fido_ctaphid_dispatch_cancelled"):
+        if token not in ctaphid_h or token not in ctaphid_c:
+            errors.append(f"fido_ctaphid: missing deferred helper {token}")
+    dispatch_with_body = _c_function_body(ctaphid_c, "fido_ctaphid_complete_dispatch_with")
+    if dispatch_with_body is None or "dispatch_cancelled" not in dispatch_with_body:
+        errors.append("fido_ctaphid.c: complete_dispatch_with must honor cancellation")
+    cancelled_body = _c_function_body(ctaphid_c, "fido_ctaphid_dispatch_cancelled")
+    if cancelled_body is None or "dispatch_claimed" not in cancelled_body or \
+            "dispatch_cancelled" not in cancelled_body:
+        errors.append("fido_ctaphid.c: dispatch_cancelled predicate missing")
+    service_dispatch = _c_function_body(usb_c, "fido_usb_service_dispatch")
+    if service_dispatch is None:
+        errors.append("fido_usb.c: missing fido_usb_service_dispatch")
+    else:
+        for token in ("fido_ctaphid_dispatch_cancelled",
+                      "fido_ctaphid_complete_dispatch_with",
+                      "FIDO_CTAPHID_HANDLER_DEFER", "s_deferred_notify",
+                      "s_deferred_active = true",
+                      "fido_ctaphid_complete_dispatch("):
+            if token not in service_dispatch:
+                errors.append(f"fido_usb.c: dispatch missing {token}")
+    reset_deferred = _c_function_body(usb_c, "fido_usb_service_reset")
+    if reset_deferred is None:
+        errors.append("fido_usb.c: missing fido_usb_service_reset")
+    else:
+        for token in ("had_deferred", "s_deferred_cancelled = true",
+                      "fido_ctaphid_zeroize_dispatch_buffers",
+                      "fido_ctaphid_release_dispatch"):
+            if token not in reset_deferred:
+                errors.append(f"fido_usb.c: reset missing {token}")
+    respond_body = _c_function_body(usb_c, "fido_usb_deferred_respond")
+    if respond_body is None:
+        errors.append("fido_usb.c: missing fido_usb_deferred_respond")
+    else:
+        for token in ("FIDO_USB_DEFERRED_RESPONSE_MAX", "s_deferred_active",
+                      "s_deferred_cancelled", "s_deferred_writing",
+                      "s_deferred_cid == cid", "memcpy(s_deferred_resp_buf",
+                      "s_deferred_resp_ready = true"):
+            if token not in respond_body:
+                errors.append(f"fido_usb.c: deferred_respond missing {token}")
+    if "s_deferred_resp_buf" not in _c_function_body(usb_c, "fido_usb_init"):
+        errors.append("fido_usb.c: init must clear deferred response buffer/state")
+    for token in ("fido_ctaphid_complete_dispatch_with",
+                  "fido_ctaphid_dispatch_cancelled"):
+        if "--wrap=" + token not in makefile_raw:
+            errors.append(f"tests/Makefile: test_fido_usb must wrap {token}")
+
+    # UI prompt cancel contract + routing through GUI loop.
+    for token in ("fido_ui_prompt_cancel", "Thread-safe", "non-blocking",
+                  "FIDO_UI_PROMPT_CANCELLED"):
+        if token not in display_h:
+            errors.append(f"fido_ui.h: prompt cancel contract missing {token}")
+    cancel_api = _c_function_body(gui_c, "fido_ui_prompt_cancel")
+    if cancel_api is None:
+        errors.append("keyboard_gui_fido.c: missing fido_ui_prompt_cancel")
+    else:
+        for token in ("fido_prompt_claim_load", "fido_prompt_claim_seq",
+                      "fido_prompt_set_cancel_target(seq)", "drv_loop_post_event",
+                      "FIDO_UI_EVENT_PROMPT_CANCEL", "sizeof(seq)"):
+            if token not in cancel_api:
+                errors.append(f"keyboard_gui_fido.c: prompt cancel missing {token}")
+        if "lv_" in cancel_api:
+            errors.append("keyboard_gui_fido.c: prompt cancel API must not touch LVGL")
+        if "ESP_ERR_INVALID_STATE" not in cancel_api:
+            errors.append("keyboard_gui_fido.c: prompt cancel must reject when idle")
+    cancel_gui = _c_function_body(gui_c, "fido_prompt_cancel_in_gui")
+    if cancel_gui is None:
+        errors.append("keyboard_gui_fido.c: missing fido_prompt_cancel_in_gui")
+    else:
+        for token in ("fido_prompt_claim_seq(claim) != seq",
+                      "FIDO_PROMPT_CLAIM_PREPARING",
+                      "fido_prompt_set_cancel_target(seq)",
+                      "fido_prompt_finish(FIDO_UI_PROMPT_CANCELLED)",
+                      "fido_prompt_consume_cancel_target(seq)",
+                      "fido_prompt_release_claim(seq)",
+                      "req.callback(req.action, FIDO_UI_PROMPT_CANCELLED",
+                      "fido_prompt_hide_feedback"):
+            if token not in cancel_gui:
+                errors.append(f"keyboard_gui_fido.c: cancel path missing {token}")
+        prep_pos = cancel_gui.find("FIDO_PROMPT_CLAIM_PREPARING")
+        consume_pos = cancel_gui.find("fido_prompt_consume_cancel_target(seq)")
+        if prep_pos < 0 or consume_pos < 0 or prep_pos > consume_pos:
+            errors.append("keyboard_gui_fido.c: PREPARING cancel must only tag target, "
+                          "not consume/release unpublished payload")
+    cancel_event = _c_function_body(gui_c, "fido_prompt_cancel_event_handler")
+    if cancel_event is None:
+        errors.append("keyboard_gui_fido.c: missing cancel event handler")
+    else:
+        for token in ("memcpy(&seq, event_data, sizeof(seq))",
+                      "fido_prompt_claim_seq(claim) != seq",
+                      "FIDO_PROMPT_CLAIM_IDLE",
+                      "fido_prompt_set_cancel_target(seq)",
+                      "fido_prompt_cancel_in_gui(seq)"):
+            if token not in cancel_event:
+                errors.append(f"keyboard_gui_fido.c: cancel event handler missing {token}")
+    request_event = _c_function_body(gui_c, "fido_prompt_request_event_handler")
+    if request_event is None:
+        errors.append("keyboard_gui_fido.c: missing request event handler")
+    else:
+        for token in ("memcpy(&seq, event_data, sizeof(seq))",
+                      "fido_prompt_show_pending(seq)"):
+            if token not in request_event:
+                errors.append(f"keyboard_gui_fido.c: request event handler missing {token}")
+    poll_body = _c_function_body(gui_c, "fido_ui_poll")
+    if poll_body is None or "s_cancel_target_seq" not in poll_body or \
+            "fido_prompt_cancel_in_gui" not in poll_body or \
+            "fido_prompt_claim_seq(claim) == cancel_target" not in poll_body:
+        errors.append("keyboard_gui_fido.c: poll must apply only a cancel targeting "
+                      "the current claim generation")
+    init_gui = _c_function_body(gui_c, "keyboard_gui_fido_init")
+    if init_gui is None or "FIDO_UI_EVENT_PROMPT_CANCEL" not in init_gui or \
+            "FIDO_UI_EVENT_PROMPT_REQUEST" not in init_gui:
+        errors.append("keyboard_gui_fido.c: init must register request and cancel event handlers")
+    request_body = _c_function_body(gui_c, "fido_ui_prompt_request")
+    if request_body is None or "fido_prompt_try_reserve" not in request_body:
+        errors.append("keyboard_gui_fido.c: new prompt request must reserve a fresh generation")
+    reset_action = _c_function_body(gui_c, "fido_reset_action")
+    if reset_action is None:
+        errors.append("keyboard_gui_fido.c: missing reset action")
+    else:
+        p_running = reset_action.find("FIDO_RESET_RUNNING")
+        p_render = reset_action.find("fido_screen_render(gui)", p_running)
+        p_call = reset_action.find("fido_ui_reset_credentials()")
+        p_done = reset_action.find("FIDO_RESET_DONE_OK")
+        p_fail = reset_action.find("FIDO_RESET_DONE_FAIL")
+        if min(p_running, p_render, p_call, p_done, p_fail) < 0 or \
+                not (p_running < p_render < p_call < p_done) or \
+                "Resetting..." not in gui_path.read_text(encoding="utf-8"):
+            errors.append("keyboard_gui_fido.c: reset must show Resetting.../RUNNING, "
+                          "then call GUI-safe backend reset and render OK/FAIL")
+    gui_raw = gui_path.read_text(encoding="utf-8")
+    if "Initializing..." not in gui_raw or "Storage error" not in gui_raw:
+        errors.append("keyboard_gui_fido.c: status screen must distinguish Initializing... "
+                      "from Storage error")
+
+    # Boot wiring: service init after NVS and before any GUI path; USB attach
+    # between engine init and HID enable; tick in main loop.
+    app_main = _c_function_body(main_c, "app_main")
+    if app_main is None:
+        errors.append("mk32_main.c: missing app_main")
+    else:
+        seq = ("nvs_flash_init(", "fido_service_init()", "fido_usb_init()",
+               "fido_service_attach_usb()", "enable_usb_hid()")
+        pos = [app_main.find(tok) for tok in seq]
+        if any(p < 0 for p in pos) or pos != sorted(pos):
+            errors.append(
+                "mk32_main.c: boot order must be nvs, fido_service_init, "
+                "fido_usb_init, attach_usb, enable_usb_hid"
+            )
+        service_pos = app_main.find("fido_service_init()")
+        gui_positions = [app_main.find("init_led_and_gui()"),
+                         app_main.find("try_complete_usb_boot()")]
+        gui_positions = [p for p in gui_positions if p >= 0]
+        if not gui_positions or any(p < service_pos for p in gui_positions):
+            errors.append("mk32_main.c: fido_service_init must precede both boot GUI paths")
+        if app_main.count("fido_service_init()") != 1 or \
+                app_main.count("fido_service_attach_usb()") != 1 or \
+                app_main.count("fido_usb_init()") != 1:
+            errors.append("mk32_main.c: FIDO init/attach must each be called once")
+        if "fido_usb_tick(" not in app_main:
+            errors.append("mk32_main.c: main loop missing fido_usb_tick")
+        for forbidden in ("fido_store_", "fido_attest_", "mbedtls_",
+                          "fido_service_core_worker_", "nvs_open"):
+            if forbidden in app_main:
+                errors.append("mk32_main.c: main/app_main must not run store/crypto/"
+                              f"attestation/NVS init work (found {forbidden})")
+
+    # Host test wiring and coverage markers.
+    for test_name in ("test_fido_keyhandle", "test_fido_attest",
+                      "test_fido_store", "test_fido_u2f", "test_fido_service"):
+        if not re.search(r"^" + test_name + r"\s*:", makefile_raw, re.MULTILINE):
+            errors.append(f"tests/Makefile: missing {test_name} build target")
+        if "./" + test_name not in makefile_raw:
+            errors.append(f"tests/Makefile: {test_name} must run under make test")
+    if "test_fido_crypto_unavailable" not in makefile_raw or \
+            not re.search(r"^test_fido_crypto_unavailable\s*:", makefile_raw, re.MULTILINE):
+        errors.append("tests/Makefile: missing loud failure target when mbedTLS unavailable")
+    if "-DFIDO_UI_TEST_HOOKS" not in makefile_raw:
+        errors.append("tests/Makefile: test_fido_ui must enable guarded UI reservation test hook")
+    if "#ifdef FIDO_UI_TEST_HOOKS" not in gui_c:
+        errors.append("keyboard_gui_fido.c: reservation test hook must be #ifdef guarded")
+    for src in ("bignum.c", "ecp.c", "ecdsa.c", "hmac_drbg.c", "asn1parse.c",
+                "asn1write.c", "oid.c", "pk.c", "pk_ecc.c", "pkparse.c",
+                "pkwrite.c", "pk_wrap.c", "x509.c", "x509_create.c",
+                "x509_crt.c", "x509write.c", "x509write_crt.c"):
+        if src not in makefile_raw:
+            errors.append(f"tests/Makefile: MBEDTLS_HOST_SRCS missing {src}")
+    for macro in ("MBEDTLS_X509_CRT_WRITE_C", "MBEDTLS_X509_CREATE_C",
+                  "MBEDTLS_ASN1_WRITE_C", "MBEDTLS_PK_WRITE_C",
+                  "MBEDTLS_ECDSA_C", "MBEDTLS_ECDSA_DETERMINISTIC",
+                  "MBEDTLS_ECP_DP_SECP256R1_ENABLED"):
+        if macro not in mbedtls_cfg:
+            errors.append(f"tests/mbedtls_host_config.h: missing {macro}")
+
+    test_expectations = {
+        "test_fido_keyhandle.c": ("EXPECTED_HANDLE", "fido_keyhandle_wrap",
+                                  "fido_keyhandle_unwrap", "fido_ec_validate_scalar"),
+        "test_fido_attest.c": ("fido_attest_create_identity", "fido_attest_validate",
+                               "mbedtls_x509_crt_parse_der", "mbedtls_pk_verify"),
+        "test_fido_store.c": ("first_init", "0xFFFFFE00", "0xFFFFFF00",
+                              "FIDO_ERR_EXHAUSTED", "fido_store_reset",
+                              "fake_erase_all", "write_ctr_bound",
+                              "build_meta_blob", "test_crc32"),
+        "test_fido_u2f.c": ("FIDO_U2F_P1_DONT_ENFORCE_UP", "7609",
+                            "fido_u2f_openssh_app_hash", "FIDO_ERR_EXHAUSTED",
+                            "FIDO_U2F_SW_CONDITIONS_NOT_SATISFIED", "fido_u2f_confirm"),
+        "test_fido_usb.c": ("FIDO_CTAPHID_HANDLER_DEFER", "__wrap_fido_ctaphid_complete_dispatch_with",
+                            "fido_usb_deferred_respond", "fido_usb_deferred_cancelled",
+                            "FIDO_CTAPHID_ERR_CHANNEL_BUSY", "FIDO_CTAPHID_CMD_CANCEL",
+                            "FIDO_CTAPHID_CMD_INIT", "fido_usb_reset()",
+                            "fido_usb_send_keepalive"),
+        "test_fido_ui.c": ("fido_ui_prompt_cancel", "FIDO_UI_PROMPT_CANCELLED",
+                           "s_drv_post_fail", "fido_ui_poll", "menu_state_accept_keys",
+                           "test_prompt_cancel_generations_and_reservation",
+                           "fido_ui_test_prompt_reserved_hook",
+                           "s_reserved_hook_cancel_rc"),
+        "test_fido_service.c": ("fido_service_core_worker_store_init",
+                                "fido_service_core_handle_ctaphid",
+                                "fido_service_core_get_status",
+                                "fido_service_core_request_reset",
+                                "fido_service_core_request_enable",
+                                "fido_service_core_reset_completed",
+                                "fido_service_core_enable_completed",
+                                "FIDO_SERVICE_STORAGE_ERROR",
+                                "FIDO_SERVICE_RESETTING",
+                                "FIDO_CTAPHID_ERR_CHANNEL_BUSY",
+                                "FIDO_SERVICE_CANCEL_WAIT_SLICES",
+                                "SCRIPT_TRANSPORT_CANCEL",
+                                "SCRIPT_RESET", "report_calls",
+                                "FIDO_U2F_SW_CONDITIONS_NOT_SATISFIED"),
+    }
+    for filename, tokens in test_expectations.items():
+        path = root / "tests" / filename
+        if not path.is_file():
+            errors.append(f"tests/{filename}: missing U2F host test file")
+            continue
+        content = path.read_text(encoding="utf-8")
+        for token in tokens:
+            if token not in content:
+                errors.append(f"tests/{filename}: missing test coverage marker {token}")
+
+    # Documentation: feature, security prototype warning, OpenSSH steps,
+    # limitations and honest no-hardware validation disclosure.
+    for name in ("README.md", "README_CN.md"):
+        doc_path = root / name
+        if not doc_path.is_file():
+            errors.append(f"FIDO U2F: missing {name}")
+            continue
+        doc = doc_path.read_text(encoding="utf-8")
+        low = doc.lower()
+        for token in ("u2f", "ctap1", "ssh-keygen -t ecdsa-sk",
+                      "sk-ecdsa-sha2-nistp256@openssh.com",
+                      "fido", "att_key", "att_cert", "ctr", "meta",
+                      "0xfffffeff", "0xffffff00", "p1=0x08",
+                      "0x6985", "0x6a80", "0x6b00", "0x6f00",
+                      "secure boot", "flash encryption", "nvs encryption",
+                      "efuse", "ssh -vvv", "not run",
+                      "make -c tests clean test",
+                      "python3 tests/check_static.py .",
+                      "ctap2", "ed25519", "ble fido"):
+            if token not in low:
+                errors.append(f"{name}: missing Phase 1 U2F documentation token {token!r}")
+        if "prototype" not in low and "原型" not in doc:
+            errors.append(f"{name}: must warn that the Phase 1 security model is a prototype")
+        if "no hardware" not in low and "无真机" not in doc and "未进行" not in doc:
+            errors.append(f"{name}: must disclose that hardware/OS E2E validation was not run")
+        if "0xfffffe00" not in low or "0xffffff00" not in low:
+            errors.append(f"{name}: must document counter last window/max bound")
+        if "nvs_erase_all" not in low:
+            errors.append(f"{name}: must document reset scope (nvs_erase_all on fido namespace)")
+        for token in ("12 kib", "deferred-cancelled", "check-only",
+                      "fido_ui_prompt_report_outcome"):
+            if token not in low:
+                errors.append(f"{name}: missing worker/cancel/outcome documentation token {token!r}")
 def main():
     root = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
         pathlib.Path(__file__).resolve().parent.parent
@@ -6338,6 +7362,7 @@ def main():
     check_password_icon_invariants(root, errors)
     check_fido_ui_invariants(root, errors)
     check_fido_ctaphid_invariants(root, errors)
+    check_fido_u2f_invariants(root, errors)
     check_board_flash_and_partition_invariants(root, errors)
     check_ble_connection_limit_config(root, errors)
     check_ble_device_connection_capacity(root, errors)
@@ -6365,7 +7390,8 @@ def main():
         "BLE 6-connection ACL/MAX_ACT=8/EFF=8/SMP_MAX_BONDS=15 config and legacy BTDM max-connection removal hold; "
         "ble_device connection wrappers scale from CONFIG_BT_ACL_CONNECTIONS without hard-coded 4-connection limits; "
         "Security Key menu/capability gating, prompt/reset suppression, 30s/10s timeouts and input-capture invariants hold; "
-        "FIDO HID interface/descriptor/EP routing, CTAPHID pure-engine boundaries, deferred task-context dispatch, single-owner main-loop engine processing outside short critical sections, 32-report OUT ring, TX retry/head token, bounded queue/timeout wiring and host tests hold"
+        "FIDO HID interface/descriptor/EP routing, CTAPHID pure-engine boundaries, deferred task-context dispatch, single-owner main-loop engine processing outside short critical sections, 32-report OUT ring, TX retry/head token, bounded queue/timeout wiring and host tests hold; "
+        "FIDO U2F/CTAP1 pure-engine purity, fixed key-handle/attestation/store/counter layout, first-init ordering/fail-closed storage, X.509 validity/compile guards, deferred worker/cancel/epoch wiring, prompt-cancel UI routing, fail-loud mbedTLS host tests and prototype/OpenSSH documentation invariants hold"
     )
     return 0
 

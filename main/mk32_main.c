@@ -45,6 +45,7 @@
 #include "keyboard_gui.h"
 #include "hid_desc.h"
 #include "fido_usb.h"
+#include "fido_service.h"
 #include "password_manager.h"
 #include "quantum.h"
 
@@ -268,6 +269,10 @@ void app_main()
     ESP_ERROR_CHECK(ret);
     log_memory_usage("After NVS flash init");
 
+    /* Register the FIDO UI backend and initialize U2F storage/worker before
+     * any keyboard_gui_init() (both battery and USB boot paths). */
+    ESP_ERROR_CHECK(fido_service_init());
+
     (void)register_keyboard_reporter();
     password_manager_init();
     password_manager_set_output_ready_callback(password_output_ready, NULL);
@@ -275,6 +280,9 @@ void app_main()
     log_memory_usage("After keyboard reporter registration");
 
     fido_usb_init();
+    /* fido_usb_init() zero-initializes the CTAPHID engine, so attach the U2F
+     * handler afterwards and before USB HID is enabled. */
+    fido_service_attach_usb();
     enable_usb_hid();
     log_memory_usage("After USB HID enable");
 

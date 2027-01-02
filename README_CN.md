@@ -27,7 +27,7 @@ ESP32 系列芯片是乐鑫科技（[Espressif Inc.](https://www.espressif.com)�
 - 内置 Web 服务器，用于键盘状态查看与键位管理
 - 功能键：`info`、`intro`、`hotspot`、`toggle_nkro`、`clear_bonds`、`toggle_broadcast`、`input_password`
 - USB 与 BLE 鼠标模拟：带加速的光标移动、左键/右键点击
-- USB 复合 HID 增加第三个 FIDO/CTAPHID 接口（64 字节中断 IN/OUT 端点，支持 CTAPHID `INIT`/`PING`/`MSG`/`CBOR`/`CANCEL`/`ERROR`/`KEEPALIVE` 传输；**尚未实现 U2F/CTAP1/CTAP2 凭据/密钥/加密/NVS/UI 后端逻辑**）
+- USB 复合 HID 增加第三个 FIDO/CTAPHID 接口（64 字节中断 IN/OUT 端点，支持 CTAPHID `INIT`/`PING`/`MSG`/`CBOR`/`CANCEL`/`ERROR`/`KEEPALIVE` 传输），并实现**第一阶段 U2F/CTAP1 认证器**以支持 OpenSSH `ecdsa-sk`（`REGISTER`/`AUTHENTICATE`/`VERSION`、非驻留 P-256 凭据、本机生成的证明证书、NVS 持久化、物理确认提示、Security Key 菜单的重置/启用/禁用；**原型安全模型，见下文；暂不支持 CTAP2/CBOR/PIN/ed25519/BLE FIDO**）
 - 安全的本机密码管理器：本地密码保护，密码加密存储于 NVS，名称作为明文元数据保存，并在认证后输入到当前活动的 USB/BLE 报告目标
 - 开源固件，支持深度自定义
 
@@ -59,7 +59,7 @@ ESP32 系列芯片是乐鑫科技（[Espressif Inc.](https://www.espressif.com)�
     └── 重置凭据
 ```
 
-**安全密钥（Security Key）** 菜单目前是 UI 外壳：FIDO/U2F/SSH 后端尚未接入，因此状态界面会显示 `State: Unsupported` / `Backend: Unavailable`，在启用 FIDO 后端之前，启用/禁用与重置凭据不会伪造成功结果。仅当未来后端报告支持 CTAP2 + clientPIN 时才会显示 **PIN 设置（PIN Settings）**。SSH Register/SSH Login 确认提示会显示操作名称、由 SHA-256(application) 前 8 字节生成的 `App` 前缀、Enter/Esc 操作提示以及 30 秒超时；重置凭据需要显式按 Enter 确认，并有 10 秒超时。确认提示结束后，结果提示横幅会被下一个非超时菜单事件关闭并消耗该事件（键盘模式下的正常输入不受影响）；超时事件仍会继续透传。
+**安全密钥（Security Key）** 菜单现已接入第一阶段 U2F/CTAP1 服务：状态界面显示持久化的启用状态、存储状态、签名计数器与密钥模式（非驻留；CTAP2 关闭），启用/禁用会持久化该策略，重置凭据只擦除 `fido` NVS 命名空间并重新生成主密钥与证明身份（旧 SSH 密钥随即失效）。后端或 NVS 不可用时，状态界面会显示 `State: Unsupported` / `Backend: Unavailable`，不会伪造成功结果。**PIN 设置（PIN Settings）** 仍隐藏，因为未实现 CTAP2/clientPIN。SSH Register/SSH Login 确认提示会显示操作名称、由 SHA-256(application) 前 8 字节生成的 `App` 前缀、Enter/Esc 操作提示以及 30 秒超时；主机 CANCEL/重置/挂起会关闭提示且不签名。重置凭据需要显式按 Enter 确认，并有 10 秒超时。确认提示结束后，结果提示横幅会被下一个非超时菜单事件关闭并消耗该事件（键盘模式下的正常输入不受影响）；超时事件仍会继续透传。
 
 旋转旋钮（左/右）可在菜单项之间移动，按 **Enter** 确认选择，按 **Esc** 返回上级。菜单激活期间键盘会捕获所有按键输入；多次按 **Esc** 或等待 5 秒可返回输入信息界面。
 
@@ -245,8 +245,8 @@ USB 设备通过一个配置描述符暴露三个 HID 接口（总长 91 字节�
 
 - **INIT：** 广播 `CID=0xFFFFFFFF` 要求 `BCNT=8`（8 字节 nonce）。17 字节响应回显 nonce，返回大端序新分配的 `CID`、协议版本 `2`、设备主版本 `1`、次版本 `0`、构建号 `0`、能力 `0x00`（不支持 WINK）。设备维护 **4** 个通道的有界表（非 0、非广播、唯一）；表满时返回 `CHANNEL_BUSY` 且不驱逐已有通道。对已分配 `CID` 的 INIT 是重同步：`BCNT=8` 时取消该 `CID` 上在途/待处理的请求，清零其重组/待处理缓冲，清除该 `CID` 已排队的 TX 帧（无法撤回已进入 USB 在途的包），不分配新通道也不影响其他通道，并在同一 `CID` 上返回 17 字节响应，其中分配的 `CID` 等于请求 `CID`。未分配的非广播 `CID` 返回 `INVALID_CHANNEL`，长度错误返回 `INVALID_LENGTH`。4 通道不驱逐的限制意味着若四个通道都被遗弃，仍需 USB 复位才能回收。
 - **PING：** 仅限已分配 `CID`；接受 0–7609 字节并原样回显负载，`BCNT` 与初始/续包分片完全匹配。`BCNT > 7609` 返回 `INVALID_LENGTH`。
-- **MSG / CBOR：** 仅限已分配 `CID`；完整重组后的消息进入延迟处理队列。粘合层在主循环 tick 的任务上下文（所有临界区之外）调用处理器；处理器获得请求字节和 7609 字节响应缓冲，指针仅在调用期间有效，可调用 KEEPALIVE API 而不会死锁；处理器不得保留这些缓冲，也不得递归调用传输层 init/reset。存在待处理/处理中的请求时，新请求返回 `CHANNEL_BUSY`。**本仓库目前尚未注册任何 U2F/CTAP1/CTAP2 处理器**，因此合法的完整 `MSG`/`CBOR` 返回 `ERROR INVALID_COMMAND`；非法/超长消息不会调用处理器。
-- **CANCEL：** 按 CTAP 2.x §11.2.9.1.5，设备对 CANCEL 永不发送响应。若 `CID` 已分配、`BCNT=0` 且该 `CID` 存在活动重组或待处理的延迟分发，则中止请求并清零缓冲；**不会**清除已完成的排队 TX 帧，也不影响其他通道。空闲、其他通道、未分配/广播或非零长度的 CANCEL 一律静默忽略，不改变状态。异步 CBOR 处理器取消 / `CTAP2_ERR_KEEPALIVE_CANCEL` 留待未来 CTAP 处理器模型实现。
+- **MSG / CBOR：** 仅限已分配 `CID`；完整重组后的消息进入延迟处理队列。粘合层在主循环 tick 的任务上下文（所有临界区之外）调用处理器；处理器获得请求字节和 7609 字节响应缓冲，指针仅在调用期间有效，可调用 KEEPALIVE API 而不会死锁；处理器不得保留这些缓冲，也不得递归调用传输层 init/reset。存在待处理/处理中的请求时，新请求返回 `CHANNEL_BUSY`。**已注册第一阶段 U2F/CTAP1 处理器**（`components/fido_service`）：完整的 `MSG` 返回 `FIDO_CTAPHID_HANDLER_DEFER` 并由工作任务异步完成；`CBOR`（CTAP2）仍不支持，返回 `ERROR INVALID_COMMAND`；非法/超长消息不会调用处理器。存在待处理/已认领的延迟请求时，新请求返回 `CHANNEL_BUSY`。
+- **CANCEL：** 按 CTAP 2.x §11.2.9.1.5，设备对 CANCEL 永不发送响应。若 `CID` 已分配、`BCNT=0` 且该 `CID` 存在活动重组或待处理的延迟分发，则中止请求并清零缓冲；**不会**清除已完成的排队 TX 帧，也不影响其他通道。空闲、其他通道、未分配/广播或非零长度的 CANCEL 一律静默忽略，不改变状态。对已分配 `CID` 上延迟中的 U2F 请求发送 CANCEL 会将处理器事务标记为已取消、释放传输层分发、清零缓冲并抑制延迟响应；工作任务观察到取消后关闭提示且绝不签名。CBOR/CTAP2 取消仍不支持。
 - **KEEPALIVE：** 仅设备到主机 API，1 字节状态 `1`（处理中）或状态 `2`（需要用户确认；status `1` / status `2`），`BCNT=1`，零填充。有界队列最多允许 6 个 KEEPALIVE，同时为最长响应保留 129 个槽位；其他状态/参数被拒绝且不会破坏状态。主机发送的 `KEEPALIVE` 在合法 `CID` 上返回 `INVALID_COMMAND`。
 - **续包：** 无活动重组时的续包视为伪续包并静默忽略（无错误、无状态变化）。存在活动重组时，发往另一已分配 `CID` 的续包在该 `CID` 上返回 `CHANNEL_BUSY` 且不中止活动事务；未分配/广播 `CID` 被忽略；同一 `CID` 上错误/重复/乱序 `SEQ` 中止并清零活动请求，返回 `ERROR INVALID_SEQ`。重组长度必须等于 `BCNT`；尾部填充忽略。最高位为 1 的包是初始命令，必须先校验 `CID`：合法已分配 `CID` 上的 `WINK`、主机 `KEEPALIVE`、主机 `ERROR` 与未知命令返回 `INVALID_COMMAND` 且不中止待处理事务；未分配/广播 `CID` 返回 `INVALID_CHANNEL`。
 - **并发/超时：** 全设备同时只存在一个重组、待分发或已认领处理器事务。存在活动/待处理事务时，另一个合法 `PING`/`MSG`/`CBOR` 请求在请求方 `CID` 上返回 `CHANNEL_BUSY`，不影响当前事务；非法 `CID` 仍返回 `INVALID_CHANNEL`。未完成重组 500 ms 超时（`uint32_t` 回绕安全 tick），清零部分缓冲并在队列有空间时于该 `CID` 入队 `ERROR MSG_TIMEOUT`；已完成待分发/处理中的请求不超时。TX 队列满时超时错误安全丢弃而不覆盖已排队帧；若响应放不下且至少有一个空槽，则改为入队 `CHANNEL_BUSY`。
@@ -254,9 +254,9 @@ USB 设备通过一个配置描述符暴露三个 HID 接口（总长 91 字节�
 - **复位/挂起/恢复/卸载：** USB mount/umount/suspend/resume 回调只设置复位标志；在等待复位/复位期间，新 OUT 报告与 TX 泵送均被丢弃。主循环 tick 在一个 5 ms tick 内、临界区之外清空 OUT 环形队列、KEEPALIVE 请求队列、TX 事件以及引擎状态（通道、重组、待分发、TX 队列与静态缓冲），之后必须重新 `INIT`。处理器运行期间收到复位时，其响应被抑制，返回后缓冲被清零。
 - **发送队列与回调：** 有界 **135** 包 FIFO：**129** 个槽位预留给一个最长响应（`1` 个初始包 + `128` 个续包 = 129 帧），另有 **6** 个 KEEPALIVE/控制槽位。IN 传输在途期间队列头保持不动。接口 2 的 `tud_hid_report_complete_cb` 与 `tud_hid_report_failed_cb`（仅 `HID_REPORT_TYPE_INPUT`）只设置短临界区保护的 TX 事件标志；主循环 tick 在临界区之外消费事件，完成且队列头 token 匹配时只弹出一帧，INPUT 失败则保留同一队列头供重试（不会出现续包空洞）。`tud_hid_n_report` 失败/端点为未就绪时同样保留队列头。泵送只在主循环任务上下文、所有临界区之外调用 `tud_ready`/`tud_mounted`/`tud_hid_n_ready(2)`/`tud_hid_n_report(2, 0, packet, 64)`。从主任务或延迟处理器调用 `fido_usb_send_keepalive` 会直接入队并立即泵送；其他任务调用则进入 8 项请求队列，由下一次 tick 排空。`tud_hid_report_complete_cb` 绝不在 TinyUSB 互斥锁下递归泵送。内存均为静态分配（两个 7609 字节引擎缓冲、约 8.6 KB TX FIFO、2 KB OUT 环形队列与小请求队列；合计约 26 KB BSS；TinyUSB 任务中不做堆分配）。
 
-**实现范围：** 本次改动仅增加 USB HID 接口和 CTAPHID 传输层，**不包含任何 U2F/CTAP1/CTAP2 凭据、密钥、证明、密码学、NVS、计数器、PIN 或后端 UI 逻辑**；LCD 的 Security Key 菜单仍是原有 UI 外壳，`components/display/fido_ui.*` 未改动。处理回调是后续协议工作的接入点。
+**实现范围：** 本仓库现已在可主机测试的纯 C 组件（`components/fido_u2f`）及固件粘合层（`components/fido_service`）中实现第一阶段 USB HID U2F/CTAP1 认证器以支持 OpenSSH `ecdsa-sk`，同时保持 CTAPHID 传输与 USB 描述符不变。**暂不实现** CTAP2/CBOR、PIN/clientPIN、ed25519、驻留密钥、BLE FIDO、厂商证明/PKI 或安全元件；详见下文专节。处理回调仍是后续协议扩展的接入点。
 
-**真机验证限制：** 准备此改动的环境中**未进行**真机及 Linux/Windows/macOS 逐系统 USB 枚举/绑定验证。主机单元测试和 ESP-IDF 构建仅验证描述符字节、线协议分片和静态不变量。请在真机上按以下清单验证后再视为枚举通过：
+**真机验证限制：** 准备此改动的环境中**未进行**真机、Linux/Windows/macOS 逐系统 USB 枚举/绑定以及 OpenSSH `ecdsa-sk` 端到端验证。主机单元测试和 ESP-IDF 构建只验证描述符字节、线协议分片、密码学测试向量、存储/计数器逻辑和静态不变量。请在真机上按以下清单验证后再视为枚举或 SSH 可用：
 
 - **构建与主机检查（在仓库根目录）：**
   ```sh
@@ -266,10 +266,57 @@ USB 设备通过一个配置描述符暴露三个 HID 接口（总长 91 字节�
   idf.py set-target esp32s3
   idf.py build
   ```
-- **Linux：** 运行 `lsusb -v` 与 `lsusb -t`，确认只有一个配置且 `bNumInterfaces 3`、`wTotalLength 91`；查看各 `/sys/class/hidraw/hidraw*/device/report_descriptor`（FIDO 报告描述符应以 `06 d0 f1 09 01 a1 01` 开头）与 `/sys/class/hidraw/hidraw*/device/uevent`；用 udev 规则给桌面用户授权（例如匹配设备 `idVendor`/`idProduct` 并添加 `TAG+="uaccess"`）。可用 libfido2 的 `fido2-token -L` 探测 CTAPHID；在实现 U2F/CTAP 逻辑之前，`ssh-keygen -t ecdsa-sk` 预期会以 `INVALID_COMMAND` 失败。
-- **macOS：** 运行 `system_profiler SPUSBDataType` 与 `ioreg -p IOUSB -l -w0`；确认三个 HID 接口已由 IOHID 绑定且 FIDO 接口可见。`fido2-token -L` 仅用于描述符/CTAPHID 探测；SK 凭据操作尚未实现。
-- **Windows：** 在设备管理器 → 人体学输入设备中确认键盘、复合与 FIDO HID 设备均已枚举（PowerShell 的 `Get-PnpDevice -Class HIDClass` 也可列出）。Windows 使用系统 HID 类驱动，无需 WinUSB/libusb；`libfido2` 工具使用 Windows HIDAPI 后端。在实现 U2F/CTAP 凭据逻辑前，不要期望 `ssh-keygen -t ecdsa-sk` 成功。
+- **Linux：** 运行 `lsusb -v` 与 `lsusb -t`，确认只有一个配置且 `bNumInterfaces 3`、`wTotalLength 91`；查看各 `/sys/class/hidraw/hidraw*/device/report_descriptor`（FIDO 报告描述符应以 `06 d0 f1 09 01 a1 01` 开头）与 `/sys/class/hidraw/hidraw*/device/uevent`；用 udev 规则给桌面用户授权（例如匹配设备 `idVendor`/`idProduct` 并添加 `TAG+="uaccess"`）。可用 libfido2 的 `fido2-token -L` 探测 CTAPHID；第一阶段 U2F/CTAP1 服务运行后，可按下方手动端到端步骤验证 `ssh-keygen -t ecdsa-sk`。
+- **macOS：** 运行 `system_profiler SPUSBDataType` 与 `ioreg -p IOUSB -l -w0`；确认三个 HID 接口已由 IOHID 绑定且 FIDO 接口可见。`fido2-token -L` 可用于描述符/CTAPHID 探测；第一阶段 U2F/CTAP1 服务运行后可按下方 OpenSSH 手动端到端步骤验证 `ssh-keygen -t ecdsa-sk`。
+- **Windows：** 在设备管理器 → 人体学输入设备中确认键盘、复合与 FIDO HID 设备均已枚举（PowerShell 的 `Get-PnpDevice -Class HIDClass` 也可列出）。Windows 使用系统 HID 类驱动，无需 WinUSB/libusb；`libfido2` 工具使用 Windows HIDAPI 后端。USB HID U2F/CTAP1 已实现；请在真机上按下方 OpenSSH 手动步骤验证。
 - **回归清单：** BIOS/UEFI 下的 Boot 键盘、6KRO/NKRO、鼠标报告 ID 2、键盘 Caps Lock LED 处理、USB 挂起/恢复（FIDO 通道被清除并需重新 `INIT`），以及 CTAPHID 通信期间键盘输入不中断。
+
+#### U2F/CTAP1 认证器与 OpenSSH ecdsa-sk（第一阶段）
+
+第一阶段认证器是非驻留 USB HID U2F/CTAP1 实现，足以支持 OpenSSH `ecdsa-sk`（P-256 ECDSA），代码分为可主机测试的纯 C 引擎（`components/fido_u2f/`）和固件粘合层（`components/fido_service/`）。
+
+**线协议行为与状态字**
+
+- **传输：** CTAPHID `MSG` 携带原始 U2F APDU，支持短格式与扩展格式。`VERSION`（`INS 0x03`、`P1=P2=0`、无数据）返回 `"U2F_V2"` + SW `0x9000`，**即使设备已禁用或存储失败**（能力探测；不提示、不计数、不涉及密钥）。`REGISTER`（`INS 0x01`）要求 64 字节 `challenge || application`；`AUTHENTICATE`（`INS 0x02`）要求 129 字节 `challenge || application || 0x40 || keyHandle(64)`。
+- **状态字：** 成功 `0x9000`；禁用或确认失败/取消/超时 `0x6985`；APDU 数据/参数非法或密钥句柄被篡改/应用不匹配 `0x6A80`；`P1/P2` 错误 `0x6B00`；未知 `INS` `0x6D00`；非零 `CLA` `0x6E00`；长度截断/多余/超长 `0x6700`；存储/身份/计数器/内部错误 `0x6F00`。输入超过 1024 字节时直接返回 `0x6700` 而不解析。先做 APDU 结构校验，再校验身份/存储，最后判断禁用/确认策略（因此禁用时存储失败仍返回 `0x6F00`）。UI 状态屏在工作任务初始化/重置存储期间显示 `Initializing...`，fail-closed 时显示 `Storage error`。
+- **仅检查与物理确认：** `AUTHENTICATE` `P1=0x07`（check-only）校验句柄但不提示、不签名、不推进计数器：启用时有效句柄返回 `0x6985`，无效/篡改/应用错误句柄返回 `0x6A80`，存储失败返回 `0x6F00`；禁用时在结构与存储校验通过后，无论句柄有效或无效都统一返回 `0x6985`，且不会解封密钥句柄。`P1=0x08`（不强制用户确认）被拒绝并返回 `0x6B00`：必须始终物理确认。`P1=0x03` 且句柄有效时返回 `FIDO_CTAPHID_HANDLER_DEFER` 并等待物理 Security Key 提示；确认后签名，Esc/取消/超时/拒绝/提示错误仅返回 SW `0x6985`，不产生签名且不推进计数器。
+- **REGISTER 响应：** `0x05 || 公钥(65, 未压缩) || 0x40 || keyHandle(64) || 证明证书(DER, <=640 B) || DER ECDSA 签名` + SW `0x9000`；证明签名覆盖 `SHA-256(0x00 || appIdHash || challenge || keyHandle || 公钥)`。每设备证明密钥/证书在首次初始化时生成并保存在 NVS，重复 REGISTER 返回同一证书，直到重置凭据。
+- **AUTHENTICATE 响应：** `0x01 || counter(4, 大端) || DER ECDSA 签名` + SW `0x9000`；签名覆盖 `SHA-256(appIdHash || 0x01 || counter || challenge)`。`appIdHash` 为 32 字节 U2F 应用参数（OpenSSH 使用 `SHA-256("ssh:")` = `e30610e8a162115960fe1ec223e6529c9f4b6e80200dcb5e5c321c8af1e2b1bf`）；确认提示只显示 `App ` 加其前 8 字节。
+- **凭据密钥句柄：** 64 字节 = 魔数 `"FK"`、版本 `1`、标志 `0x01`（要求用户确认）、12 字节 nonce、P-256 标量的 32 字节 AES-256-GCM 密文、16 字节 GCM tag；AAD 绑定魔数/版本/标志和 `appIdHash`；封装密钥 = `HMAC-SHA256(master_key, "fido-kh-v1" || nonce)`。任何篡改、错误 appId 或错误主密钥都会认证失败并清零输出；标量校验拒绝 0、>= 群阶和非法值。
+- **证明密钥与证书：** 封装的证明密钥（`"FA"`、版本 `1`、标志 `0x01`、nonce、密文/tag；密钥 = `HMAC-SHA256(master_key, "fido-att-v1" || nonce)`）；自签名 X.509 v3 证书（实测 410 字节，硬上限 640）主题/颁发者 `O=ESP32 Keyboard, CN=ESP32-S3 FIDO U2F Attestation`，有效期 `20260101000000`–`20460101000000`，随机 8 字节序列号（非零、最高位清零），BasicConstraints CA=false，KeyUsage digitalSignature，ECDSA-with-SHA256。生成后以及每次启动都会校验证书（解析、字段、关联封装密钥、自签名）；缺失/损坏时 fail-closed，不会静默重新生成。
+- **NVS 布局（`fido` 命名空间）：** `meta`（44 B：`"FIDM"`、版本、初始化/启用标志、句柄/证明版本、32 字节主密钥、CRC32），`ctr`（12 B：`"FCTR"`、版本、保留、小端排他上界），`att_key`（64 B），`att_cert`（DER <=640 B）。首次初始化依次写入并提交 `att_key`、`att_cert`、`ctr`，最后写 `meta`；中断的首次初始化不会留下已初始化 `meta`，下次启动干净覆盖孤儿数据块。`meta` 已初始化后，任何同伴数据块缺失/损坏或 `meta` 损坏都会 fail-closed（不重新生成），直到重置凭据。4 个条目的数据负载约 530 字节，另加 NVS 头/对齐开销；写入时请预留至少一个空闲 4 KiB NVS 页。
+- **签名计数器策略：** 持久化排他上界 `P` 初始为 256（首次启动发出 0..255，不再额外提交）；当前窗口用尽时，先写入并提交 `P += 256`，**然后**才返回新窗口第一个计数器值，确保掉电不会重新发出低于持久化上界的值。上界必须按 256 对齐且 <= `0xFFFFFF00`；最后窗口 `[0xFFFFFE00, 0xFFFFFF00)` 发出到 `0xFFFFFEFF` 后 fail-closed（`0x6F00`/`EXHAUSTED`），绝不回绕。计数器持久化失败时不产生签名、持久化上界不变，并令存储在重置/重新初始化前 fail-closed。重置凭据会以新主密钥/证书把计数器重置为 0（旧句柄 AEAD 失败）；恢复旧 NVS/flash 快照仍可能造成计数器回退（无硬件单调计数器）。
+- **启用/禁用与重置：** 默认启用并持久化于 `meta`；对结构合法且存储正常的请求，禁用时 REGISTER 与 AUTHENTICATE（含 check-only）返回 `0x6985`，且不解封密钥句柄、不提示、不签名、不推进计数器；`VERSION` 仍返回 `U2F_V2`（APDU 结构错误与 `0x6F00` 存储错误优先）。重置凭据只擦除 `fido` 命名空间（`nvs_erase_all` + commit）并重新生成身份；其他 NVS 命名空间（`pwvault*`、键位、BLE、WiFi）不受影响；`nvs_flash_erase` 会擦除全部数据。
+- **异步提示/工作任务、取消、栈归属与边界：** 专用 FreeRTOS 工作任务（12 KiB 栈、优先级 5）独占存储并执行全部重工作（存储初始化/校验、首次初始化 X.509/P-256 生成、重置/重建、启用策略持久化、计数器提交和签名操作）；主任务只创建原语/工作任务、在有限超时内通过二值信号量等待工作任务初始化完成并注册 UI 后端；GUI/drv_loop 任务绝不执行 NVS/加密/X.509 工作（重置凭据向工作任务投递重置作业并等待完成信号量，界面在此期间显示 `Resetting...`；启用/禁用同理）。存储/证书堆临时缓冲会清零并释放，工作任务/会话/请求/响应缓冲使用后清零；绝不记录密钥材料、密钥句柄或明文。工作任务发送现有模态提示，等待期间立即并每 100 ms 发送 CTAPHID KEEPALIVE `UP_NEEDED`（status 2，即使保活队列满也按节奏限流），仅在单次终态提示回调后提交响应。确认后的完成路径对已确认提示调用一次 `fido_ui_prompt_report_outcome()`：仅当最终 `0x9000` 响应被传输层接受时报告成功，内部/计数器/存储/通道失败报告失败；取消/超时提示绝不报告结果。CTAPHID `CANCEL`、`INIT` 重同步与 USB 复位/挂起会设置传输层 deferred-cancelled 标志并取消提示（对 UI 回调做有限等待），但不改变凭据 epoch；重置凭据额外递增凭据 generation/epoch、取消提示并投递工作任务重置/重建作业（不等待旧提示回调）。两种情况下迟到响应都会被拒绝，取消后绝不产生签名。传输层拥有 1024 字节延迟响应缓冲并通过握手复制。延迟请求受 `FIDO_U2F_MAX_APDU`/`FIDO_U2F_MAX_RESPONSE` = 1024 字节限制；超过 1024 字节的 CTAPHID `MSG` 直接返回短 `0x6700` 响应，不唤醒工作任务。编译期 `-Wframe-larger-than=2048` 约束每个 U2F/服务函数的栈帧（Xtensa 实测最大为 `fido_attest_validate` 的 720 B，相关 mbedTLS 最大约 400 B），在 12 KiB 工作任务栈中留有充足余量。
+
+**原型安全警告（不可视为生产可用）：**
+
+- 本次改动**不启用** Secure Boot、Flash Encryption、NVS encryption、eFuse 保护、JTAG/USB-JTAG 下载锁定或安全元件。32 字节主密钥以明文保存在 NVS `fido/meta`（封装证明密钥/证书在 `fido/*`），能读取 NVS 分区的人即可提取主密钥、解封/封装凭据句柄并冒充认证器。证明身份是本机自签名的原型身份，并非厂商预置；重置会更换它。
+- 加固发布清单：启用带签名应用的 Secure Boot v2、release 模式 Flash Encryption、使用 HMAC/eFuse 保护密钥的 NVS encryption（或把主密钥放入外部安全元件）、关闭 UART/USB-JTAG 下载与 JTAG、锁定调试日志，并针对物理/故障注入攻击做验证。在此之前只用于非关键凭据的实验。
+- **限制：** 不支持 CTAP2/CBOR、PIN/clientPIN、ed25519、驻留密钥、BLE FIDO、用户验证令牌/PIN、厂商证明 PKI、安全元件、硬件单调计数器；仅支持 USB HID 非驻留 P-256 ECDSA U2F/CTAP1。**准备环境中未进行任何真机或操作系统端到端验证**；主机测试、静态检查和 ESP-IDF 构建不能替代真机/系统验证。
+
+**测试与构建检查（在仓库根目录执行）：**
+
+```sh
+make -C tests clean test
+python3 tests/check_static.py .
+source <esp-idf>/export.sh   # ESP-IDF 5.4.x
+idf.py set-target esp32s3
+idf.py build
+```
+
+主机测试覆盖密钥句柄与证明固定向量/篡改、存储首次初始化顺序/掉电/故障注入/损坏/合法未初始化 meta/计数器/重启/耗尽/重置与命名空间隔离、U2F APDU/命令/状态字/确认结果/签名校验/计数器集成/畸形与模糊测试（最大 7609 字节）、延迟传输完成/取消/复位/INIT 重同步/KEEPALIVE、纯服务核心编排（存储初始化/重置/启用作业、提示结果/重复/过期回调、KEEPALIVE 节奏与有界取消、提示期间重置顺序、确认后成功/失败结果报告、禁用/存储策略、状态快照），以及 UI 提示取消/预留竞态/代际过期取消/事件投递失败路径；mbedTLS 主机源文件取自 ESP-IDF，不可用时测试会显式失败。
+
+**OpenSSH 手动端到端步骤（尚未执行；请在结果报告中记录精确版本）：**
+
+需记录：键盘固件提交/构建、主机系统（`uname -a`、`lsb_release -a` 或 macOS/Windows 版本）、OpenSSH（`ssh -V`）、`libfido2`/`fido2-token --version`（如使用）以及 USB 拓扑（`lsusb -v`/`lsusb -t`）。只使用测试主机/账号和一次性密钥。
+
+1. 烧录固件，确认三个 HID 接口和 Linux udev `uaccess` 权限；可选执行 `fido2-token -L` 探测并记录输出。
+2. 执行 `ssh-keygen -t ecdsa-sk -f /tmp/id_ecdsa_sk_test -C "esp32-u2f-test"`。预期键盘弹出 "SSH Register"（`App e30610e8a1621159`），按物理 Enter 确认。检查公钥（`sk-ecdsa-sha2-nistp256@openssh.com ...`）；再生成第二把密钥并确认不同。另测一次按 Esc 取消并确认未生成公钥；测试 30 秒超时。
+3. 将公钥加入测试 SSH 服务器的 `~/.ssh/authorized_keys`。执行 `ssh -i /tmp/id_ecdsa_sk_test -o IdentitiesOnly=yes user@test-host`；预期出现 "SSH Login"，仅在物理 Enter 后成功，Esc/超时失败；`ssh -vvv` 应显示 `sk-ecdsa-sha2-nistp256@openssh.com` 协商与认证（确认日志无秘密材料）。
+4. 重复认证并确认状态界面签名计数器递增；重启键盘后确认同一密钥仍可认证且计数器从持久化窗口继续（除非重置，否则不会回到 0）。可选使用 `ssh-add`/agent 流程验证提示。
+5. 运行 Security Key → 重置凭据（Enter 确认）；确认旧 SSH 密钥被拒绝、状态计数器重新开始、新的 `ssh-keygen -t ecdsa-sk` 提示可用。测试禁用：REGISTER/AUTHENTICATE 无提示直接失败（`0x6985`），VERSION 仍可用；重新启用后验证恢复成功。测试提示期间 CTAPHID `CANCEL`、USB 挂起/恢复或拔插：提示关闭，主机收到失败且没有签名。
+6. 恢复默认状态（重新启用、重置测试凭据）并记录所有结果；目前所有真机端到端项目均为 **Not run（无真机）**。
 
 ### BLE / iOS HID 兼容性
 
