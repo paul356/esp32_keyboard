@@ -497,6 +497,21 @@ def _c_function_body(code, name):
     return code[open_brace + 1 : close_brace]
 
 
+def _c_function_definition_body(code, name):
+    match = re.search(
+        r"(?m)^(?:static\s+)?(?:[\w\*]+\s+)+" + re.escape(name) +
+        r"\s*\([^;{]*\)\s*\{",
+        code,
+    )
+    if not match:
+        return None
+    open_brace = match.end() - 1
+    close_brace = _match_delimiter(code, open_brace, "{", "}")
+    if close_brace < 0:
+        return None
+    return code[open_brace + 1 : close_brace]
+
+
 def _c_if_conditions(body):
     conditions = []
     pos = 0
@@ -4623,6 +4638,745 @@ def check_password_icon_invariants(root, errors):
                 )
 
 
+def check_fido_ui_invariants(root, errors):
+    display_dir = root / "components" / "display"
+    fido_h_path = display_dir / "include" / "fido_ui.h"
+    fido_layout_path = display_dir / "include" / "fido_layout.h"
+    fido_c_path = display_dir / "fido_ui.c"
+    fido_gui_path = display_dir / "keyboard_gui_fido.c"
+    menu_path = display_dir / "menu_state_machine.c"
+    gui_path = display_dir / "keyboard_gui.c"
+    cmake_path = display_dir / "CMakeLists.txt"
+    makefile_path = root / "tests" / "Makefile"
+    test_path = root / "tests" / "test_fido_ui.c"
+    for label, path in (
+        ("fido_ui.h", fido_h_path),
+        ("fido_layout.h", fido_layout_path),
+        ("fido_ui.c", fido_c_path),
+        ("keyboard_gui_fido.c", fido_gui_path),
+        ("menu_state_machine.c", menu_path),
+        ("keyboard_gui.c", gui_path),
+        ("display/CMakeLists.txt", cmake_path),
+        ("tests/Makefile", makefile_path),
+        ("test_fido_ui.c", test_path),
+    ):
+        if not path.is_file():
+            errors.append(f"FIDO UI: missing {label}")
+            return
+
+    fido_h_raw = fido_h_path.read_text(encoding="utf-8")
+    fido_h = strip_c(fido_h_raw)
+    fido_c = strip_c(fido_c_path.read_text(encoding="utf-8"))
+    fido_gui_raw = fido_gui_path.read_text(encoding="utf-8")
+    fido_gui = strip_c(fido_gui_raw)
+    layout = strip_c(fido_layout_path.read_text(encoding="utf-8"))
+    layout_raw = fido_layout_path.read_text(encoding="utf-8")
+    menu_raw = menu_path.read_text(encoding="utf-8")
+    menu = strip_c(menu_raw)
+    gui = strip_c(gui_path.read_text(encoding="utf-8"))
+    cmake = cmake_path.read_text(encoding="utf-8")
+    makefile = makefile_path.read_text(encoding="utf-8")
+
+    # Public backend/prompt contract.
+    for symbol in (
+        "fido_ui_status_t",
+        "fido_ui_backend_ops_t",
+        "fido_ui_register_backend",
+        "fido_ui_get_status",
+        "fido_ui_pin_settings_available",
+        "fido_ui_set_enabled",
+        "fido_ui_reset_credentials",
+        "fido_ui_prompt_request",
+        "fido_ui_prompt_is_active",
+        "fido_ui_prompt_handle_input",
+        "fido_ui_prompt_report_outcome",
+        "fido_ui_poll",
+        "fido_ui_format_app_identity",
+    ):
+        if not re.search(r"\b" + symbol + r"\b", fido_h):
+            errors.append(f"fido_ui.h: missing public contract symbol {symbol}")
+    for op in ("get_status", "set_enabled", "reset_credentials"):
+        if not re.search(r"\(\s*\*\s*" + op + r"\s*\)\s*\(", fido_h):
+            errors.append(f"fido_ui.h: backend ops must include {op} callback")
+    if "fido_ui_status_t" not in fido_h or "available" not in fido_h:
+        errors.append("fido_ui.h: status contract must expose availability")
+
+    # Never expose private key/handle/attestation/PIN material in the UI API
+    # or implementation.
+    forbidden_material = (
+        "private_key", "priv_key", "att_key", "att_cert", "key_handle",
+        "wrapped_key", "master_key", "secret_key", "plaintext",
+        "pin_code", "pin_entry", "pin_input", "pin_buffer", "pin_value",
+    )
+    for label, text in (
+        ("fido_ui.h", fido_h),
+        ("fido_ui.c", fido_c),
+        ("keyboard_gui_fido.c", fido_gui),
+    ):
+        for token in forbidden_material:
+            if re.search(r"\b" + token + r"\b", text):
+                errors.append(
+                    f"{label}: forbidden key/handle/PIN material symbol {token}"
+                )
+    if re.search(r"\blv_textarea\w*\s*\(", fido_gui):
+        errors.append(
+            "keyboard_gui_fido.c: must not create a PIN/text input textarea (no host/local PIN entry)"
+        )
+    for forbidden_api in ("send_string", "keyboard_report"):
+        if re.search(r"\b" + forbidden_api + r"\b", fido_gui):
+            errors.append(
+                f"keyboard_gui_fido.c: FIDO UI must not type/export data via {forbidden_api}"
+            )
+
+    # Timing constants and layout asserts.
+    if not re.search(r"#define\s+FIDO_UI_PROMPT_TIMEOUT_MS\s+30000u?\b", fido_h):
+        errors.append("fido_ui.h: prompt timeout must be 30000 ms")
+    if not re.search(
+            r"#define\s+FIDO_UI_RESET_CONFIRM_TIMEOUT_MS\s+10000u?\b", fido_h):
+        errors.append("fido_ui.h: reset confirmation timeout must be 10000 ms")
+    if not re.search(r"#define\s+FIDO_UI_APP_HASH_SIZE\s+32u?\b", fido_h):
+        errors.append("fido_ui.h: app hash input must be 32 bytes")
+    if not re.search(
+            r"#define\s+FIDO_UI_APP_HASH_DISPLAY_BYTES\s+8u?\b", fido_h):
+        errors.append("fido_ui.h: app identity display must use only 8 bytes")
+    if layout.count("_Static_assert") < 10:
+        errors.append("fido_layout.h: missing layout static asserts")
+    for macro in (
+        "FIDO_PROMPT_CARD_BORDER_PX", "FIDO_PROMPT_PAD_PX",
+        "FIDO_PROMPT_WIDTH_PX", "FIDO_PROMPT_HEIGHT_PX",
+        "FIDO_PROMPT_HEADER_HEIGHT_PX", "FIDO_PROMPT_CONTENT_HEIGHT_PX",
+        "FIDO_PROMPT_LINES_HEIGHT_PX",
+    ):
+        if macro not in layout_raw:
+            errors.append(f"fido_layout.h: missing prompt inner-box metric {macro}")
+    if not re.search(
+            r"FIDO_PROMPT_WIDTH_PX\s*==\s*LCD_WIDTH\s*-\s*2u\s*\*\s*"
+            r"\(FIDO_PROMPT_CARD_BORDER_PX\s*\+\s*FIDO_PROMPT_PAD_PX\)",
+            layout_raw, re.S):
+        errors.append(
+            "fido_layout.h: prompt width must subtract its border and padding"
+        )
+    if not re.search(
+            r"FIDO_PROMPT_HEIGHT_PX\s*==\s*LCD_HEIGHT\s*-\s*2u\s*\*\s*"
+            r"\(FIDO_PROMPT_CARD_BORDER_PX\s*\+\s*FIDO_PROMPT_PAD_PX\)",
+            layout_raw, re.S):
+        errors.append(
+            "fido_layout.h: prompt height must subtract its border and padding"
+        )
+    if not re.search(r"#define\s+FIDO_CONTENT_HEIGHT_PX\s+PW_CONTENT_HEIGHT_PX\b",
+                     layout_raw) or \
+            not re.search(r"FIDO_CONTENT_HEIGHT_PX\s*==\s*59u", layout_raw):
+        errors.append("fido_layout.h: content height must remain 59 px")
+    if not re.search(r"#define\s+FIDO_HEADER_HEIGHT_PX\s+PW_HEADER_HEIGHT_PX\b",
+                     layout_raw) or \
+            not re.search(r"FIDO_HEADER_HEIGHT_PX\s*>=", layout_raw):
+        errors.append("fido_layout.h: header height must remain 15 px")
+    if "LCD_HEIGHT" not in layout_raw:
+        errors.append("fido_layout.h: layout must reference LCD_HEIGHT")
+    if "fido_layout.h" not in fido_gui_raw:
+        errors.append("keyboard_gui_fido.c: must include fido_layout.h metrics")
+    if len(re.findall(
+            r"lv_obj_set_size\s*\(\s*[^,]+,\s*LCD_WIDTH\s*,\s*LCD_HEIGHT\s*\)",
+            fido_gui)) < 2:
+        errors.append(
+            "keyboard_gui_fido.c: screen and prompt overlay must be 284x76"
+        )
+
+    # Format only the first 8 hash bytes (never the full 32-byte hash).
+    fmt_body = _c_function_body(fido_c, "fido_ui_format_app_identity")
+    if fmt_body is None:
+        errors.append("fido_ui.c: missing fido_ui_format_app_identity")
+    else:
+        if "FIDO_UI_APP_HASH_DISPLAY_BYTES" not in fmt_body:
+            errors.append(
+                "fido_ui.c: app identity formatter must bound to 8 display bytes"
+            )
+        if "FIDO_UI_APP_HASH_SIZE" in fmt_body:
+            errors.append(
+                "fido_ui.c: app identity formatter must not iterate the full 32-byte hash"
+            )
+
+    # Backend calls must be guarded by registration checks.
+    for func_name, op in (
+        ("fido_ui_set_enabled", "s_backend_ops.set_enabled"),
+        ("fido_ui_reset_credentials", "s_backend_ops.reset_credentials"),
+    ):
+        body = _c_function_body(fido_c, func_name)
+        if body is None:
+            errors.append(f"fido_ui.c: missing {func_name}")
+            continue
+        guard = re.search(r"!\s*s_backend_registered\s*\|\|\s*!\s*" +
+                          re.escape(op), body)
+        atomic_guard = (
+            "__atomic_load_n(&s_backend_registered" in body and
+            re.search(r"\|\|\s*!\s*" + re.escape(op), body) is not None
+        )
+        if (guard is None and not atomic_guard) or body.find(op) < 0:
+            errors.append(
+                f"fido_ui.c: {func_name} must check backend registration before calling {op}"
+            )
+    pin_body = _c_function_body(fido_c, "fido_ui_pin_settings_available")
+    if pin_body is None:
+        errors.append("fido_ui.c: missing fido_ui_pin_settings_available")
+    else:
+        if not ("ctap2_supported" in pin_body and
+                "pin_supported" in pin_body and
+                re.search(r"ctap2_supported\s*&&\s*(?:status\.)?pin_supported",
+                          pin_body)):
+            errors.append(
+                "fido_ui.c: PIN Settings availability must require CTAP2 + clientPIN capability"
+            )
+
+    # Security Key menu wiring and existing order preservation.
+    creates = dict(re.findall(
+        r'struct\s+menu_item\s*\*\s*(\w+)\s*=\s*menu_item_create\s*\(\s*"([^"]+)"',
+        menu_raw,
+    ))
+    if not re.search(
+            r'menu_item_create\(\s*"Security Key"\s*,\s*&keyboard_lock_icon\s*,',
+            menu_raw):
+        errors.append(
+            "menu_state_machine.c: top-level Security Key must reuse keyboard_lock_icon"
+        )
+    root_adds = re.findall(
+        r"menu_item_add_child\s*\(\s*s_menu_context\.root_menu\s*,\s*(\w+)\s*\)",
+        menu,
+    )
+    root_items = [creates.get(var) for var in root_adds]
+    expected_root = [
+        "Keyboard Mode", "Bluetooth", "WiFi", "LED", "Games", "Passwords",
+        "About", "Security Key",
+    ]
+    if root_items != expected_root:
+        errors.append(
+            "menu_state_machine.c: main menu order must preserve existing items "
+            f"and append Security Key last (found {root_items})"
+        )
+    security_adds = re.findall(
+        r"menu_item_add_child\s*\(\s*security_menu\s*,\s*(\w+)\s*\)", menu
+    )
+    security_items = [creates.get(var) for var in security_adds]
+    expected_security = [
+        "Status", "Enable / Disable", "Reset Credentials", "PIN Settings",
+    ]
+    if security_items != expected_security:
+        errors.append(
+            "menu_state_machine.c: Security Key submenu must contain Status, "
+            "Enable / Disable, Reset Credentials and conditional PIN Settings "
+            f"in order (found {security_items})"
+        )
+    setup_body = _c_function_body(menu, "menu_setup_tree")
+    if setup_body is None:
+        errors.append("menu_state_machine.c: missing menu_setup_tree")
+    else:
+        pin_blocks = [
+            block for block in _find_if_blocks(setup_body)
+            if _norm_c_condition(block["cond"]) ==
+            "fido_ui_pin_settings_available()"
+        ]
+        if len(pin_blocks) != 1:
+            errors.append(
+                "menu_state_machine.c: PIN Settings must be gated by exactly one "
+                "fido_ui_pin_settings_available() check"
+            )
+        else:
+            pin_body_setup = pin_blocks[0]["then_body"]
+            if ("menu_item_add_child" not in pin_body_setup or
+                    "fido_pin" not in pin_body_setup or
+                    "menu_item_create" not in pin_body_setup):
+                errors.append(
+                    "menu_state_machine.c: PIN Settings create/add must stay inside "
+                    "the capability guard"
+                )
+        pin_raw_guard = re.search(
+            r"if\s*\(\s*fido_ui_pin_settings_available\s*\(\s*\)\s*\)\s*\{"
+            r"[^}]*PIN Settings[^}]*menu_item_add_child\s*\(\s*security_menu\s*,",
+            menu_raw,
+            re.S,
+        )
+        if pin_raw_guard is None:
+            errors.append(
+                "menu_state_machine.c: PIN Settings item must not be created unconditionally"
+            )
+    if not re.search(
+            r'menu_item_create\(\s*"PIN Settings"[^;]*keyboard_gui_fido_prepare_pin'
+            r'\s*,\s*keyboard_gui_fido_post_pin\s*,\s*NULL\s*,\s*NULL\s*\)',
+            menu_raw):
+        errors.append(
+            "menu_state_machine.c: PIN Settings must have no input/action handler "
+            "(no host PIN path)"
+        )
+    if "PIN Settings" in menu_raw and \
+            '"Enter PIN on computer"' not in fido_gui_raw:
+        errors.append(
+            "keyboard_gui_fido.c: PIN Settings screen must show explicit computer PIN guidance"
+        )
+
+    # Input gate / prompt routing before menu navigation and timeout handling.
+    accept_body = _c_function_body(menu, "menu_state_accept_keys")
+    if accept_body is None or "fido_ui_prompt_is_active" not in accept_body:
+        errors.append(
+            "menu_state_machine.c: menu_state_accept_keys must capture keys while a FIDO prompt is active"
+        )
+    event_body = _c_function_body(menu, "menu_state_process_event")
+    if event_body is None:
+        errors.append("menu_state_machine.c: missing menu_state_process_event")
+    else:
+        prompt_pos = event_body.find("fido_ui_prompt_is_active")
+        handle_pos = event_body.find("fido_ui_prompt_handle_input")
+        target_pos = event_body.find("if (!s_menu_context.current_menu)")
+        switch_pos = event_body.find("switch (event)")
+        enter_pos = event_body.find("case INPUT_EVENT_ENTER:")
+        if (min(prompt_pos, handle_pos, target_pos, switch_pos, enter_pos) < 0 or
+                not (prompt_pos < handle_pos < target_pos < switch_pos)):
+            errors.append(
+                "menu_state_machine.c: FIDO prompt input must consume events before "
+                "menu navigation or Enter feedback"
+            )
+        if "fido_ui_prompt_handle_input" in event_body and handle_pos > enter_pos:
+            errors.append(
+                "menu_state_machine.c: prompt input routing must precede menu Enter case"
+            )
+    input_body = _c_function_body(gui, "keyboard_gui_handle_key_input")
+    if input_body is None or "menu_state_accept_keys" not in input_body:
+        errors.append(
+            "keyboard_gui.c: handle_key_input must gate host typing through menu_state_accept_keys"
+        )
+    else:
+        if not re.search(r"if\s*\(\s*accept_keys\s*\)\s*\{\s*return\s+true\s*;",
+                         input_body) or "return false" not in input_body:
+            errors.append(
+                "keyboard_gui.c: accepted GUI keys must consume reports (host output blocked)"
+            )
+
+    # Prompt preparation: release keys, suspend menu timeout, then show modal.
+    show_body = _c_function_body(fido_gui, "fido_prompt_show_pending")
+    if show_body is None:
+        errors.append("keyboard_gui_fido.c: missing fido_prompt_show_pending")
+    else:
+        release_pos = show_body.find("keyboard_gui_release_held_keys")
+        suspend_pos = show_body.find("menu_state_suspend_timeout")
+        active_pos = show_body.find("__atomic_store_n(&s_prompt_active, true")
+        if min(release_pos, suspend_pos, active_pos) < 0 or not (
+                release_pos < suspend_pos < active_pos):
+            errors.append(
+                "keyboard_gui_fido.c: prompt must release held keys and suspend the "
+                "5 s menu timeout before becoming active"
+            )
+        if "keyboard_gui_passwords_is_typing" not in show_body:
+            errors.append(
+                "keyboard_gui_fido.c: prompt must serialize with active password typing"
+            )
+        pending_clear_pos = show_body.find("memset(&s_pending")
+        reserved_release_pos = show_body.find(
+            "__atomic_store_n(&s_prompt_reserved, false")
+        if pending_clear_pos < 0 or reserved_release_pos < 0 or \
+                not (pending_clear_pos < reserved_release_pos):
+            errors.append(
+                "keyboard_gui_fido.c: prompt show/reject must clear pending request "
+                "before releasing its reservation"
+            )
+        if show_body.rfind("memset(&s_pending") != pending_clear_pos:
+            errors.append(
+                "keyboard_gui_fido.c: prompt show/reject must not wipe pending state "
+                "after a reentrant callback may have enqueued a new request"
+            )
+    finish_body = _c_function_body(fido_gui, "fido_prompt_finish")
+    if finish_body is None:
+        errors.append("keyboard_gui_fido.c: missing fido_prompt_finish")
+    else:
+        if "menu_state_resume_timeout" not in finish_body:
+            errors.append(
+                "keyboard_gui_fido.c: prompt end must resume the 5 s menu timeout"
+            )
+        callback_pos = finish_body.find(
+            "req.callback(req.action, result, req.ctx)")
+        pending_clear_pos = finish_body.find("memset(&s_pending")
+        reserved_release_pos = finish_body.find(
+            "__atomic_store_n(&s_prompt_reserved, false")
+        if callback_pos < 0:
+            errors.append(
+                "keyboard_gui_fido.c: prompt end must invoke the callback once"
+            )
+        if min(pending_clear_pos, reserved_release_pos, callback_pos) < 0 or not (
+                pending_clear_pos < reserved_release_pos < callback_pos):
+            errors.append(
+                "keyboard_gui_fido.c: prompt finish must clear pending state before "
+                "releasing the reservation and invoking the callback"
+            )
+        if finish_body.rfind("memset(&s_pending") > callback_pos:
+            errors.append(
+                "keyboard_gui_fido.c: prompt finish must not wipe pending state after "
+                "a reentrant callback may have enqueued a new request"
+            )
+    handle_body = _c_function_body(fido_gui, "fido_ui_prompt_handle_input")
+    if handle_body is None:
+        errors.append("keyboard_gui_fido.c: missing fido_ui_prompt_handle_input")
+    else:
+        for marker in (
+            "INPUT_EVENT_ENTER", "FIDO_UI_PROMPT_CONFIRMED",
+            "INPUT_EVENT_ESC", "INPUT_EVENT_BACKSPACE",
+            "FIDO_UI_PROMPT_CANCELLED",
+        ):
+            if marker not in handle_body:
+                errors.append(
+                    f"keyboard_gui_fido.c: prompt input must handle {marker}"
+                )
+        if "menu_navigate_to" in handle_body or "menu_state_process_event" in handle_body:
+            errors.append(
+                "keyboard_gui_fido.c: prompt input must not navigate the underlying menu"
+            )
+    request_body = _c_function_body(fido_gui, "fido_ui_prompt_request")
+    if request_body is None:
+        errors.append("keyboard_gui_fido.c: missing fido_ui_prompt_request")
+    else:
+        if "fido_ui_backend_registered" not in request_body or \
+                "fido_ui_get_status" not in request_body or \
+                "status.enabled" not in request_body:
+            errors.append(
+                "keyboard_gui_fido.c: prompt request must reject unavailable/disabled backend"
+            )
+        if "__atomic_exchange_n" not in request_body or \
+                "drv_loop_post_event" not in request_body:
+            errors.append(
+                "keyboard_gui_fido.c: prompt request must serialize and route via drv_loop"
+            )
+        if "lv_" in request_body:
+            errors.append(
+                "keyboard_gui_fido.c: prompt request must not touch LVGL outside GUI context"
+            )
+        if "__atomic_load_n(&s_gui_ready" not in request_body or \
+                "__atomic_exchange_n(&s_prompt_reserved" not in request_body or \
+                "__atomic_store_n(&s_prompt_event_pending" not in request_body:
+            errors.append(
+                "keyboard_gui_fido.c: prompt request must use atomic cross-task flags"
+            )
+    active_body = _c_function_definition_body(
+        fido_gui, "fido_ui_prompt_is_active")
+    if active_body is None or \
+            "__atomic_load_n(&s_prompt_active" not in active_body:
+        errors.append(
+            "keyboard_gui_fido.c: prompt active check must use atomic load"
+        )
+    pending_feedback_body = _c_function_body(
+        fido_gui, "fido_ui_prompt_dismiss_feedback_pending")
+    if pending_feedback_body is None or \
+            "__atomic_load_n(&s_prompt_active" not in pending_feedback_body or \
+            "__atomic_load_n(&s_prompt_feedback_active" not in pending_feedback_body:
+        errors.append(
+            "keyboard_gui_fido.c: banner pending check must use atomic loads"
+        )
+    init_body = _c_function_body(fido_gui, "keyboard_gui_fido_init")
+    if init_body is None or \
+            "__atomic_store_n(&s_gui_ready" not in init_body:
+        errors.append(
+            "keyboard_gui_fido.c: GUI-ready flag must use atomic store"
+        )
+    internal_h_path = (display_dir / "private_include" /
+                       "keyboard_gui_internal.h")
+    internal_h_raw = (internal_h_path.read_text(encoding="utf-8")
+                      if internal_h_path.is_file() else "")
+    if not internal_h_raw:
+        errors.append("FIDO UI: missing private_include/keyboard_gui_internal.h")
+    else:
+        reset_decl_doc = internal_h_raw.split("keyboard_gui_fido_reset", 1)[0]
+        reset_decl_doc = reset_decl_doc[max(0, len(reset_decl_doc) - 900):]
+        for marker in (
+            "GUI/idle-context only", "fido_ui_prompt_request()",
+            "reservation", "GUI loop",
+        ):
+            if marker.lower() not in reset_decl_doc.lower():
+                errors.append(
+                    "keyboard_gui_internal.h: keyboard_gui_fido_reset doc must "
+                    f"state caller-context contract ({marker})"
+                )
+    reset_doc = fido_gui_raw.split("void keyboard_gui_fido_reset(void)", 1)[0]
+    reset_doc = reset_doc[max(0, len(reset_doc) - 900):]
+    for marker in (
+        "GUI/init/test-teardown reset only", "without holding",
+        "fido_ui_prompt_request()", "reservation",
+    ):
+        if marker.lower() not in reset_doc.lower():
+            errors.append(
+                "keyboard_gui_fido.c: keyboard_gui_fido_reset implementation doc "
+                f"must state reservation/caller-context contract ({marker})"
+            )
+    for source_root in (root / "components", root / "main"):
+        if not source_root.is_dir():
+            continue
+        for source_path in source_root.rglob("*.c"):
+            if source_path == fido_gui_path:
+                continue
+            source_code = strip_c(source_path.read_text(encoding="utf-8"))
+            if re.search(r"\bkeyboard_gui_fido_reset\s*\(", source_code):
+                errors.append(
+                    "production code must not call keyboard_gui_fido_reset() "
+                    f"({source_path.relative_to(root)}); it is GUI/idle/test "
+                    "teardown only unless serialized onto the GUI loop"
+                )
+    reset_body = _c_function_body(fido_gui, "keyboard_gui_fido_reset")
+    if reset_body is None:
+        errors.append("keyboard_gui_fido.c: missing keyboard_gui_fido_reset")
+    else:
+        destroy_pos = reset_body.find("fido_screen_destroy_active()")
+        callback_pos = reset_body.find(
+            "req.callback(req.action, FIDO_UI_PROMPT_CANCELLED, req.ctx)")
+        if destroy_pos < 0 or callback_pos < 0 or \
+                not (destroy_pos < callback_pos):
+            errors.append(
+                "keyboard_gui_fido.c: reset cleanup must delete the active screen "
+                "and deliver CANCELLED once for any pending/active request"
+            )
+        if "if (have_req && req.callback)" not in reset_body:
+            errors.append(
+                "keyboard_gui_fido.c: reset cleanup must guard the pending callback "
+                "with have_req && req.callback (not a disabled condition)"
+            )
+        if "__atomic_store_n(&s_prompt_reserved, false" not in reset_body:
+            errors.append(
+                "keyboard_gui_fido.c: reset cleanup must release reservation atomically"
+            )
+    poll_body = _c_function_body(fido_gui, "fido_ui_poll")
+    if poll_body is None:
+        errors.append("keyboard_gui_fido.c: missing fido_ui_poll")
+    else:
+        if "FIDO_UI_PROMPT_TIMEOUT_MS" not in poll_body or not re.search(
+                r"elapsed_ms\s*>=\s*\(int64_t\)\s*FIDO_UI_PROMPT_TIMEOUT_MS",
+                poll_body):
+            errors.append(
+                "keyboard_gui_fido.c: prompt must time out at the 30 s constant"
+            )
+        if "fido_reset_screen_tick" not in poll_body:
+            errors.append(
+                "keyboard_gui_fido.c: poll must drive reset-confirmation timeout"
+            )
+    reset_tick_body = _c_function_body(fido_gui, "fido_reset_screen_tick")
+    if reset_tick_body is None:
+        errors.append("keyboard_gui_fido.c: missing fido_reset_screen_tick")
+    else:
+        if "FIDO_UI_RESET_CONFIRM_TIMEOUT_MS" not in reset_tick_body or not re.search(
+                r">=\s*FIDO_UI_RESET_CONFIRM_TIMEOUT_MS", reset_tick_body):
+            errors.append(
+                "keyboard_gui_fido.c: reset confirmation must time out at the 10 s constant"
+            )
+        if "fido_ui_reset_credentials" in reset_tick_body:
+            errors.append(
+                "keyboard_gui_fido.c: reset timeout must never call the backend reset"
+            )
+    outcome_body = _c_function_body(fido_gui, "fido_ui_prompt_report_outcome")
+    if outcome_body is None or "lv_" in outcome_body:
+        errors.append(
+            "keyboard_gui_fido.c: outcome reporting must be LVGL-free (GUI-safe via poll)"
+        )
+
+    # Reset only after explicit Enter confirmation; unavailable never calls backend.
+    reset_calls = list(_call_matches(fido_gui, "fido_ui_reset_credentials"))
+    if len(reset_calls) != 1:
+        errors.append(
+            "keyboard_gui_fido.c: reset backend call must appear exactly once "
+            f"(found {len(reset_calls)})"
+        )
+    reset_action_body = _c_function_body(fido_gui, "fido_reset_action")
+    if reset_action_body is None:
+        errors.append("keyboard_gui_fido.c: missing fido_reset_action")
+    else:
+        guard_pos = reset_action_body.find("gui->reset_state != FIDO_RESET_CONFIRM")
+        call_pos = reset_action_body.find("fido_ui_reset_credentials")
+        running_pos = reset_action_body.find("FIDO_RESET_RUNNING")
+        if guard_pos < 0 or call_pos < 0 or running_pos < 0 or \
+                not (guard_pos < running_pos < call_pos):
+            errors.append(
+                "keyboard_gui_fido.c: reset must guard CONFIRM state before calling "
+                "backend and transition RUNNING to block repeated Enter"
+            )
+        if "fido_ui_backend_registered" not in reset_action_body or \
+                "gui->status_ok" not in reset_action_body:
+            errors.append(
+                "keyboard_gui_fido.c: reset action must refuse unavailable/unknown backend"
+            )
+    reset_timeout_body = _c_function_body(fido_gui, "fido_reset_timeout_navigate")
+    if reset_timeout_body is None or \
+            "fido_ui_reset_credentials" in reset_timeout_body:
+        errors.append(
+            "keyboard_gui_fido.c: reset timeout navigation must not reset"
+        )
+    prepare_body = _c_function_body(fido_gui, "fido_screen_prepare")
+    if prepare_body is None:
+        errors.append("keyboard_gui_fido.c: missing fido_screen_prepare")
+    else:
+        reset_branch = prepare_body.find("kind == FIDO_SCREEN_RESET")
+        confirm_pos = prepare_body.find("FIDO_RESET_CONFIRM", reset_branch)
+        timer_pos = prepare_body.find("reset_timer_active = true", reset_branch)
+        render_pos = prepare_body.find("fido_screen_render", reset_branch)
+        unavailable_pos = prepare_body.find("FIDO_RESET_UNAVAILABLE", reset_branch)
+        if reset_branch < 0 or confirm_pos < 0 or timer_pos < 0 or \
+                render_pos < 0 or unavailable_pos < 0 or not (
+                    reset_branch < confirm_pos < render_pos and
+                    reset_branch < timer_pos < render_pos):
+            errors.append(
+                "keyboard_gui_fido.c: Reset Credentials must start in CONFIRM with "
+                "10 s timer before rendering and use UNAVAILABLE without backend/status"
+            )
+    if '"Reset SSH keys?"' not in fido_gui_raw or \
+            '"Enter=Confirm Esc=Cancel"' not in fido_gui_raw:
+        errors.append(
+            "keyboard_gui_fido.c: reset confirmation card/Enter-Esc hint missing"
+        )
+
+    # Toggle action: refresh status before/after and call backend once only.
+    if len(list(_call_matches(fido_gui, "fido_ui_set_enabled"))) != 1:
+        errors.append(
+            "keyboard_gui_fido.c: enable/disable backend call must appear exactly once"
+        )
+    toggle_body = _c_function_body(fido_gui, "fido_toggle_action")
+    if toggle_body is None or \
+            "fido_screen_refresh_status" not in toggle_body or \
+            "fido_ui_set_enabled" not in toggle_body:
+        errors.append(
+            "keyboard_gui_fido.c: toggle action must refresh status and call set_enabled"
+        )
+    else:
+        first_refresh = toggle_body.find("fido_screen_refresh_status")
+        call_pos = toggle_body.find("fido_ui_set_enabled")
+        if not (0 <= first_refresh < call_pos):
+            errors.append(
+                "keyboard_gui_fido.c: toggle action must read status before set_enabled"
+            )
+
+    # Release-held-keys hook wraps clear_keyboard in current-task bypass.
+    release_body = _c_function_body(gui, "keyboard_gui_release_held_keys")
+    if release_body is None:
+        errors.append("keyboard_gui.c: missing keyboard_gui_release_held_keys")
+    else:
+        on_pos = release_body.find("keyboard_gui_set_input_bypass(true)")
+        clear_pos = release_body.find("clear_keyboard()")
+        off_pos = release_body.find("keyboard_gui_set_input_bypass(false)")
+        if min(on_pos, clear_pos, off_pos) < 0 or not (
+                on_pos < clear_pos < off_pos):
+            errors.append(
+                "keyboard_gui.c: release-held-keys must bypass capture around the zero report"
+            )
+    if "fido_ui_poll" not in (_c_function_body(gui, "keyboard_gui_update") or ""):
+        errors.append("keyboard_gui.c: keyboard_gui_update must poll FIDO timers")
+
+    # Prompt overlay uses top layer, opaque full-screen, no scroll, static reuse.
+    overlay_body = _c_function_body(fido_gui, "fido_prompt_ensure_overlay")
+    if overlay_body is None:
+        errors.append("keyboard_gui_fido.c: missing prompt overlay builder")
+    else:
+        for marker in ("lv_layer_top()", "LV_OPA_COVER", "LCD_WIDTH", "LCD_HEIGHT"):
+            if marker not in overlay_body:
+                errors.append(
+                    f"keyboard_gui_fido.c: prompt overlay must use {marker}"
+                )
+    if "LV_OBJ_FLAG_SCROLLABLE" not in fido_gui:
+        errors.append(
+            "keyboard_gui_fido.c: FIDO containers must disable scrolling"
+        )
+    if overlay_body is not None:
+        for marker in (
+            "FIDO_PROMPT_WIDTH_PX", "FIDO_PROMPT_HEADER_HEIGHT_PX",
+            "FIDO_PROMPT_CONTENT_HEIGHT_PX", "FIDO_PROMPT_PAD_PX",
+            "FIDO_PROMPT_CARD_BORDER_PX",
+        ):
+            if marker not in overlay_body:
+                errors.append(
+                    f"keyboard_gui_fido.c: prompt overlay must use {marker}"
+                )
+        if "FIDO_CONTENT_WIDTH_PX" in overlay_body or \
+                "FIDO_CONTENT_HEIGHT_PX" in overlay_body:
+            errors.append(
+                "keyboard_gui_fido.c: prompt overlay children must use bordered "
+                "inner-box metrics, not the full screen content metrics"
+            )
+
+    # Function keys bypass the GUI key gate, so the keymap boundary must
+    # suppress all side effects while a modal FIDO prompt is active.
+    function_key_h_path = root / "components" / "keymap" / "include" / "function_key.h"
+    function_key_c_path = root / "components" / "keymap" / "function_key.c"
+    for label, path in (("function_key.h", function_key_h_path),
+                        ("function_key.c", function_key_c_path)):
+        if not path.is_file():
+            errors.append(f"FIDO UI: missing {label}")
+    if function_key_h_path.is_file() and function_key_c_path.is_file():
+        fk_h = strip_c(function_key_h_path.read_text(encoding="utf-8"))
+        fk_c = strip_c(function_key_c_path.read_text(encoding="utf-8"))
+        if "function_key_set_suppression_callback" not in fk_h or \
+                "function_key_suppression_fn" not in fk_h:
+            errors.append(
+                "function_key.h: missing modal suppression callback contract"
+            )
+        fk_body = _c_function_body(fk_c, "process_function_key")
+        if fk_body is None:
+            errors.append("function_key.c: missing process_function_key")
+        else:
+            supp_pos = fk_body.find("s_suppression_fn")
+            switch_pos = fk_body.find("switch (keycode)")
+            if supp_pos < 0 or switch_pos < 0 or \
+                    not (supp_pos < switch_pos) or \
+                    "return ESP_OK" not in fk_body[:switch_pos]:
+                errors.append(
+                    "function_key.c: process_function_key must check suppression "
+                    "before any function-key side effect"
+                )
+        gui_init_body = _c_function_body(gui, "keyboard_gui_init")
+        if gui_init_body is None or \
+                "function_key_set_suppression_callback(fido_ui_prompt_is_active)" \
+                not in gui_init_body:
+            errors.append(
+                "keyboard_gui.c: keyboard_gui_init must register the FIDO prompt "
+                "function-key suppression callback"
+            )
+        picker_handler_body = _c_function_body(
+            gui, "open_password_picker_event_handler")
+        if picker_handler_body is None or \
+                "fido_ui_prompt_is_active" not in picker_handler_body:
+            errors.append(
+                "keyboard_gui.c: password picker event handler must check "
+                "fido_ui_prompt_is_active"
+            )
+        picker_request_body = _c_function_body(
+            gui, "keyboard_gui_passwords_request_open")
+        if picker_request_body is None or \
+                "fido_ui_prompt_is_active" not in picker_request_body:
+            errors.append(
+                "keyboard_gui.c: password picker request must check "
+                "fido_ui_prompt_is_active"
+            )
+
+    # Build wiring and docs.
+    if "fido_ui.c" not in cmake or "keyboard_gui_fido.c" not in cmake:
+        errors.append("display/CMakeLists.txt: missing FIDO UI sources")
+    if "test_fido_ui" not in makefile or "./test_fido_ui" not in makefile:
+        errors.append("tests/Makefile: FIDO UI host test missing from test target")
+    for name in ("README.md", "README_CN.md"):
+        doc_path = root / name
+        if not doc_path.is_file():
+            errors.append(f"FIDO UI: missing {name}")
+            continue
+        text = doc_path.read_text(encoding="utf-8")
+        if "Security Key" not in text:
+            errors.append(f"{name}: LCD menu must list Security Key")
+        if ("UI shell" not in text and "UI 外壳" not in text):
+            errors.append(
+                f"{name}: Security Key note must state it is a UI shell pending backend integration"
+            )
+        if "Unsupported" not in text:
+            errors.append(
+                f"{name}: Security Key note must state Unsupported until backend enabled"
+            )
+        if name == "README.md":
+            if "result banner" not in text or "consumed" not in text:
+                errors.append(
+                    "README.md: result banner dismissal/consumption UX must be documented"
+                )
+        else:
+            if "结果提示" not in text or "消耗" not in text:
+                errors.append(
+                    "README_CN.md: result banner dismissal/consumption UX must be documented"
+                )
+
+
 def main():
     root = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
         pathlib.Path(__file__).resolve().parent.parent
@@ -4672,6 +5426,7 @@ def main():
     check_menu_enter_feedback_invariants(root, errors)
     check_password_menu_cleanup_invariants(root, errors)
     check_password_icon_invariants(root, errors)
+    check_fido_ui_invariants(root, errors)
     check_board_flash_and_partition_invariants(root, errors)
     check_ble_connection_limit_config(root, errors)
     check_ble_device_connection_capacity(root, errors)
@@ -4696,7 +5451,8 @@ def main():
         "monochrome display icons use A8 masks and colored icons keep their formats; "
         "8MB flash defaults and 8MB dual-OTA partition layout (0x3f0000 slots, aligned, non-overlapping) hold; "
         "BLE 6-connection ACL/MAX_ACT=8/EFF=8/SMP_MAX_BONDS=15 config and legacy BTDM max-connection removal hold; "
-        "ble_device connection wrappers scale from CONFIG_BT_ACL_CONNECTIONS without hard-coded 4-connection limits"
+        "ble_device connection wrappers scale from CONFIG_BT_ACL_CONNECTIONS without hard-coded 4-connection limits; "
+        "Security Key menu/capability gating, prompt/reset suppression, 30s/10s timeouts and input-capture invariants hold"
     )
     return 0
 

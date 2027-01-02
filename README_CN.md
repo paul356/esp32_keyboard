@@ -48,11 +48,17 @@ ESP32 系列芯片是乐鑫科技（[Espressif Inc.](https://www.espressif.com)�
 ├── LED 设置
 │   ├── 启用 / 禁用 LED
 │   └── LED 模式选择
-└── 密码管理
-    ├── 添加密码
-    ├── 输入密码
-    └── 删除密码
+├── 密码管理
+│   ├── 添加密码
+│   ├── 输入密码
+│   └── 删除密码
+└── 安全密钥（Security Key）
+    ├── 状态
+    ├── 启用 / 禁用
+    └── 重置凭据
 ```
+
+**安全密钥（Security Key）** 菜单目前是 UI 外壳：FIDO/U2F/SSH 后端尚未接入，因此状态界面会显示 `State: Unsupported` / `Backend: Unavailable`，在启用 FIDO 后端之前，启用/禁用与重置凭据不会伪造成功结果。仅当未来后端报告支持 CTAP2 + clientPIN 时才会显示 **PIN 设置（PIN Settings）**。SSH Register/SSH Login 确认提示会显示操作名称、由 SHA-256(application) 前 8 字节生成的 `App` 前缀、Enter/Esc 操作提示以及 30 秒超时；重置凭据需要显式按 Enter 确认，并有 10 秒超时。确认提示结束后，结果提示横幅会被下一个非超时菜单事件关闭并消耗该事件（键盘模式下的正常输入不受影响）；超时事件仍会继续透传。
 
 旋转旋钮（左/右）可在菜单项之间移动，按 **Enter** 确认选择，按 **Esc** 返回上级。菜单激活期间键盘会捕获所有按键输入；多次按 **Esc** 或等待 5 秒可返回输入信息界面。
 

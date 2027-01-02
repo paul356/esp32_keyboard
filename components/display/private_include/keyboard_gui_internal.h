@@ -27,6 +27,39 @@
 esp_err_t keyboard_gui_post_prompt_for_passkey_event(struct menu_item *bt_pair_pc, enum passkey_event_e event, esp_bd_addr_t bd_addr);
 
 /**
+ * @brief Register the FIDO prompt event handler and mark the GUI ready.
+ */
+esp_err_t keyboard_gui_fido_init(void);
+
+/**
+ * @brief Reset FIDO prompt/modal state and delete the reusable overlay.
+ *
+ * GUI/idle-context only: intended for init/re-init and host-test teardown.
+ * It snapshots pending/active prompt state WITHOUT holding the prompt
+ * reservation and must never run concurrently with a backend or keyboard task
+ * calling fido_ui_prompt_request(). If this ever becomes a production re-init
+ * path, serialize it onto the GUI loop or acquire the prompt reservation first.
+ */
+void keyboard_gui_fido_reset(void);
+
+/**
+ * @brief Dismiss the brief prompt result banner (GUI context only).
+ */
+void fido_ui_prompt_dismiss_feedback(void);
+
+/**
+ * @brief True while a prompt result banner is visible after the prompt ended.
+ */
+bool fido_ui_prompt_dismiss_feedback_pending(void);
+
+/**
+ * @brief Release held keyboard keys and send a zero report before a modal
+ * FIDO prompt captures local input. Uses the current-task input bypass so the
+ * zero report reaches the host even while the menu is active.
+ */
+void keyboard_gui_release_held_keys(void);
+
+/**
  * @brief Start/restart the transient fast LVGL refresh cadence used by the
  * Enter-confirm feedback pulse. Does not change the logical update rate.
  * Fails without waking the display when the base update rate is 0.

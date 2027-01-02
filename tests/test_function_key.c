@@ -43,10 +43,16 @@ static int nkro_enabled;
 static int wifi_updates;
 static int ble_clear_calls;
 static int broadcast_toggle_calls;
+static int suppression_active;
 
 static void picker_callback(void)
 {
     picker_calls++;
+}
+
+static bool suppression_callback(void)
+{
+    return suppression_active != 0;
 }
 
 void idle_detection_reset(void) {}
@@ -162,6 +168,37 @@ static void test_input_password_press_consumes_without_hid(void)
     CHECK(send_string_calls == 0);
 }
 
+static void test_function_key_suppression_gate(void)
+{
+    function_key_set_password_picker_callback(picker_callback);
+    function_key_set_suppression_callback(suppression_callback);
+    suppression_active = 1;
+    picker_calls = 0;
+    send_string_calls = 0;
+    nkro_enabled = 0;
+    wifi_updates = 0;
+    ble_clear_calls = 0;
+    broadcast_toggle_calls = 0;
+
+    for (int key = FUNCTION_KEY_MIN; key <= FUNCTION_KEY_MAX; key++) {
+        CHECK(process_function_key((uint16_t)key) == ESP_OK);
+        keyrecord_t press = make_record(true);
+        CHECK(!process_record_user((uint16_t)key, &press));
+    }
+    CHECK(picker_calls == 0);
+    CHECK(send_string_calls == 0);
+    CHECK(wifi_updates == 0);
+    CHECK(nkro_enabled == 0);
+    CHECK(ble_clear_calls == 0);
+    CHECK(broadcast_toggle_calls == 0);
+
+    suppression_active = 0;
+    CHECK(process_function_key(FUNCTION_KEY_INPUT_PASSWORD) == ESP_OK);
+    CHECK(picker_calls == 1);
+    function_key_set_suppression_callback(NULL);
+    function_key_set_password_picker_callback(NULL);
+}
+
 static void test_existing_function_keys_unchanged(void)
 {
     static const uint16_t existing[] = {
@@ -197,9 +234,11 @@ static void test_existing_function_keys_unchanged(void)
 int main(void)
 {
     function_key_set_password_picker_callback(NULL);
+    function_key_set_suppression_callback(NULL);
     test_default_layer2_binding();
     test_input_password_press_consumes_without_hid();
     test_existing_function_keys_unchanged();
+    test_function_key_suppression_gate();
 
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);

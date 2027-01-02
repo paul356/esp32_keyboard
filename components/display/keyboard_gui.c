@@ -39,6 +39,8 @@
 #include "gui_refresh_scheduler.h"
 #include "menu_enter_feedback.h"
 #include "function_key.h"
+#include "action.h"
+#include "fido_ui.h"
 
 #define UPDATE_LVGL_PERIOD_MS  250  // Update LVGL every second
 
@@ -137,7 +139,9 @@ static void prompt_for_passkey_event_handler(void *arg, esp_event_base_t base, i
 static void open_password_picker_event_handler(void *arg, esp_event_base_t base, int32_t id, void *event_data)
 {
     if (base == KEYBOARD_GUI_EVENTS && id == OPEN_PASSWORD_PICKER_EVENT) {
-        if (keyboard_gui_passwords_is_typing()) {
+        /* Defense in depth: a function key or queued event must not open the
+         * password picker and navigate the menu under an active FIDO prompt. */
+        if (keyboard_gui_passwords_is_typing() || fido_ui_prompt_is_active()) {
             return;
         }
         keyboard_gui_passwords_open_picker();
@@ -153,6 +157,8 @@ static esp_err_t start_gui_routine_task(void)
     ESP_RETURN_ON_ERROR(drv_loop_register_handler(KEYBOARD_GUI_EVENTS, PROMPT_FOR_PASSKEY_EVENT, prompt_for_passkey_event_handler, NULL), TAG, "Failed to register prompt for passkey event handler");
 
     ESP_RETURN_ON_ERROR(drv_loop_register_handler(KEYBOARD_GUI_EVENTS, OPEN_PASSWORD_PICKER_EVENT, open_password_picker_event_handler, NULL), TAG, "Failed to register open password picker event handler");
+
+    ESP_RETURN_ON_ERROR(keyboard_gui_fido_init(), TAG, "Failed to initialize FIDO prompt handler");
 
     const esp_timer_create_args_t update_timer_args = {
         .callback = &update_lvgl_timer_func,
@@ -188,6 +194,7 @@ esp_err_t keyboard_gui_init(void)
     }
 
     function_key_set_password_picker_callback(keyboard_gui_passwords_request_open);
+    function_key_set_suppression_callback(fido_ui_prompt_is_active);
 
     keyboard_gui_init_keyboard_stats();
 
@@ -208,6 +215,9 @@ void keyboard_gui_update(void)
     if (!s_gui_initialized) {
         return;
     }
+
+    // Poll FIDO prompt/reset-confirmation timers and prompt outcome feedback.
+    fido_ui_poll();
 
     // Poll async password output result and pause menu timeout while typing.
     keyboard_gui_passwords_poll();
@@ -334,6 +344,15 @@ void keyboard_gui_set_input_bypass(bool bypass)
     s_input_bypass_owner = bypass ? (void *)xTaskGetCurrentTaskHandle() : NULL;
 }
 
+void keyboard_gui_release_held_keys(void)
+{
+    /* Bypass menu/prompt capture only for this zero report so any key held
+     * before the modal prompt stops repeating on the host. */
+    keyboard_gui_set_input_bypass(true);
+    clear_keyboard();
+    keyboard_gui_set_input_bypass(false);
+}
+
 esp_err_t keyboard_gui_post_input_event_isr(input_event_e event, char keycode)
 {
     input_event_data_t input_evt_data = {
@@ -346,6 +365,9 @@ esp_err_t keyboard_gui_post_input_event_isr(input_event_e event, char keycode)
 
 void keyboard_gui_passwords_request_open(void)
 {
+    if (fido_ui_prompt_is_active()) {
+        return;
+    }
     esp_err_t ret = drv_loop_post_event(KEYBOARD_GUI_EVENTS,
                                         OPEN_PASSWORD_PICKER_EVENT,
                                         NULL, 0, 0);

@@ -72,7 +72,7 @@ TEST_BINS = test_ble_recovery_policy test_ble_adv_fsm test_ble_adv_sequencer tes
             test_mouse_report test_mousekey test_mouse_routing test_key_definitions test_mouse_actions \
             test_password_manager test_password_admin test_password_backup test_password_setup_policy \
             test_password_picker_policy test_function_key test_menu_state_timeout \
-            test_menu_enter_feedback test_password_gui_timeout
+            test_menu_enter_feedback test_password_gui_timeout test_fido_ui
 MBEDTLS_HOST_OK := $(and $(MBEDTLS_HOST_DIR),$(wildcard $(MBEDTLS_HOST_DIR)/include/mbedtls/gcm.h),$(wildcard $(MBEDTLS_HOST_DIR)/library/gcm.c))
 ifeq ($(MBEDTLS_HOST_OK),)
 TEST_BINS += test_password_crypto_unavailable
@@ -165,6 +165,38 @@ test_menu_enter_feedback: test_menu_enter_feedback.c \
 		../components/display/menu_enter_feedback.c \
 		../components/display/gui_refresh_scheduler.c \
 		test_menu_enter_feedback.c -o $@
+
+FIDO_GUI_TEST_SRC = ../components/display/fido_ui.c \
+                     ../components/display/keyboard_gui_fido.c \
+                     ../components/display/keyboard_gui.c \
+                     ../components/display/menu_state_machine.c \
+                     ../components/display/menu_enter_feedback.c \
+                     ../components/display/gui_refresh_scheduler.c
+FIDO_GUI_TEST_INCLUDES = $(MENU_STATE_TEST_INCLUDES) \
+                         -I../components/drv_loop/include \
+                         -I../components/keymap/include \
+                         -I../components/tmk_core/common \
+                         -I../components/quantum \
+                         -I../components/control/include \
+                         -I../components/ble/include \
+                         -I../components/miscs/include \
+                         -I../components/led_ctrl/include \
+                         -I../components/pwr_mgmt/include \
+                         -I../components/wifi/include \
+                         -I../components/hid_desc/include
+
+FIDO_GUI_TEST_CFLAGS = $(CFLAGS) -Wno-unused-parameter
+test_fido_ui: test_fido_ui.c $(FIDO_GUI_TEST_SRC) \
+              ../components/display/include/fido_ui.h \
+              ../components/display/include/fido_layout.h \
+              ../components/display/private_include/menu_state_machine.h \
+              ../components/display/private_include/menu_enter_feedback.h \
+              ../components/display/private_include/keyboard_gui_widgets.h \
+              ../components/display/private_include/keyboard_gui_internal.h \
+              stubs/esp_err.h stubs/esp_log.h stubs/esp_check.h stubs/lvgl.h \
+              stubs/esp_timer.h stubs/esp_heap_caps.h stubs/hal_ble.h
+	$(CC) $(FIDO_GUI_TEST_CFLAGS) $(FIDO_GUI_TEST_INCLUDES) $(FIDO_GUI_TEST_SRC) \
+		test_fido_ui.c -o $@
 
 PASSWORD_GUI_TEST_SRC = ../components/display/keyboard_gui_passwords.c \
                         $(PASSWORD_POLICY_SRC) $(PASSWORD_SETUP_POLICY_SRC) \
@@ -338,6 +370,7 @@ test: $(TEST_BINS) check
 	./test_menu_state_timeout
 	./test_menu_enter_feedback
 	./test_password_gui_timeout
+	./test_fido_ui
 	$(CRYPTO_TEST_CMD)
 
 check:
