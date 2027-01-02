@@ -1336,6 +1336,22 @@ static int s_prompt_calls;
 static fido_ui_action_t s_last_prompt_action;
 static fido_ui_prompt_result_t s_last_prompt_result;
 static int s_report_outcome_in_cb; /* 0 none, 1 success, -1 failure */
+static bool s_cancel_in_reserved_hook;
+static int s_reserved_hook_cancel_rc;
+static uint32_t s_reserved_hook_seq;
+static int s_reserved_hook_calls;
+
+#ifdef FIDO_UI_TEST_HOOKS
+void fido_ui_test_prompt_reserved_hook(uint32_t seq)
+{
+    s_reserved_hook_calls++;
+    s_reserved_hook_seq = seq;
+    if (s_cancel_in_reserved_hook) {
+        s_cancel_in_reserved_hook = false;
+        s_reserved_hook_cancel_rc = (int)fido_ui_prompt_cancel();
+    }
+}
+#endif
 
 static void test_prompt_cb(fido_ui_action_t action,
                            fido_ui_prompt_result_t result, void *ctx)
@@ -1434,6 +1450,15 @@ static void test_status_and_toggle_with_backend(void)
     CHECK(visible_text_contains("Counter: 0  Keys: Non-resident"));
     CHECK(visible_text_contains("Storage error  PIN: Not set"));
     CHECK(visible_text_exact("Disabled"));
+
+    /* Worker initializing/resetting: explicit non-error status, fail closed. */
+    s_mock.status.initializing = true;
+    send_event(INPUT_EVENT_ESC, 0);
+    send_event(INPUT_EVENT_ENTER, 0);
+    CHECK(current_is("Status"));
+    menu_enter_feedback_cancel();
+    CHECK(visible_text_contains("Initializing...  PIN: Not set"));
+    s_mock.status.initializing = false;
 
     /* Resident keys and locked PIN hints. */
     s_mock.status.enabled = true;
@@ -2125,6 +2150,120 @@ static void test_prompt_validation_post_failure_and_async_outcome(void)
     CHECK(!visible_text_exact("Confirmed"));
 }
 
+static void test_prompt_cancel_generations_and_reservation(void)
+{
+    reset_scenario(&s_mock_ops);
+    reset_prompt_counters();
+    s_cancel_in_reserved_hook = false;
+    s_reserved_hook_cancel_rc = -999;
+    s_reserved_hook_seq = 0;
+    s_reserved_hook_calls = 0;
+
+    /* Cancel during the reservation/preparation window (after the claim is
+     * taken but before the pending payload is filled/published): the cancel
+     * API sees the preparing generation, queues a tagged cancel, and the
+     * fully populated request is cancelled once without dropping callback. */
+    s_cancel_in_reserved_hook = true;
+    size_t baseline = live_objects();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_LOGIN, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    CHECK(s_reserved_hook_calls == 1);
+    CHECK(s_reserved_hook_seq != 0);
+    CHECK(s_reserved_hook_cancel_rc == ESP_OK);
+    CHECK(s_prompt_calls == 0);
+    CHECK(!fido_ui_prompt_is_active());
+    pump_events();
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_action == FIDO_UI_ACTION_LOGIN);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CANCELLED);
+    CHECK(!fido_ui_prompt_is_active());
+    CHECK(!fido_ui_prompt_dismiss_feedback_pending());
+    CHECK(!visible_text_exact("SSH Login"));
+    CHECK(live_objects() == baseline);
+    CHECK(fido_ui_prompt_cancel() == ESP_ERR_INVALID_STATE);
+    /* Advancing past the prompt timeout must not produce a duplicate
+     * callback for the already-cancelled request. */
+    advance_ms(FIDO_UI_PROMPT_TIMEOUT_MS + 1000);
+    fido_ui_poll();
+    CHECK(s_prompt_calls == 1);
+
+    /* New request immediately after the reservation race works and can be
+     * confirmed normally. */
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    CHECK(s_reserved_hook_calls == 2);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    send_event(INPUT_EVENT_ENTER, 0);
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CONFIRMED);
+    advance_ms(FIDO_UI_PROMPT_FEEDBACK_MS);
+    fido_ui_poll();
+
+    /* Two consecutive prompts with a stale cancel event queued for the first
+     * one: the stale event must not cancel the newer prompt. */
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    CHECK(fido_ui_prompt_cancel() == ESP_OK); /* queues tagged cancel event */
+    /* Finish prompt A directly in GUI context so the cancel event stays in
+     * the queue as a stale event for the next prompt. */
+    CHECK(fido_ui_prompt_handle_input(INPUT_EVENT_ESC, 0));
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CANCELLED);
+    CHECK(!fido_ui_prompt_is_active());
+    advance_ms(FIDO_UI_PROMPT_FEEDBACK_MS);
+    fido_ui_poll();
+
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_LOGIN, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    /* Queue now holds [stale cancel token(seq A), request token(seq B)]. */
+    pump_events();
+    CHECK(s_prompt_calls == 0);
+    CHECK(fido_ui_prompt_is_active());
+    CHECK(visible_text_exact("SSH Login"));
+    send_event(INPUT_EVENT_ENTER, 0);
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CONFIRMED);
+    advance_ms(FIDO_UI_PROMPT_FEEDBACK_MS);
+    fido_ui_poll();
+
+    /* Duplicate/concurrent cancels for the same prompt schedule at most one
+     * callback and release the reservation so a later prompt works. */
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    CHECK(fido_ui_prompt_cancel() == ESP_OK);
+    CHECK(fido_ui_prompt_cancel() == ESP_OK);
+    pump_events();
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CANCELLED);
+    CHECK(!fido_ui_prompt_is_active());
+    CHECK(fido_ui_prompt_cancel() == ESP_ERR_INVALID_STATE);
+    /* A late event/poll after cancel must not double-call or cancel a new
+     * prompt. */
+    advance_ms(FIDO_UI_PROMPT_TIMEOUT_MS + 1000);
+    fido_ui_poll();
+    CHECK(s_prompt_calls == 1);
+
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_LOGIN, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    send_event(INPUT_EVENT_ENTER, 0);
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CONFIRMED);
+    advance_ms(FIDO_UI_PROMPT_FEEDBACK_MS);
+    fido_ui_poll();
+}
+
 static void test_keyboard_gui_fido_reset_cleanup(void)
 {
     /* Pending request + active screen: reset deletes the screen and delivers
@@ -2289,6 +2428,179 @@ static void test_fido_helper_formatting(void)
     CHECK(FIDO_PROMPT_LINES_HEIGHT_PX == 35u);
 }
 
+
+static void test_prompt_async_cancel(void)
+{
+    /* No pending/active prompt: cancel reports invalid state and queues
+     * nothing. */
+    reset_scenario(&s_mock_ops);
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_cancel() == ESP_ERR_INVALID_STATE);
+    CHECK(!pump_one_event());
+    CHECK(s_prompt_calls == 0);
+    CHECK(!fido_ui_prompt_is_active());
+
+    /* Cancel before the queued request event is shown: callback once with
+     * CANCELLED, no overlay, no feedback, reservation released. */
+    size_t baseline = live_objects();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    CHECK(fido_ui_prompt_cancel() == ESP_OK);
+    pump_events();
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CANCELLED);
+    CHECK(!fido_ui_prompt_is_active());
+    CHECK(!fido_ui_prompt_dismiss_feedback_pending());
+    CHECK(!visible_text_exact("SSH Register"));
+    CHECK(!visible_text_exact("Cancelled"));
+    CHECK(live_prompt_overlay_objects() == 0);
+    CHECK(live_objects() == baseline);
+    CHECK(fido_ui_prompt_cancel() == ESP_ERR_INVALID_STATE);
+
+    /* Immediately following request works normally (no stuck reservation). */
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_LOGIN, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    send_event(INPUT_EVENT_ENTER, 0);
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CONFIRMED);
+    CHECK(!fido_ui_prompt_is_active());
+    advance_ms(FIDO_UI_PROMPT_FEEDBACK_MS);
+    fido_ui_poll();
+
+    /* Active cancel while in the Security Key menu: overlay hidden with no
+     * stuck feedback/modal, underlying menu preserved and interactive,
+     * callback once, input gate restored. */
+    reset_scenario(&s_mock_ops);
+    reset_prompt_counters();
+    /* Prime the persistent hidden overlay so live-object baselines include
+     * it, then navigate to the menu screen. */
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    send_event(INPUT_EVENT_ESC, 0);
+    advance_ms(FIDO_UI_PROMPT_FEEDBACK_MS);
+    fido_ui_poll();
+    reset_prompt_counters();
+    goto_security_menu();
+    CHECK(current_is("Security Key"));
+    baseline = live_objects();
+    size_t baseline_overlay = live_prompt_overlay_objects();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    CHECK(visible_text_exact("SSH Register"));
+    CHECK(menu_state_accept_keys());
+    CHECK(fido_ui_prompt_cancel() == ESP_OK);
+    /* Cancel is applied by the registered GUI-loop cancel event. */
+    CHECK(s_prompt_calls == 0);
+    pump_events();
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CANCELLED);
+    CHECK(!fido_ui_prompt_is_active());
+    CHECK(!fido_ui_prompt_dismiss_feedback_pending());
+    CHECK(!visible_text_exact("SSH Register"));
+    CHECK(!visible_text_exact("Cancelled"));
+    CHECK(live_objects() == baseline);
+    CHECK(live_prompt_overlay_objects() == baseline_overlay);
+    CHECK(current_is("Security Key"));
+    CHECK(menu_state_accept_keys());
+    menu_enter_feedback_cancel();
+    /* Underlying menu receives input normally after cancel. */
+    send_event(INPUT_EVENT_ESC, 0);
+    CHECK(current_is("Main Menu"));
+    menu_return_to_keyboard_mode();
+    CHECK(current_is("Keyboard Meter"));
+
+    /* Active cancel in keyboard mode restores host typing and allows a new
+     * prompt to complete normally. */
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_LOGIN, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    CHECK(menu_state_accept_keys());
+    CHECK(fido_ui_prompt_cancel() == ESP_OK);
+    pump_events();
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CANCELLED);
+    CHECK(!fido_ui_prompt_is_active());
+    CHECK(!menu_state_accept_keys());
+    uint8_t a_press[1] = {0x04};
+    s_update_stats_calls = 0;
+    CHECK(!keyboard_gui_handle_key_input(0, a_press, 1, false));
+    CHECK(s_update_stats_calls == 1);
+
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_LOGIN, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    send_event(INPUT_EVENT_ESC, 0);
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CANCELLED);
+    advance_ms(FIDO_UI_PROMPT_FEEDBACK_MS);
+    fido_ui_poll();
+
+    /* Event post failure: fido_ui_prompt_cancel still succeeds and leaves
+     * the cancel flag for the next GUI poll, which cancels exactly once and
+     * hides feedback. */
+    reset_scenario(&s_mock_ops);
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    size_t active_objects = live_objects();
+    s_drv_post_fail = true;
+    CHECK(fido_ui_prompt_cancel() == ESP_OK);
+    CHECK(s_prompt_calls == 0);
+    CHECK(fido_ui_prompt_is_active());
+    fido_ui_poll();
+    s_drv_post_fail = false;
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CANCELLED);
+    CHECK(!fido_ui_prompt_is_active());
+    CHECK(!fido_ui_prompt_dismiss_feedback_pending());
+    CHECK(!visible_text_exact("Cancelled"));
+    CHECK(live_objects() == active_objects);
+    fido_ui_poll();
+    CHECK(s_prompt_calls == 1);
+
+    /* Post failure on a queued-but-not-yet-shown request: next poll applies
+     * cancel directly and clears the pending request without a second
+     * callback when the stale request event is later pumped. */
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    s_drv_post_fail = true;
+    CHECK(fido_ui_prompt_cancel() == ESP_OK);
+    s_drv_post_fail = false;
+    fido_ui_poll();
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CANCELLED);
+    CHECK(!fido_ui_prompt_is_active());
+    pump_events();
+    CHECK(s_prompt_calls == 1);
+    CHECK(!fido_ui_prompt_is_active());
+    CHECK(!visible_text_exact("SSH Register"));
+
+    /* After all cancel paths, a new confirmed prompt still succeeds. */
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    send_event(INPUT_EVENT_ENTER, 0);
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CONFIRMED);
+    advance_ms(FIDO_UI_PROMPT_FEEDBACK_MS);
+    fido_ui_poll();
+}
+
 int main(void)
 {
     test_menu_tree_and_no_backend();
@@ -2305,6 +2617,8 @@ int main(void)
     test_password_picker_event_handler_prompt_guard();
     test_function_key_prompt_suppression_mapping();
     test_fido_helper_formatting();
+    test_prompt_async_cancel();
+    test_prompt_cancel_generations_and_reservation();
 
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);

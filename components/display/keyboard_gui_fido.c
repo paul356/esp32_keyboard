@@ -38,6 +38,7 @@
 
 enum {
     FIDO_UI_EVENT_PROMPT_REQUEST = 0,
+    FIDO_UI_EVENT_PROMPT_CANCEL = 1,
 };
 
 ESP_EVENT_DEFINE_BASE(FIDO_UI_EVENTS);
@@ -522,7 +523,10 @@ static void fido_screen_render(fido_screen_t *gui)
                      (unsigned long)gui->status.signature_counter,
                      (unsigned long)gui->status.resident_key_count);
         }
-        if (gui->status.storage_ok) {
+        if (gui->status.initializing) {
+            snprintf(storage_pin, sizeof(storage_pin), "Initializing...  %s",
+                     pin);
+        } else if (gui->status.storage_ok) {
             snprintf(storage_pin, sizeof(storage_pin), "Storage: OK  %s", pin);
         } else {
             snprintf(storage_pin, sizeof(storage_pin), "Storage error  %s",
@@ -751,8 +755,17 @@ typedef struct {
  * task or the keyboard task while the GUI task handles events and timers. */
 static fido_prompt_pending_t s_pending;
 static fido_prompt_pending_t s_active_prompt;
-static bool s_prompt_reserved = false;
-static bool s_prompt_event_pending = false;
+/* Prompt claim: bits 0-1 state (0 idle, 1 preparing, 2 ready/active),
+ * bits 2-31 sequence. The sequence tags request/cancel events and cancel
+ * targets so stale events cannot cancel a newer prompt, while the preparing
+ * state keeps unpopulated pending data invisible to cancellation. */
+#define FIDO_PROMPT_CLAIM_IDLE 0u
+#define FIDO_PROMPT_CLAIM_PREPARING 1u
+#define FIDO_PROMPT_CLAIM_READY 2u
+#define FIDO_PROMPT_CLAIM_STATE_MASK 3u
+#define FIDO_PROMPT_SEQ_MASK 0x3FFFFFFFu
+static uint64_t s_prompt_claim = 0;
+static uint32_t s_cancel_target_seq = 0;
 static bool s_prompt_active = false;
 static bool s_prompt_feedback_active = false;
 static bool s_gui_ready = false;
@@ -764,6 +777,109 @@ static fido_ui_prompt_result_t s_prompt_feedback_result =
 static volatile int s_outcome_state = 0; /* 1 = success, 2 = failed */
 static uint32_t s_generation = 0;
 static uint32_t s_feedback_generation = 0;
+
+static uint32_t fido_prompt_claim_seq(uint64_t claim)
+{
+    return (uint32_t)((claim >> 2) & FIDO_PROMPT_SEQ_MASK);
+}
+
+static uint32_t fido_prompt_claim_state(uint64_t claim)
+{
+    return (uint32_t)(claim & FIDO_PROMPT_CLAIM_STATE_MASK);
+}
+
+static uint64_t fido_prompt_claim_pack(uint32_t state, uint32_t seq)
+{
+    return ((uint64_t)(seq & FIDO_PROMPT_SEQ_MASK) << 2) |
+           (uint64_t)(state & FIDO_PROMPT_CLAIM_STATE_MASK);
+}
+
+static uint64_t fido_prompt_claim_load(void)
+{
+    return __atomic_load_n(&s_prompt_claim, __ATOMIC_ACQUIRE);
+}
+
+static bool fido_prompt_claim_reserved(void)
+{
+    return fido_prompt_claim_state(fido_prompt_claim_load()) !=
+           FIDO_PROMPT_CLAIM_IDLE;
+}
+
+static bool fido_prompt_try_reserve(uint32_t *seq_out)
+{
+    uint64_t old = fido_prompt_claim_load();
+    for (;;) {
+        if (fido_prompt_claim_state(old) != FIDO_PROMPT_CLAIM_IDLE) {
+            return false;
+        }
+        uint32_t seq = fido_prompt_claim_seq(old) + 1u;
+        if (seq == 0u) {
+            seq = 1u;
+        }
+        uint64_t desired =
+            fido_prompt_claim_pack(FIDO_PROMPT_CLAIM_PREPARING, seq);
+        if (__atomic_compare_exchange_n(&s_prompt_claim, &old, desired, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            *seq_out = seq;
+            return true;
+        }
+    }
+}
+
+static void fido_prompt_publish_ready(uint32_t seq)
+{
+    uint64_t old = fido_prompt_claim_load();
+    for (;;) {
+        if (fido_prompt_claim_seq(old) != seq ||
+            fido_prompt_claim_state(old) != FIDO_PROMPT_CLAIM_PREPARING) {
+            return;
+        }
+        uint64_t desired =
+            fido_prompt_claim_pack(FIDO_PROMPT_CLAIM_READY, seq);
+        if (__atomic_compare_exchange_n(&s_prompt_claim, &old, desired, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+    }
+}
+
+static void fido_prompt_release_claim(uint32_t expect_seq)
+{
+    uint64_t old = fido_prompt_claim_load();
+    for (;;) {
+        if (fido_prompt_claim_state(old) == FIDO_PROMPT_CLAIM_IDLE) {
+            return;
+        }
+        uint32_t seq = fido_prompt_claim_seq(old);
+        if (expect_seq != 0u && seq != expect_seq) {
+            return;
+        }
+        uint64_t desired = fido_prompt_claim_pack(FIDO_PROMPT_CLAIM_IDLE, seq);
+        if (__atomic_compare_exchange_n(&s_prompt_claim, &old, desired, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+    }
+}
+
+static void fido_prompt_set_cancel_target(uint32_t seq)
+{
+    if (seq != 0u) {
+        __atomic_store_n(&s_cancel_target_seq, seq, __ATOMIC_RELEASE);
+    }
+}
+
+static bool fido_prompt_consume_cancel_target(uint32_t seq)
+{
+    uint32_t current = __atomic_load_n(&s_cancel_target_seq, __ATOMIC_ACQUIRE);
+    if (seq == 0u || current != seq) {
+        return false;
+    }
+    uint32_t expected = seq;
+    return __atomic_compare_exchange_n(&s_cancel_target_seq, &expected, 0u,
+                                       false, __ATOMIC_ACQ_REL,
+                                       __ATOMIC_ACQUIRE);
+}
 
 static lv_obj_t *s_prompt_overlay = NULL;
 static lv_obj_t *s_prompt_title_label = NULL;
@@ -954,17 +1070,20 @@ static void fido_prompt_finish(fido_ui_prompt_result_t result)
     if (!__atomic_load_n(&s_prompt_active, __ATOMIC_ACQUIRE)) {
         return;
     }
+    uint32_t seq = fido_prompt_claim_seq(fido_prompt_claim_load());
 
     /* Take ownership of the active request and clear all shared pending
-     * state while the reservation still excludes new requests. Only then
-     * release the reservation, so a reentrant/concurrent request cannot have
-     * its freshly copied fields wiped by this finish path. */
+     * state while the claim still excludes new requests. Release the claim
+     * before the callback so a reentrant request can reserve a fresh slot
+     * without its pending state being wiped here. */
     fido_prompt_pending_t req = s_active_prompt;
     memset(&s_active_prompt, 0, sizeof(s_active_prompt));
     memset(&s_pending, 0, sizeof(s_pending));
-    __atomic_store_n(&s_prompt_event_pending, false, __ATOMIC_RELEASE);
     __atomic_store_n(&s_prompt_active, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&s_prompt_reserved, false, __ATOMIC_RELEASE);
+    fido_prompt_release_claim(seq);
+    if (seq != 0u) {
+        (void)fido_prompt_consume_cancel_target(seq);
+    }
     __atomic_store_n(&s_outcome_state, 0, __ATOMIC_RELEASE);
     s_prompt_start_us = 0;
 
@@ -996,26 +1115,76 @@ static void fido_prompt_finish(fido_ui_prompt_result_t result)
      * already own it and have a new prompt event queued. */
 }
 
-static void fido_prompt_show_pending(void)
+static void fido_prompt_cancel_in_gui(uint32_t seq)
 {
-    if (!__atomic_load_n(&s_prompt_event_pending, __ATOMIC_ACQUIRE) ||
-        !__atomic_load_n(&s_prompt_reserved, __ATOMIC_ACQUIRE)) {
+    if (seq == 0u) {
         return;
     }
-    __atomic_store_n(&s_prompt_event_pending, false, __ATOMIC_RELEASE);
+    uint64_t claim = fido_prompt_claim_load();
+    if (fido_prompt_claim_seq(claim) != seq ||
+        fido_prompt_claim_state(claim) == FIDO_PROMPT_CLAIM_IDLE) {
+        /* Stale cancel (older prompt generation or already finished). */
+        return;
+    }
+    if (fido_prompt_claim_state(claim) == FIDO_PROMPT_CLAIM_PREPARING) {
+        /* Pending payload is not published yet: remember the target; the
+         * request will publish and its show/poll path applies cancellation
+         * without dropping the callback. */
+        fido_prompt_set_cancel_target(seq);
+        return;
+    }
+    if (__atomic_load_n(&s_prompt_active, __ATOMIC_ACQUIRE)) {
+        fido_prompt_finish(FIDO_UI_PROMPT_CANCELLED);
+        if (!__atomic_load_n(&s_prompt_active, __ATOMIC_ACQUIRE) &&
+            !fido_prompt_claim_reserved()) {
+            /* Host cancel/reset must dismiss the modal immediately instead
+             * of leaving the "Cancelled" feedback banner behind. */
+            __atomic_store_n(&s_prompt_feedback_active, false,
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&s_outcome_state, 0, __ATOMIC_RELEASE);
+            fido_prompt_hide_feedback();
+        }
+        return;
+    }
+    /* READY claim, not active yet: request event queued. Payload is fully
+     * published by the producer before READY becomes visible. */
+    fido_prompt_pending_t req = s_pending;
+    memset(&s_pending, 0, sizeof(s_pending));
+    (void)fido_prompt_consume_cancel_target(seq);
+    fido_prompt_release_claim(seq);
+    if (req.callback) {
+        req.callback(req.action, FIDO_UI_PROMPT_CANCELLED, req.ctx);
+    }
+}
+
+static void fido_prompt_show_pending(uint32_t seq)
+{
+    uint64_t claim = fido_prompt_claim_load();
+    if (seq == 0u || fido_prompt_claim_seq(claim) != seq ||
+        fido_prompt_claim_state(claim) != FIDO_PROMPT_CLAIM_READY) {
+        /* Stale request event from an older/released prompt. */
+        return;
+    }
 
     /* Snapshot and clear the queued request before any rejection or show
-     * path. The reservation stays held until pending is zeroed, so a
+     * path. The READY claim stays held until pending is zeroed, so a
      * concurrent request cannot be overwritten by this handler. */
     fido_prompt_pending_t req = s_pending;
     memset(&s_pending, 0, sizeof(s_pending));
+
+    if (fido_prompt_consume_cancel_target(seq)) {
+        fido_prompt_release_claim(seq);
+        if (req.callback) {
+            req.callback(req.action, FIDO_UI_PROMPT_CANCELLED, req.ctx);
+        }
+        return;
+    }
 
     if (!__atomic_load_n(&s_gui_ready, __ATOMIC_ACQUIRE) ||
         keyboard_gui_passwords_is_typing()) {
         /* Single input owner: never interleave password typing with a FIDO
          * prompt. Reject the queued request with Busy. */
-        __atomic_store_n(&s_prompt_active, false, __ATOMIC_RELEASE);
-        __atomic_store_n(&s_prompt_reserved, false, __ATOMIC_RELEASE);
+        fido_prompt_release_claim(seq);
         if (req.callback) {
             req.callback(req.action, FIDO_UI_PROMPT_BUSY, req.ctx);
         }
@@ -1023,8 +1192,7 @@ static void fido_prompt_show_pending(void)
     }
 
     if (!fido_prompt_ensure_overlay()) {
-        __atomic_store_n(&s_prompt_active, false, __ATOMIC_RELEASE);
-        __atomic_store_n(&s_prompt_reserved, false, __ATOMIC_RELEASE);
+        fido_prompt_release_claim(seq);
         if (req.callback) {
             req.callback(req.action, FIDO_UI_PROMPT_ERROR, req.ctx);
         }
@@ -1056,11 +1224,67 @@ static void fido_prompt_request_event_handler(void *arg, esp_event_base_t base,
                                               int32_t id, void *event_data)
 {
     (void)arg;
-    (void)event_data;
-    if (base == FIDO_UI_EVENTS && id == FIDO_UI_EVENT_PROMPT_REQUEST) {
-        fido_prompt_show_pending();
+    if (base == FIDO_UI_EVENTS && id == FIDO_UI_EVENT_PROMPT_REQUEST &&
+        event_data != NULL) {
+        uint32_t seq = 0u;
+        memcpy(&seq, event_data, sizeof(seq));
+        fido_prompt_show_pending(seq);
     }
 }
+
+static void fido_prompt_cancel_event_handler(void *arg, esp_event_base_t base,
+                                             int32_t id, void *event_data)
+{
+    (void)arg;
+    if (base != FIDO_UI_EVENTS || id != FIDO_UI_EVENT_PROMPT_CANCEL) {
+        return;
+    }
+    uint32_t seq = 0u;
+    if (event_data != NULL) {
+        memcpy(&seq, event_data, sizeof(seq));
+    } else {
+        seq = __atomic_load_n(&s_cancel_target_seq, __ATOMIC_ACQUIRE);
+    }
+    if (seq == 0u) {
+        return;
+    }
+    uint64_t claim = fido_prompt_claim_load();
+    if (fido_prompt_claim_seq(claim) != seq ||
+        fido_prompt_claim_state(claim) == FIDO_PROMPT_CLAIM_IDLE) {
+        return;
+    }
+    fido_prompt_set_cancel_target(seq);
+    fido_prompt_cancel_in_gui(seq);
+}
+
+esp_err_t fido_ui_prompt_cancel(void)
+{
+    uint64_t claim = fido_prompt_claim_load();
+    if (fido_prompt_claim_state(claim) == FIDO_PROMPT_CLAIM_IDLE &&
+        !__atomic_load_n(&s_prompt_active, __ATOMIC_ACQUIRE)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint32_t seq = fido_prompt_claim_seq(claim);
+    if (fido_prompt_claim_state(claim) == FIDO_PROMPT_CLAIM_IDLE ||
+        seq == 0u) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    fido_prompt_set_cancel_target(seq);
+    esp_err_t err = drv_loop_post_event(FIDO_UI_EVENTS,
+                                        FIDO_UI_EVENT_PROMPT_CANCEL, &seq,
+                                        sizeof(seq), 0);
+    if (err != ESP_OK) {
+        /* Keep the tagged cancel target: fido_ui_poll() in the GUI context
+         * applies it to the matching prompt on the next poll. */
+        ESP_LOGW(TAG, "Failed to post FIDO prompt cancel event: %s",
+                 esp_err_to_name(err));
+    }
+    return ESP_OK;
+}
+
+#ifdef FIDO_UI_TEST_HOOKS
+void fido_ui_test_prompt_reserved_hook(uint32_t seq);
+#endif
 
 esp_err_t fido_ui_prompt_request(fido_ui_action_t action,
                                  const uint8_t app_hash[FIDO_UI_APP_HASH_SIZE],
@@ -1080,23 +1304,36 @@ esp_err_t fido_ui_prompt_request(fido_ui_action_t action,
         !status.enabled) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (__atomic_exchange_n(&s_prompt_reserved, true, __ATOMIC_ACQ_REL)) {
+    uint32_t seq = 0u;
+    if (!fido_prompt_try_reserve(&seq)) {
         return ESP_ERR_INVALID_STATE;
     }
 
+#ifdef FIDO_UI_TEST_HOOKS
+    fido_ui_test_prompt_reserved_hook(seq);
+#endif
+
+    /* Populate the full payload while the claim is PREPARING, then publish
+     * READY before posting the request event. Cancellation can never observe
+     * a reserved-but-unpopulated pending payload. */
     s_pending.action = action;
     s_pending.callback = callback;
     s_pending.ctx = ctx;
     fido_ui_format_app_identity(app_hash, s_pending.app_line);
-    __atomic_store_n(&s_prompt_event_pending, true, __ATOMIC_RELEASE);
+    fido_prompt_publish_ready(seq);
 
+    uint32_t token = seq;
     esp_err_t ret = drv_loop_post_event(FIDO_UI_EVENTS,
-                                        FIDO_UI_EVENT_PROMPT_REQUEST, NULL, 0,
-                                        0);
+                                        FIDO_UI_EVENT_PROMPT_REQUEST, &token,
+                                        sizeof(token), 0);
     if (ret != ESP_OK) {
-        __atomic_store_n(&s_prompt_event_pending, false, __ATOMIC_RELEASE);
-        memset(&s_pending, 0, sizeof(s_pending));
-        __atomic_store_n(&s_prompt_reserved, false, __ATOMIC_RELEASE);
+        uint64_t claim = fido_prompt_claim_load();
+        if (fido_prompt_claim_seq(claim) == seq &&
+            fido_prompt_claim_state(claim) == FIDO_PROMPT_CLAIM_READY) {
+            memset(&s_pending, 0, sizeof(s_pending));
+            (void)fido_prompt_consume_cancel_target(seq);
+            fido_prompt_release_claim(seq);
+        }
         return ret;
     }
     return ESP_OK;
@@ -1128,6 +1365,22 @@ void fido_ui_prompt_report_outcome(bool success)
 void fido_ui_poll(void)
 {
     int64_t now_us = esp_timer_get_time();
+
+    uint32_t cancel_target =
+        __atomic_load_n(&s_cancel_target_seq, __ATOMIC_ACQUIRE);
+    if (cancel_target != 0u) {
+        uint64_t claim = fido_prompt_claim_load();
+        if (fido_prompt_claim_state(claim) != FIDO_PROMPT_CLAIM_IDLE &&
+            fido_prompt_claim_seq(claim) == cancel_target) {
+            fido_prompt_cancel_in_gui(cancel_target);
+        } else if (fido_prompt_claim_state(claim) == FIDO_PROMPT_CLAIM_IDLE ||
+                   fido_prompt_claim_seq(claim) != cancel_target) {
+            uint32_t expected = cancel_target;
+            (void)__atomic_compare_exchange_n(
+                &s_cancel_target_seq, &expected, 0u, false,
+                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        }
+    }
 
     if (__atomic_load_n(&s_prompt_active, __ATOMIC_ACQUIRE)) {
         int64_t elapsed_us = now_us - s_prompt_start_us;
@@ -1162,6 +1415,14 @@ esp_err_t keyboard_gui_fido_init(void)
                      esp_err_to_name(err));
             return err;
         }
+        err = drv_loop_register_handler(
+            FIDO_UI_EVENTS, FIDO_UI_EVENT_PROMPT_CANCEL,
+            fido_prompt_cancel_event_handler, NULL);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to register FIDO prompt cancel handler: %s",
+                     esp_err_to_name(err));
+            return err;
+        }
         s_handler_registered = true;
     }
     __atomic_store_n(&s_gui_ready, true, __ATOMIC_RELEASE);
@@ -1171,15 +1432,16 @@ esp_err_t keyboard_gui_fido_init(void)
 static void fido_prompt_snapshot_reset_request(fido_prompt_pending_t *req,
                                                bool *have_req)
 {
-    if (__atomic_load_n(&s_prompt_active, __ATOMIC_ACQUIRE)) {
-        *req = s_active_prompt;
-        *have_req = true;
-    } else if (__atomic_load_n(&s_prompt_reserved, __ATOMIC_ACQUIRE)) {
-        *req = s_pending;
-        *have_req = true;
-    } else {
+    uint64_t claim = fido_prompt_claim_load();
+    if (fido_prompt_claim_state(claim) != FIDO_PROMPT_CLAIM_READY) {
         memset(req, 0, sizeof(*req));
         *have_req = false;
+    } else if (__atomic_load_n(&s_prompt_active, __ATOMIC_ACQUIRE)) {
+        *req = s_active_prompt;
+        *have_req = true;
+    } else {
+        *req = s_pending;
+        *have_req = true;
     }
 }
 
@@ -1203,9 +1465,9 @@ void keyboard_gui_fido_reset(void)
 
     memset(&s_active_prompt, 0, sizeof(s_active_prompt));
     memset(&s_pending, 0, sizeof(s_pending));
-    __atomic_store_n(&s_prompt_event_pending, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_cancel_target_seq, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s_prompt_active, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&s_prompt_reserved, false, __ATOMIC_RELEASE);
+    fido_prompt_release_claim(0u);
     __atomic_store_n(&s_prompt_feedback_active, false, __ATOMIC_RELEASE);
     __atomic_store_n(&s_outcome_state, 0, __ATOMIC_RELEASE);
     s_prompt_start_us = 0;

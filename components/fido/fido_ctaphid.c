@@ -635,8 +635,9 @@ bool fido_ctaphid_claim_dispatch(fido_ctaphid_t *t,
     return true;
 }
 
-bool fido_ctaphid_complete_dispatch(fido_ctaphid_t *t, int handler_rc,
-                                    uint16_t resp_len)
+bool fido_ctaphid_complete_dispatch_with(fido_ctaphid_t *t, int handler_rc,
+                                         const uint8_t *resp,
+                                         uint16_t resp_len)
 {
     if (t == NULL || !t->dispatch_claimed) {
         return false;
@@ -653,13 +654,24 @@ bool fido_ctaphid_complete_dispatch(fido_ctaphid_t *t, int handler_rc,
         (void)enqueue_error(t, t->dispatch_cid, code);
         return true;
     }
-    if (resp_len > FIDO_CTAPHID_MAX_MESSAGE_SIZE) {
+    if (resp_len > FIDO_CTAPHID_MAX_MESSAGE_SIZE ||
+        (resp_len > 0u && resp == NULL)) {
         (void)enqueue_error(t, t->dispatch_cid, FIDO_CTAPHID_ERR_OTHER);
         return true;
     }
-    (void)enqueue_response_or_busy(t, t->dispatch_cid, t->dispatch_cmd,
-                                   t->resp_buf, resp_len);
+    (void)enqueue_response_or_busy(t, t->dispatch_cid, t->dispatch_cmd, resp,
+                                   resp_len);
     return true;
+}
+
+bool fido_ctaphid_complete_dispatch(fido_ctaphid_t *t, int handler_rc,
+                                    uint16_t resp_len)
+{
+    if (t == NULL) {
+        return false;
+    }
+    return fido_ctaphid_complete_dispatch_with(t, handler_rc, t->resp_buf,
+                                               resp_len);
 }
 
 void fido_ctaphid_zeroize_dispatch_buffers(fido_ctaphid_t *t)
@@ -687,6 +699,11 @@ void fido_ctaphid_release_dispatch(fido_ctaphid_t *t)
 bool fido_ctaphid_dispatch_busy(const fido_ctaphid_t *t)
 {
     return t != NULL && (t->dispatch_pending || t->dispatch_claimed);
+}
+
+bool fido_ctaphid_dispatch_cancelled(const fido_ctaphid_t *t)
+{
+    return t != NULL && t->dispatch_claimed && t->dispatch_cancelled;
 }
 
 bool fido_ctaphid_enqueue_keepalive(fido_ctaphid_t *t, uint32_t cid, uint8_t status)

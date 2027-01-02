@@ -148,6 +148,25 @@ bool __wrap_fido_ctaphid_complete_dispatch(fido_ctaphid_t *t, int handler_rc,
     return __real_fido_ctaphid_complete_dispatch(t, handler_rc, resp_len);
 }
 
+extern bool __real_fido_ctaphid_complete_dispatch_with(
+    fido_ctaphid_t *t, int handler_rc, const uint8_t *resp, uint16_t resp_len);
+bool __wrap_fido_ctaphid_complete_dispatch_with(fido_ctaphid_t *t,
+                                                int handler_rc,
+                                                const uint8_t *resp,
+                                                uint16_t resp_len)
+{
+    CHECK(s_critical_depth == 0);
+    return __real_fido_ctaphid_complete_dispatch_with(t, handler_rc, resp,
+                                                      resp_len);
+}
+
+extern bool __real_fido_ctaphid_dispatch_cancelled(const fido_ctaphid_t *t);
+bool __wrap_fido_ctaphid_dispatch_cancelled(const fido_ctaphid_t *t)
+{
+    CHECK(s_critical_depth == 0);
+    return __real_fido_ctaphid_dispatch_cancelled(t);
+}
+
 extern void __real_fido_ctaphid_zeroize_dispatch_buffers(fido_ctaphid_t *t);
 void __wrap_fido_ctaphid_zeroize_dispatch_buffers(fido_ctaphid_t *t)
 {
@@ -712,6 +731,334 @@ static void test_keepalive_non_owner_queue(void)
     fido_usb_tx_complete();
 }
 
+
+/* ------------------------------------------------------------------------- */
+/* Async/deferred handler + transport-owned response buffer tests.           */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    int calls;
+    uint32_t cid;
+    uint8_t cmd;
+    uint16_t req_len;
+    uint8_t req[64];
+} defer_handler_state_t;
+
+static int defer_handler(void *ctx, uint32_t cid, uint8_t cmd,
+                         const uint8_t *req, uint16_t req_len, uint8_t *resp,
+                         uint16_t resp_cap, uint16_t *resp_len)
+{
+    defer_handler_state_t *h = (defer_handler_state_t *)ctx;
+    h->calls++;
+    h->cid = cid;
+    h->cmd = cmd;
+    h->req_len = req_len;
+    if (req_len <= sizeof(h->req) && req != NULL) {
+        memcpy(h->req, req, req_len);
+    }
+    (void)resp;
+    (void)resp_cap;
+    *resp_len = 0;
+    return FIDO_CTAPHID_HANDLER_DEFER;
+}
+
+static int s_defer_notify_calls;
+static void *s_defer_notify_seen;
+static bool s_defer_notify_critical_ok = true;
+
+static void defer_notify(void *ctx)
+{
+    if (s_critical_depth != 0) {
+        s_defer_notify_critical_ok = false;
+    }
+    s_defer_notify_calls++;
+    s_defer_notify_seen = ctx;
+}
+
+static void test_deferred_dispatch_and_late_response(void)
+{
+    reset_capture();
+    s_current_task = &s_owner_task_storage;
+    s_random_value = 0x12345678u;
+    fido_usb_init();
+    uint32_t cid = init_channel();
+    reset_capture();
+
+    defer_handler_state_t hs;
+    memset(&hs, 0, sizeof(hs));
+    s_defer_notify_calls = 0;
+    s_defer_notify_seen = NULL;
+    s_defer_notify_critical_ok = true;
+    fido_usb_set_handler(defer_handler, &hs);
+    fido_usb_set_deferred_notify(defer_notify, &hs);
+
+    uint8_t data[5] = {0x10, 0x20, 0x30, 0x40, 0x50};
+    uint8_t pkt[64];
+    make_initial(pkt, cid, FIDO_CTAPHID_CMD_MSG, 5, data, 5);
+    feed(pkt);
+    CHECK(hs.calls == 0);
+    CHECK(s_report_calls == 0);
+
+    /* The owner tick invokes the handler; it returns DEFER and arms the
+     * transport-owned deferred response state, notifying the worker. */
+    fido_usb_tick(900);
+    CHECK(hs.calls == 1);
+    CHECK(hs.cid == cid && hs.cmd == FIDO_CTAPHID_CMD_MSG);
+    CHECK(hs.req_len == 5 && memcmp(hs.req, data, 5) == 0);
+    CHECK(s_defer_notify_calls == 1);
+    CHECK(s_defer_notify_seen == &hs);
+    CHECK(s_defer_notify_critical_ok);
+    CHECK(s_report_calls == 0);
+
+    /* While deferred, a new request receives CHANNEL_BUSY and does not
+     * invoke the handler or disturb the pending request. */
+    make_initial(pkt, cid, FIDO_CTAPHID_CMD_PING, 1, data, 1);
+    feed(pkt);
+    fido_usb_tick(901);
+    CHECK(hs.calls == 1);
+    CHECK(s_report_calls == 1);
+    CHECK(get_be32(s_last_report) == cid);
+    CHECK(s_last_report[4] == FIDO_CTAPHID_CMD_ERROR);
+    CHECK(s_last_report[6] == 1);
+    CHECK(s_last_report[7] == FIDO_CTAPHID_ERR_CHANNEL_BUSY);
+    fido_usb_tx_complete();
+    fido_usb_tick(902);
+
+    /* The worker (non-owner task) queues keepalive requests while waiting;
+     * the owner tick drains and sends them. */
+    reset_capture();
+    s_current_task = &s_other_task_storage;
+    CHECK(fido_usb_send_keepalive(cid, FIDO_CTAPHID_STATUS_UP_NEEDED));
+    CHECK(fido_usb_send_keepalive(cid, FIDO_CTAPHID_STATUS_PROCESSING));
+    CHECK(s_report_calls == 0);
+    s_current_task = &s_owner_task_storage;
+    fido_usb_tick(903);
+    CHECK(s_report_calls == 1);
+    CHECK(get_be32(s_last_report) == cid);
+    CHECK(s_last_report[4] == FIDO_CTAPHID_CMD_KEEPALIVE);
+    CHECK(s_last_report[5] == 0 && s_last_report[6] == 1);
+    CHECK(s_last_report[7] == FIDO_CTAPHID_STATUS_UP_NEEDED);
+    fido_usb_tx_complete();
+    fido_usb_tick(904);
+    CHECK(s_report_calls == 2);
+    CHECK(s_last_report[4] == FIDO_CTAPHID_CMD_KEEPALIVE);
+    CHECK(s_last_report[7] == FIDO_CTAPHID_STATUS_PROCESSING);
+    fido_usb_tx_complete();
+    fido_usb_tick(905);
+
+    /* Late response validation: wrong CID, overlong, NULL with data and a
+     * duplicate response are all rejected without touching the transport. */
+    reset_capture();
+    uint8_t response[5] = {0xA1, 0xB2, 0xC3, 0xD4, 0xE5};
+    s_current_task = &s_other_task_storage;
+    CHECK(!fido_usb_deferred_respond(cid + 1u, 0, response, 5));
+    CHECK(!fido_usb_deferred_respond(cid, 0, response,
+                                     FIDO_USB_DEFERRED_RESPONSE_MAX + 1u));
+    CHECK(!fido_usb_deferred_respond(cid, 0, NULL, 1));
+    CHECK(fido_usb_deferred_respond(cid, 0, response, 5));
+    CHECK(!fido_usb_deferred_respond(cid, 0, response, 5));
+    memset(response, 0, sizeof(response)); /* transport must own its copy */
+    CHECK(s_report_calls == 0);
+
+    /* The owner tick completes the deferred dispatch from the copied buffer. */
+    s_current_task = &s_owner_task_storage;
+    fido_usb_tick(906);
+    CHECK(s_report_calls == 1);
+    CHECK(get_be32(s_last_report) == cid);
+    CHECK(s_last_report[4] == FIDO_CTAPHID_CMD_MSG);
+    CHECK(s_last_report[5] == 0 && s_last_report[6] == 5);
+    static const uint8_t expected_resp[5] = {0xA1, 0xB2, 0xC3, 0xD4, 0xE5};
+    CHECK(memcmp(s_last_report + 7, expected_resp, 5) == 0);
+    fido_usb_tx_complete();
+    fido_usb_tick(907);
+    CHECK(s_report_calls == 1);
+    CHECK(!fido_usb_deferred_cancelled());
+
+    /* A fresh deferred request still works after completion. */
+    make_initial(pkt, cid, FIDO_CTAPHID_CMD_MSG, 2, data, 2);
+    feed(pkt);
+    fido_usb_tick(908);
+    CHECK(hs.calls == 2);
+    CHECK(s_defer_notify_calls == 2);
+    s_current_task = &s_other_task_storage;
+    CHECK(fido_usb_deferred_respond(cid, 0, expected_resp, 5));
+    s_current_task = &s_owner_task_storage;
+    fido_usb_tick(909);
+    CHECK(s_report_calls == 2);
+    CHECK(s_last_report[4] == FIDO_CTAPHID_CMD_MSG);
+    CHECK(s_last_report[6] == 5);
+    fido_usb_tx_complete();
+    fido_usb_tick(910);
+}
+
+static void test_deferred_error_and_missing_notify(void)
+{
+    reset_capture();
+    s_current_task = &s_owner_task_storage;
+    s_random_value = 0x12345678u;
+    fido_usb_init();
+    uint32_t cid = init_channel();
+    reset_capture();
+
+    defer_handler_state_t hs;
+    memset(&hs, 0, sizeof(hs));
+    s_defer_notify_calls = 0;
+    fido_usb_set_handler(defer_handler, &hs);
+    fido_usb_set_deferred_notify(NULL, NULL);
+
+    uint8_t data[3] = {1, 2, 3};
+    uint8_t pkt[64];
+    make_initial(pkt, cid, FIDO_CTAPHID_CMD_MSG, 3, data, 3);
+    feed(pkt);
+    fido_usb_tick(1000);
+    CHECK(hs.calls == 1);
+    CHECK(s_defer_notify_calls == 0);
+    CHECK(s_report_calls == 0);
+
+    /* Deferred handler error maps to an ERROR packet on completion. */
+    s_current_task = &s_other_task_storage;
+    CHECK(fido_usb_deferred_respond(cid, FIDO_CTAPHID_ERR_INVALID_PARAMETER,
+                                    NULL, 0));
+    s_current_task = &s_owner_task_storage;
+    fido_usb_tick(1001);
+    CHECK(s_report_calls == 1);
+    CHECK(get_be32(s_last_report) == cid);
+    CHECK(s_last_report[4] == FIDO_CTAPHID_CMD_ERROR);
+    CHECK(s_last_report[6] == 1);
+    CHECK(s_last_report[7] == FIDO_CTAPHID_ERR_INVALID_PARAMETER);
+    fido_usb_tx_complete();
+    fido_usb_tick(1002);
+}
+
+static void test_deferred_cancel_reset_and_init_resync(void)
+{
+    /* CANCEL targets only the deferred request; worker observes cancellation,
+     * late response is rejected and no response is emitted. */
+    reset_capture();
+    s_current_task = &s_owner_task_storage;
+    s_random_value = 0x12345678u;
+    fido_usb_init();
+    uint32_t cid = init_channel();
+    reset_capture();
+
+    defer_handler_state_t hs;
+    memset(&hs, 0, sizeof(hs));
+    s_defer_notify_calls = 0;
+    fido_usb_set_handler(defer_handler, &hs);
+    fido_usb_set_deferred_notify(defer_notify, &hs);
+
+    uint8_t data[4] = {1, 2, 3, 4};
+    uint8_t pkt[64];
+    make_initial(pkt, cid, FIDO_CTAPHID_CMD_MSG, 4, data, 4);
+    feed(pkt);
+    fido_usb_tick(1100);
+    CHECK(hs.calls == 1 && s_defer_notify_calls == 1);
+    CHECK(!fido_usb_deferred_cancelled());
+
+    make_initial(pkt, cid, FIDO_CTAPHID_CMD_CANCEL, 0, NULL, 0);
+    feed(pkt);
+    fido_usb_tick(1101);
+    CHECK(hs.calls == 1);
+    CHECK(fido_usb_deferred_cancelled());
+    CHECK(s_report_calls == 0);
+    CHECK(!fido_usb_deferred_respond(cid, 0, data, sizeof(data)));
+    fido_usb_tick(1102);
+    CHECK(s_report_calls == 0);
+
+    /* A new request re-arms the deferred state cleanly. */
+    memset(&hs, 0, sizeof(hs));
+    make_initial(pkt, cid, FIDO_CTAPHID_CMD_MSG, 2, data, 2);
+    feed(pkt);
+    fido_usb_tick(1103);
+    CHECK(hs.calls == 1 && s_defer_notify_calls == 2);
+    CHECK(!fido_usb_deferred_cancelled());
+    s_current_task = &s_other_task_storage;
+    CHECK(fido_usb_deferred_respond(cid, 0, data, 2));
+    s_current_task = &s_owner_task_storage;
+    fido_usb_tick(1104);
+    CHECK(s_report_calls == 1);
+    CHECK(s_last_report[4] == FIDO_CTAPHID_CMD_MSG);
+    fido_usb_tx_complete();
+    fido_usb_tick(1105);
+
+    /* USB reset/suspend cancels the deferred request, releases the dispatch,
+     * drops late responses and invalidates the channel. */
+    reset_capture();
+    s_random_value = 0x12345678u;
+    fido_usb_init();
+    cid = init_channel();
+    reset_capture();
+    memset(&hs, 0, sizeof(hs));
+    s_defer_notify_calls = 0;
+    fido_usb_set_handler(defer_handler, &hs);
+    fido_usb_set_deferred_notify(defer_notify, &hs);
+    make_initial(pkt, cid, FIDO_CTAPHID_CMD_MSG, 4, data, 4);
+    feed(pkt);
+    fido_usb_tick(1200);
+    CHECK(hs.calls == 1 && !fido_usb_deferred_cancelled());
+    fido_usb_reset();
+    fido_usb_tick(1201);
+    CHECK(fido_usb_deferred_cancelled());
+    CHECK(!fido_usb_deferred_respond(cid, 0, data, sizeof(data)));
+    CHECK(s_report_calls == 0);
+    make_initial(pkt, cid, FIDO_CTAPHID_CMD_PING, 1, data, 1);
+    feed(pkt);
+    fido_usb_tick(1202);
+    CHECK(s_report_calls == 1);
+    CHECK(s_last_report[4] == FIDO_CTAPHID_CMD_ERROR);
+    CHECK(s_last_report[7] == FIDO_CTAPHID_ERR_INVALID_CHANNEL);
+    fido_usb_tx_complete();
+    fido_usb_tick(1203);
+
+    /* INIT resync on the allocated CID cancels the deferred dispatch while
+     * keeping the channel allocation and returning the INIT response. */
+    reset_capture();
+    s_random_value = 0x12345678u;
+    fido_usb_init();
+    cid = init_channel();
+    reset_capture();
+    memset(&hs, 0, sizeof(hs));
+    s_defer_notify_calls = 0;
+    fido_usb_set_handler(defer_handler, &hs);
+    fido_usb_set_deferred_notify(defer_notify, &hs);
+    make_initial(pkt, cid, FIDO_CTAPHID_CMD_MSG, 4, data, 4);
+    feed(pkt);
+    fido_usb_tick(1300);
+    CHECK(hs.calls == 1);
+    uint8_t nonce[8] = {9, 8, 7, 6, 5, 4, 3, 2};
+    make_initial(pkt, cid, FIDO_CTAPHID_CMD_INIT, 8, nonce, 8);
+    feed(pkt);
+    fido_usb_tick(1301);
+    CHECK(fido_usb_deferred_cancelled());
+    CHECK(!fido_usb_deferred_respond(cid, 0, data, sizeof(data)));
+    CHECK(s_report_calls == 1);
+    CHECK(get_be32(s_last_report) == cid);
+    CHECK(s_last_report[4] == FIDO_CTAPHID_CMD_INIT);
+    CHECK(s_last_report[6] == 17);
+    CHECK(memcmp(s_last_report + 7, nonce, 8) == 0);
+    fido_usb_tx_complete();
+    fido_usb_tick(1302);
+    CHECK(s_report_calls == 1);
+    CHECK(hs.calls == 1);
+
+    /* fido_usb_init() clears all deferred state and rejects late responses. */
+    reset_capture();
+    s_random_value = 0x12345678u;
+    fido_usb_init();
+    cid = init_channel();
+    reset_capture();
+    memset(&hs, 0, sizeof(hs));
+    fido_usb_set_handler(defer_handler, &hs);
+    fido_usb_set_deferred_notify(defer_notify, &hs);
+    make_initial(pkt, cid, FIDO_CTAPHID_CMD_MSG, 4, data, 4);
+    feed(pkt);
+    fido_usb_tick(1400);
+    CHECK(hs.calls == 1);
+    fido_usb_init();
+    CHECK(!fido_usb_deferred_cancelled());
+    CHECK(!fido_usb_deferred_respond(cid, 0, data, sizeof(data)));
+}
+
 int main(void)
 {
     test_tx_failure_retry_and_ordering();
@@ -721,6 +1068,9 @@ int main(void)
     test_rx_queue_burst_and_overflow();
     test_rx_queue_reset_with_pending_reports();
     test_keepalive_non_owner_queue();
+    test_deferred_dispatch_and_late_response();
+    test_deferred_error_and_missing_notify();
+    test_deferred_cancel_reset_and_init_resync();
     CHECK(s_engine_handle_packet_calls > 0);
     CHECK(s_engine_reset_calls > 0);
     CHECK(s_engine_tick_calls > 0);

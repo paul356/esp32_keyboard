@@ -74,6 +74,20 @@ static bool s_handler_update_pending;
 static fido_ctaphid_handler_fn s_handler_update_fn;
 static void *s_handler_update_ctx;
 
+/* Deferred handler state. All fields are protected by s_fido_lock; the
+ * response bytes stay owned by the worker until the owner task consumes the
+ * pointer in fido_usb_service_dispatch(). */
+static bool s_deferred_active;
+static bool s_deferred_cancelled;
+static bool s_deferred_resp_ready;
+static bool s_deferred_writing;
+static uint32_t s_deferred_cid;
+static int s_deferred_resp_rc;
+static uint8_t s_deferred_resp_buf[FIDO_USB_DEFERRED_RESPONSE_MAX];
+static uint16_t s_deferred_resp_len;
+static fido_usb_deferred_notify_fn s_deferred_notify;
+static void *s_deferred_notify_ctx;
+
 static uint32_t fido_usb_rng(void *ctx)
 {
     (void)ctx;
@@ -163,6 +177,7 @@ void fido_usb_init(void)
     /* Called once from the owner task before the TinyUSB driver is installed. */
     memset(s_rxq, 0, sizeof(s_rxq));
     memset(s_kaq, 0, sizeof(s_kaq));
+    memset(s_deferred_resp_buf, 0, sizeof(s_deferred_resp_buf));
     s_owner_task = (void *)xTaskGetCurrentTaskHandle();
     fido_ctaphid_init(&s_ctaphid, fido_usb_rng, NULL);
 
@@ -182,6 +197,15 @@ void fido_usb_init(void)
     s_handler_update_pending = false;
     s_handler_update_fn = NULL;
     s_handler_update_ctx = NULL;
+    s_deferred_active = false;
+    s_deferred_cancelled = false;
+    s_deferred_resp_ready = false;
+    s_deferred_writing = false;
+    s_deferred_cid = 0u;
+    s_deferred_resp_rc = 0;
+    s_deferred_resp_len = 0u;
+    s_deferred_notify = NULL;
+    s_deferred_notify_ctx = NULL;
     portEXIT_CRITICAL(&s_fido_lock);
 }
 
@@ -280,6 +304,8 @@ static void fido_usb_service_pending_handler(void)
 static void fido_usb_service_reset(void)
 {
     bool do_reset = false;
+    bool had_deferred = false;
+    bool zero_resp = false;
     portENTER_CRITICAL(&s_fido_lock);
     if (s_reset_pending) {
         s_reset_pending = false;
@@ -293,6 +319,15 @@ static void fido_usb_service_reset(void)
         s_tx_inflight = false;
         s_tx_event = FIDO_USB_TX_EVENT_NONE;
         s_tx_head_token = 0u;
+        had_deferred = s_deferred_active;
+        if (s_deferred_active) {
+            s_deferred_cancelled = true;
+        }
+        s_deferred_active = false;
+        s_deferred_resp_ready = false;
+        zero_resp = !s_deferred_writing;
+        s_deferred_resp_len = 0u;
+        s_deferred_resp_rc = 0;
         do_reset = true;
     }
     portEXIT_CRITICAL(&s_fido_lock);
@@ -305,6 +340,13 @@ static void fido_usb_service_reset(void)
     memset(s_rxq, 0, sizeof(s_rxq));
     memset(s_kaq, 0, sizeof(s_kaq));
     fido_ctaphid_reset(&s_ctaphid);
+    if (had_deferred) {
+        fido_ctaphid_zeroize_dispatch_buffers(&s_ctaphid);
+        fido_ctaphid_release_dispatch(&s_ctaphid);
+    }
+    if (zero_resp) {
+        memset(s_deferred_resp_buf, 0, sizeof(s_deferred_resp_buf));
+    }
 
     portENTER_CRITICAL(&s_fido_lock);
     s_resetting = false;
@@ -337,18 +379,86 @@ static void fido_usb_service_dispatch(void)
     if (!fido_usb_is_accepting()) {
         return;
     }
+
+    bool deferred = false;
+    bool cancelled = false;
+    bool ready = false;
+    bool zero_resp = false;
+    int resp_rc = 0;
+    uint16_t resp_len = 0u;
+    portENTER_CRITICAL(&s_fido_lock);
+    deferred = s_deferred_active;
+    cancelled = s_deferred_cancelled;
+    ready = s_deferred_resp_ready;
+    resp_rc = s_deferred_resp_rc;
+    resp_len = s_deferred_resp_len;
+    portEXIT_CRITICAL(&s_fido_lock);
+
+    if (deferred) {
+        if (fido_ctaphid_dispatch_cancelled(&s_ctaphid)) {
+            portENTER_CRITICAL(&s_fido_lock);
+            s_deferred_cancelled = true;
+            s_deferred_resp_ready = false;
+            s_deferred_active = false;
+            zero_resp = !s_deferred_writing;
+            s_deferred_resp_len = 0u;
+            s_deferred_resp_rc = 0;
+            portEXIT_CRITICAL(&s_fido_lock);
+            fido_ctaphid_zeroize_dispatch_buffers(&s_ctaphid);
+            fido_ctaphid_release_dispatch(&s_ctaphid);
+            if (zero_resp) {
+                memset(s_deferred_resp_buf, 0, sizeof(s_deferred_resp_buf));
+            }
+            return;
+        }
+        if (!cancelled && ready) {
+            portENTER_CRITICAL(&s_fido_lock);
+            s_deferred_active = false;
+            s_deferred_resp_ready = false;
+            s_deferred_resp_len = 0u;
+            s_deferred_resp_rc = 0;
+            portEXIT_CRITICAL(&s_fido_lock);
+            (void)fido_ctaphid_complete_dispatch_with(&s_ctaphid, resp_rc,
+                                                      s_deferred_resp_buf,
+                                                      resp_len);
+            fido_ctaphid_zeroize_dispatch_buffers(&s_ctaphid);
+            fido_ctaphid_release_dispatch(&s_ctaphid);
+            memset(s_deferred_resp_buf, 0, sizeof(s_deferred_resp_buf));
+        }
+        return;
+    }
+
     fido_ctaphid_dispatch_t dispatch;
     if (!fido_ctaphid_claim_dispatch(&s_ctaphid, &dispatch)) {
         return;
     }
 
-    uint16_t resp_len = 0u;
+    uint16_t handler_resp_len = 0u;
     int rc = dispatch.handler(dispatch.handler_ctx, dispatch.cid, dispatch.cmd,
                               dispatch.req, dispatch.len, dispatch.resp,
-                              dispatch.resp_cap, &resp_len);
+                              dispatch.resp_cap, &handler_resp_len);
+
+    if (rc == FIDO_CTAPHID_HANDLER_DEFER) {
+        portENTER_CRITICAL(&s_fido_lock);
+        s_deferred_active = true;
+        s_deferred_cancelled = false;
+        s_deferred_resp_ready = false;
+        s_deferred_writing = false;
+        s_deferred_cid = dispatch.cid;
+        s_deferred_resp_len = 0u;
+        s_deferred_resp_rc = 0;
+        portEXIT_CRITICAL(&s_fido_lock);
+        fido_usb_deferred_notify_fn notify = s_deferred_notify;
+        void *notify_ctx = s_deferred_notify_ctx;
+        if (notify != NULL) {
+            notify(notify_ctx);
+        }
+        return;
+    }
 
     if (fido_usb_is_accepting()) {
-        (void)fido_ctaphid_complete_dispatch(&s_ctaphid, rc, resp_len);
+        (void)fido_ctaphid_complete_dispatch(&s_ctaphid, rc,
+                                             handler_resp_len);
     }
     fido_ctaphid_zeroize_dispatch_buffers(&s_ctaphid);
     fido_ctaphid_release_dispatch(&s_ctaphid);
@@ -391,6 +501,63 @@ void fido_usb_tx_failed(void)
         s_tx_event = FIDO_USB_TX_EVENT_FAILED;
     }
     portEXIT_CRITICAL(&s_fido_lock);
+}
+
+void fido_usb_set_deferred_notify(fido_usb_deferred_notify_fn notify, void *ctx)
+{
+    portENTER_CRITICAL(&s_fido_lock);
+    s_deferred_notify = notify;
+    s_deferred_notify_ctx = ctx;
+    portEXIT_CRITICAL(&s_fido_lock);
+}
+
+bool fido_usb_deferred_respond(uint32_t cid, int rc, const uint8_t *resp,
+                               uint16_t len)
+{
+    if (len > FIDO_USB_DEFERRED_RESPONSE_MAX ||
+        (len > 0u && resp == NULL)) {
+        return false;
+    }
+    bool eligible = false;
+    portENTER_CRITICAL(&s_fido_lock);
+    if (s_deferred_active && !s_deferred_cancelled &&
+        !s_deferred_resp_ready && !s_deferred_writing &&
+        s_deferred_cid == cid) {
+        s_deferred_writing = true;
+        eligible = true;
+    }
+    portEXIT_CRITICAL(&s_fido_lock);
+    if (!eligible) {
+        return false;
+    }
+
+    if (len > 0u) {
+        memcpy(s_deferred_resp_buf, resp, len);
+    }
+
+    bool accepted = false;
+    portENTER_CRITICAL(&s_fido_lock);
+    if (s_deferred_active && !s_deferred_cancelled && s_deferred_cid == cid) {
+        s_deferred_resp_len = len;
+        s_deferred_resp_rc = rc;
+        s_deferred_resp_ready = true;
+        accepted = true;
+    }
+    s_deferred_writing = false;
+    portEXIT_CRITICAL(&s_fido_lock);
+    if (!accepted) {
+        memset(s_deferred_resp_buf, 0, sizeof(s_deferred_resp_buf));
+    }
+    return accepted;
+}
+
+bool fido_usb_deferred_cancelled(void)
+{
+    bool cancelled = false;
+    portENTER_CRITICAL(&s_fido_lock);
+    cancelled = s_deferred_cancelled;
+    portEXIT_CRITICAL(&s_fido_lock);
+    return cancelled;
 }
 
 void fido_usb_set_handler(fido_ctaphid_handler_fn handler, void *ctx)

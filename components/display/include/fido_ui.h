@@ -51,6 +51,7 @@ extern "C" {
 typedef struct {
     bool available;             /* set by fido_ui_get_status() on success */
     bool enabled;               /* logical FIDO policy toggle */
+    bool initializing;          /* worker still initializing/resetting */
     bool storage_ok;            /* false => Storage error, fail closed */
     bool ctap2_supported;       /* backend implements CTAP2 */
     bool ctap2_enabled;         /* CTAP2 active in the current mode */
@@ -150,6 +151,19 @@ esp_err_t fido_ui_prompt_request(fido_ui_action_t action,
 
 /** @brief True while the modal prompt is visible and awaiting input. */
 bool fido_ui_prompt_is_active(void);
+
+/**
+ * @brief Cancel a pending or active prompt from any task.
+ *
+ * Thread-safe and non-blocking. When a prompt is pending or active, schedules
+ * cancellation on the GUI loop; the prompt callback is invoked exactly once
+ * with FIDO_UI_PROMPT_CANCELLED from the GUI context, the modal overlay is
+ * dismissed and input capture/menu timeout are restored. Returns ESP_OK when
+ * cancellation was scheduled, ESP_ERR_INVALID_STATE when no prompt is
+ * pending/active. Host CANCEL/reset/suspend paths use this to avoid leaving a
+ * stuck modal prompt.
+ */
+esp_err_t fido_ui_prompt_cancel(void);
 
 /**
  * @brief Route a local input event to the active prompt.

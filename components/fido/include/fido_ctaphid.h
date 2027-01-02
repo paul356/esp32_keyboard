@@ -70,8 +70,7 @@ extern "C" {
 
 typedef uint32_t (*fido_ctaphid_rng_fn)(void *ctx);
 
-/*
- * Handler for complete reassembled MSG/CBOR requests.
+/* Handler for complete reassembled MSG/CBOR requests.
  *
  * Handlers are invoked by the transport glue in task context, outside any
  * critical section. The request and response buffers are owned by the
@@ -84,7 +83,13 @@ typedef uint32_t (*fido_ctaphid_rng_fn)(void *ctx);
  * Return a non-zero CTAPHID error code to send an ERROR response. Values
  * outside the CTAPHID error range are mapped to FIDO_CTAPHID_ERR_OTHER.
  * Invalid output lengths are mapped to FIDO_CTAPHID_ERR_OTHER.
+ *
+ * Return FIDO_CTAPHID_HANDLER_DEFER to indicate the request was handed to a
+ * worker and the response will be supplied later through the glue's deferred
+ * response API. The dispatch stays claimed (CHANNEL_BUSY for new requests)
+ * until the glue completes and releases it.
  */
+#define FIDO_CTAPHID_HANDLER_DEFER (-2147483647)
 typedef int (*fido_ctaphid_handler_fn)(
     void *ctx,
     uint32_t cid,
@@ -175,9 +180,16 @@ bool fido_ctaphid_claim_dispatch(fido_ctaphid_t *t,
                                  fido_ctaphid_dispatch_t *dispatch);
 bool fido_ctaphid_complete_dispatch(fido_ctaphid_t *t, int handler_rc,
                                     uint16_t resp_len);
+/* Complete a claimed dispatch using an external response buffer (used for
+ * asynchronous/deferred responses). The buffer is only read during the call
+ * and copied into the transport TX queue. */
+bool fido_ctaphid_complete_dispatch_with(fido_ctaphid_t *t, int handler_rc,
+                                         const uint8_t *resp,
+                                         uint16_t resp_len);
 void fido_ctaphid_zeroize_dispatch_buffers(fido_ctaphid_t *t);
 void fido_ctaphid_release_dispatch(fido_ctaphid_t *t);
 bool fido_ctaphid_dispatch_busy(const fido_ctaphid_t *t);
+bool fido_ctaphid_dispatch_cancelled(const fido_ctaphid_t *t);
 
 /* Queue a device-to-host KEEPALIVE initial packet (status 1 or 2). */
 bool fido_ctaphid_enqueue_keepalive(fido_ctaphid_t *t, uint32_t cid, uint8_t status);
