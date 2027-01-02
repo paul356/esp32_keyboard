@@ -12,10 +12,11 @@
 
 _Static_assert(FIDO_SERVICE_WORKER_STACK_SIZE >= 12288u,
                "U2F worker stack must retain measured crypto/X.509 margin");
-_Static_assert(FIDO_SERVICE_MAX_REQUEST == 1024u,
-               "request bound must match U2F APDU bound");
-_Static_assert(FIDO_SERVICE_MAX_RESPONSE >= 850u,
-               "response buffer must fit maximum REGISTER response");
+_Static_assert(FIDO_SERVICE_MAX_REQUEST == FIDO_CTAP2_MAX_REQUEST,
+               "request bound must match CTAPHID/CTAP2 bound");
+_Static_assert(FIDO_SERVICE_MAX_RESPONSE == FIDO_CTAP2_MAX_RESPONSE &&
+                   FIDO_SERVICE_MAX_RESPONSE >= 1024u,
+               "response buffer must fit U2F and CTAP2 responses");
 _Static_assert(FIDO_SERVICE_KEEPALIVE_INTERVAL_US == 100000u,
                "keepalive cadence is part of the CTAPHID contract");
 
@@ -167,6 +168,10 @@ static int core_worker_perform_reset(fido_service_core_t *core)
 {
     int rc = fido_store_reset(&core->store);
     if (rc == FIDO_OK) {
+        /* The per-boot key agreement keypair is not persisted; drop it with
+         * the old identity so the next getKeyAgreement/hmac-secret use
+         * generates a fresh key. */
+        fido_ctap2_key_agreement_zeroize(&core->ctap2_key_agreement);
         core_publish_store_status(core, FIDO_SERVICE_INITIALIZING);
         rc = fido_store_init(&core->store, &core->ops, &core->rng);
     }
@@ -238,11 +243,9 @@ static fido_u2f_up_result_t core_map_up_result(int result)
 
 static fido_u2f_up_result_t core_wait_for_user_presence(
     fido_service_core_t *core, uint32_t cid, uint32_t epoch,
-    fido_u2f_action_t action, const uint8_t app_hash[FIDO_APP_HASH_SIZE])
+    fido_service_action_t core_action,
+    const uint8_t app_hash[FIDO_APP_HASH_SIZE])
 {
-    fido_service_action_t core_action =
-        action == FIDO_U2F_ACTION_REGISTER ? FIDO_SERVICE_ACTION_REGISTER
-                                           : FIDO_SERVICE_ACTION_LOGIN;
     uint32_t token = core->next_prompt_token + 1u;
     if (token == 0u) {
         token = 1u;
@@ -351,17 +354,19 @@ static bool core_respond_session(fido_service_core_t *core, uint32_t cid,
 static void core_finish_worker_request(fido_service_core_t *core)
 {
     fido_u2f_session_zeroize(&core->session);
+    fido_ctap2_session_zeroize(&core->ctap2_session);
     fido_zeroize(core->req, sizeof(core->req));
     fido_zeroize(core->resp, sizeof(core->resp));
     core->req_cid = 0u;
     core->req_len = 0u;
     core->req_epoch = 0u;
+    core->req_cmd = 0u;
     fido_zeroize(&core->counter_ctx, sizeof(core->counter_ctx));
     __atomic_store_n(&core->active_prompt_token, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&core->busy, false, __ATOMIC_RELEASE);
 }
 
-static void core_worker_process_request(fido_service_core_t *core)
+static void core_worker_process_u2f_request(fido_service_core_t *core)
 {
     uint32_t cid = core->req_cid;
     uint16_t req_len = core->req_len;
@@ -431,8 +436,11 @@ static void core_worker_process_request(fido_service_core_t *core)
     }
     uint8_t app_copy[FIDO_APP_HASH_SIZE];
     memcpy(app_copy, app_hash, sizeof(app_copy));
+    fido_service_action_t core_action =
+        action == FIDO_U2F_ACTION_REGISTER ? FIDO_SERVICE_ACTION_REGISTER
+                                           : FIDO_SERVICE_ACTION_LOGIN;
     fido_u2f_up_result_t up =
-        core_wait_for_user_presence(core, cid, epoch, action, app_copy);
+        core_wait_for_user_presence(core, cid, epoch, core_action, app_copy);
     fido_zeroize(app_copy, sizeof(app_copy));
 
     uint32_t prompt_status =
@@ -468,6 +476,194 @@ static void core_worker_process_request(fido_service_core_t *core)
         core->plat.report_outcome(core->plat.ctx, success);
     }
     core_finish_worker_request(core);
+}
+
+static fido_ctap2_up_result_t core_map_ctap2_up_result(
+    fido_u2f_up_result_t up)
+{
+    switch (up) {
+    case FIDO_U2F_UP_CONFIRMED:
+        return FIDO_CTAP2_UP_CONFIRMED;
+    case FIDO_U2F_UP_CANCELLED:
+        return FIDO_CTAP2_UP_CANCELLED;
+    case FIDO_U2F_UP_TIMED_OUT:
+        return FIDO_CTAP2_UP_TIMED_OUT;
+    case FIDO_U2F_UP_DECLINED:
+        return FIDO_CTAP2_UP_DECLINED;
+    case FIDO_U2F_UP_ERROR:
+    default:
+        return FIDO_CTAP2_UP_ERROR;
+    }
+}
+
+static bool core_respond_ctap2_session(fido_service_core_t *core,
+                                       uint32_t cid, uint32_t epoch)
+{
+    if (!core_request_current(core, epoch)) {
+        return false;
+    }
+    uint16_t len = 0u;
+    const uint8_t *resp =
+        fido_ctap2_session_response(&core->ctap2_session, &len);
+    if (core->plat.deferred_respond == NULL) {
+        return false;
+    }
+    if (resp == NULL || len > sizeof(core->resp)) {
+        (void)core->plat.deferred_respond(core->plat.ctx, cid,
+                                           FIDO_CTAPHID_ERR_OTHER, NULL, 0u);
+        return false;
+    }
+    memcpy(core->resp, resp, len);
+    bool accepted = core->plat.deferred_respond(core->plat.ctx, cid, 0,
+                                                core->resp, len);
+    bool success = accepted && len >= 1u &&
+                   core->resp[0] == (uint8_t)FIDO_CTAP2_OK;
+    fido_zeroize(core->resp, sizeof(core->resp));
+    return success;
+}
+
+static void core_worker_process_ctap2_request(fido_service_core_t *core)
+{
+    uint32_t cid = core->req_cid;
+    uint16_t req_len = core->req_len;
+    uint32_t epoch = core->req_epoch;
+    bool epoch_ok = core_epoch_current(core, epoch);
+
+    fido_ctap2_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.enabled = core->store.enabled;
+    ctx.storage_ok = core->store.initialized && core->store.storage_ok;
+    if (ctx.storage_ok) {
+        ctx.master_key = core->store.master_key;
+    }
+    ctx.rng = core->rng;
+    ctx.key_agreement = &core->ctap2_key_agreement;
+    core->counter_ctx.core = core;
+    core->counter_ctx.epoch = epoch;
+    ctx.counter_next = core_counter_next;
+    ctx.counter_ctx = &core->counter_ctx;
+
+    if (!epoch_ok) {
+        core_finish_worker_request(core);
+        return;
+    }
+
+    fido_ctap2_start_result_t start = fido_ctap2_start(
+        &core->ctap2_session, &ctx, core->req, req_len);
+    fido_zeroize(core->req, sizeof(core->req));
+    core->req_len = 0u;
+
+    if (start == FIDO_CTAP2_START_RESPONSE) {
+        (void)core_respond_ctap2_session(core, cid, epoch);
+        core_finish_worker_request(core);
+        return;
+    }
+    if (start != FIDO_CTAP2_START_NEED_PRESENCE) {
+        if (core_request_current(core, epoch) &&
+            core->plat.deferred_respond != NULL) {
+            (void)core->plat.deferred_respond(
+                core->plat.ctx, cid, FIDO_CTAPHID_ERR_OTHER, NULL, 0u);
+        }
+        core_finish_worker_request(core);
+        return;
+    }
+    if (!core_request_current(core, epoch)) {
+        core_finish_worker_request(core);
+        return;
+    }
+
+    fido_ctap2_action_t action = fido_ctap2_session_action(
+        &core->ctap2_session);
+    const uint8_t *rp_hash = fido_ctap2_session_rp_hash(
+        &core->ctap2_session);
+    fido_service_action_t core_action = FIDO_SERVICE_ACTION_CTAP2_LOGIN;
+    if (action == FIDO_CTAP2_ACTION_MAKE_CREDENTIAL) {
+        core_action = FIDO_SERVICE_ACTION_CTAP2_REGISTER;
+    } else if (action == FIDO_CTAP2_ACTION_RESET) {
+        core_action = FIDO_SERVICE_ACTION_CTAP2_RESET;
+    } else if (action != FIDO_CTAP2_ACTION_GET_ASSERTION) {
+        if (core_request_current(core, epoch) &&
+            core->plat.deferred_respond != NULL) {
+            (void)core->plat.deferred_respond(
+                core->plat.ctx, cid, FIDO_CTAPHID_ERR_OTHER, NULL, 0u);
+        }
+        core_finish_worker_request(core);
+        return;
+    }
+    if (rp_hash == NULL) {
+        if (core_request_current(core, epoch) &&
+            core->plat.deferred_respond != NULL) {
+            (void)core->plat.deferred_respond(
+                core->plat.ctx, cid, FIDO_CTAPHID_ERR_OTHER, NULL, 0u);
+        }
+        core_finish_worker_request(core);
+        return;
+    }
+    uint8_t rp_copy[FIDO_APP_HASH_SIZE];
+    memcpy(rp_copy, rp_hash, sizeof(rp_copy));
+    fido_u2f_up_result_t up = core_wait_for_user_presence(
+        core, cid, epoch, core_action, rp_copy);
+    fido_zeroize(rp_copy, sizeof(rp_copy));
+
+    uint32_t prompt_status =
+        __atomic_load_n(&core->prompt_status, __ATOMIC_ACQUIRE);
+    bool prompt_confirmed =
+        prompt_status ==
+        (uint32_t)FIDO_SERVICE_PROMPT_CONFIRMED + 1u;
+    bool confirmed = (up == FIDO_U2F_UP_CONFIRMED) || prompt_confirmed;
+    if (!core_request_current(core, epoch)) {
+        if (confirmed && core->plat.report_outcome != NULL) {
+            core->plat.report_outcome(core->plat.ctx, false);
+        }
+        core_finish_worker_request(core);
+        return;
+    }
+
+    if (action == FIDO_CTAP2_ACTION_RESET) {
+        if (up == FIDO_U2F_UP_CONFIRMED) {
+            int reset_rc = core_worker_perform_reset(core);
+            if (reset_rc == FIDO_OK) {
+                (void)fido_ctap2_confirm(&core->ctap2_session,
+                                         FIDO_CTAP2_UP_CONFIRMED);
+            } else {
+                fido_ctap2_set_status(&core->ctap2_session,
+                                      FIDO_CTAP2_ERR_OTHER);
+            }
+        } else {
+            (void)fido_ctap2_confirm(&core->ctap2_session,
+                                     core_map_ctap2_up_result(up));
+        }
+    } else {
+        int confirm_rc = fido_ctap2_confirm(
+            &core->ctap2_session, core_map_ctap2_up_result(up));
+        if (confirm_rc != FIDO_OK) {
+            if (core_request_current(core, epoch) &&
+                core->plat.deferred_respond != NULL) {
+                (void)core->plat.deferred_respond(
+                    core->plat.ctx, cid, FIDO_CTAPHID_ERR_OTHER, NULL, 0u);
+            }
+            if (confirmed && core->plat.report_outcome != NULL) {
+                core->plat.report_outcome(core->plat.ctx, false);
+            }
+            core_finish_worker_request(core);
+            return;
+        }
+    }
+
+    bool success = core_respond_ctap2_session(core, cid, epoch);
+    if (confirmed && core->plat.report_outcome != NULL) {
+        core->plat.report_outcome(core->plat.ctx, success);
+    }
+    core_finish_worker_request(core);
+}
+
+static void core_worker_process_request(fido_service_core_t *core)
+{
+    if (core->req_cmd == FIDO_CTAPHID_CMD_CBOR) {
+        core_worker_process_ctap2_request(core);
+    } else {
+        core_worker_process_u2f_request(core);
+    }
 }
 
 unsigned fido_service_core_worker_run_pending(fido_service_core_t *core)
@@ -542,16 +738,24 @@ int fido_service_core_handle_ctaphid(fido_service_core_t *core, uint32_t cid,
         return FIDO_CTAPHID_ERR_OTHER;
     }
     *resp_len = 0u;
-    if (cmd != FIDO_CTAPHID_CMD_MSG) {
-        /* CTAP2/CBOR and all other commands remain unsupported. */
+    if (cmd != FIDO_CTAPHID_CMD_MSG && cmd != FIDO_CTAPHID_CMD_CBOR) {
         return FIDO_CTAPHID_ERR_INVALID_COMMAND;
     }
     if (req == NULL && req_len > 0u) {
         return FIDO_CTAPHID_ERR_INVALID_LENGTH;
     }
-    if (req_len > FIDO_SERVICE_MAX_REQUEST) {
+    if (cmd == FIDO_CTAPHID_CMD_MSG && req_len > FIDO_U2F_MAX_APDU) {
         return core_immediate_sw(resp, resp_cap, resp_len,
                                  FIDO_U2F_SW_WRONG_LENGTH);
+    }
+    if (cmd == FIDO_CTAPHID_CMD_CBOR &&
+        req_len > FIDO_SERVICE_MAX_REQUEST) {
+        if (resp == NULL || resp_len == NULL || resp_cap < 1u) {
+            return FIDO_CTAPHID_ERR_OTHER;
+        }
+        resp[0] = (uint8_t)FIDO_CTAP2_ERR_REQUEST_TOO_LARGE;
+        *resp_len = 1u;
+        return 0;
     }
     if (core == NULL || !core->configured) {
         return FIDO_CTAPHID_ERR_OTHER;
@@ -571,6 +775,7 @@ int fido_service_core_handle_ctaphid(fido_service_core_t *core, uint32_t cid,
         memcpy(core->req, req, req_len);
     }
     core->req_len = req_len;
+    core->req_cmd = cmd;
     core->req_cid = cid;
     core->req_epoch = __atomic_load_n(&core->state_epoch, __ATOMIC_ACQUIRE);
     return FIDO_CTAPHID_HANDLER_DEFER;

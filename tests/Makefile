@@ -37,6 +37,12 @@ FIDO_U2F_SRCS = ../components/fido_u2f/fido_common.c \
                 ../components/fido_u2f/fido_store.c \
                 ../components/fido_u2f/fido_u2f.c
 FIDO_U2F_INCLUDES = -I../components/fido_u2f/include
+FIDO_CTAP2_SRCS = ../components/fido_ctap2/fido_ctap2_cbor.c \
+                  ../components/fido_ctap2/fido_ctap2_crypto.c \
+                  ../components/fido_ctap2/fido_ctap2_cred.c \
+                  ../components/fido_ctap2/fido_ctap2.c \
+                  ../components/fido_ctap2/fido_ed25519.c
+FIDO_CTAP2_INCLUDES = -I../components/fido_ctap2/include
 FIDO_U2F_TEST_CFLAGS = $(CFLAGS) -Wno-unused-function \
                        -DMBEDTLS_CONFIG_FILE='"mbedtls_host_config.h"'
 BLE_EVENTS_SRC = ../components/ble/ble_events.c
@@ -120,7 +126,8 @@ TEST_BINS = test_ble_recovery_policy test_ble_adv_fsm test_ble_adv_sequencer tes
             test_password_manager test_password_admin test_password_backup test_password_restore test_password_setup_policy \
             test_password_picker_policy test_function_key test_menu_state_timeout \
             test_menu_enter_feedback test_password_gui_timeout test_fido_ui \
-            test_fido_ctaphid test_fido_usb
+            test_fido_ctaphid test_fido_usb test_fido_ctap2_cbor \
+            test_fido_ed25519
 MBEDTLS_HOST_OK := $(and $(MBEDTLS_HOST_DIR),$(wildcard $(MBEDTLS_HOST_DIR)/include/mbedtls/gcm.h),$(wildcard $(MBEDTLS_HOST_DIR)/library/gcm.c))
 ifeq ($(MBEDTLS_HOST_OK),)
 TEST_BINS += test_password_crypto_unavailable test_fido_crypto_unavailable
@@ -128,11 +135,11 @@ CRYPTO_TEST_CMD = ./test_password_crypto_unavailable
 FIDO_CRYPTO_TEST_CMD = ./test_fido_crypto_unavailable
 else
 TEST_BINS += test_password_crypto test_fido_keyhandle test_fido_attest \
-             test_fido_store test_fido_u2f test_fido_service
+             test_fido_store test_fido_u2f test_fido_service test_fido_ctap2
 CRYPTO_TEST_CMD = ./test_password_crypto
 FIDO_CRYPTO_TEST_CMD = ./test_fido_keyhandle && ./test_fido_attest && \
                       ./test_fido_store && ./test_fido_u2f && \
-                      ./test_fido_service
+                      ./test_fido_service && ./test_fido_ctap2
 endif
 
 .PHONY: all test check clean profile-password test_password_crypto_unavailable \
@@ -348,15 +355,38 @@ test_fido_u2f: test_fido_u2f.c $(FIDO_U2F_SRCS) \
 		-I$(MBEDTLS_HOST_DIR)/include $(FIDO_U2F_SRCS) $(MBEDTLS_HOST_SRCS) \
 		test_fido_u2f.c -o $@
 
+test_fido_ctap2_cbor: test_fido_ctap2_cbor.c \
+                      ../components/fido_ctap2/fido_ctap2_cbor.c \
+                      ../components/fido_ctap2/include/fido_ctap2_cbor.h
+	$(CC) $(CFLAGS) -I../components/fido_ctap2/include \
+		../components/fido_ctap2/fido_ctap2_cbor.c test_fido_ctap2_cbor.c \
+		-o $@
+
+test_fido_ed25519: test_fido_ed25519.c ../components/fido_ctap2/fido_ed25519.c \
+                   ../components/fido_ctap2/include/fido_ed25519.h
+	$(CC) $(CFLAGS) -I../components/fido_ctap2/include \
+		../components/fido_ctap2/fido_ed25519.c test_fido_ed25519.c -o $@
+
+test_fido_ctap2: test_fido_ctap2.c $(FIDO_U2F_SRCS) $(FIDO_CTAP2_SRCS) \
+                 ../components/fido_ctap2/include/fido_ctap2.h \
+                 ../components/fido_ctap2/include/fido_ctap2_cbor.h \
+                 ../components/fido_ctap2/include/fido_ctap2_crypto.h \
+                 ../components/fido_ctap2/include/fido_ctap2_cred.h \
+                 mbedtls_host_config.h
+	$(CC) $(FIDO_U2F_TEST_CFLAGS) -I. $(FIDO_U2F_INCLUDES) \
+		$(FIDO_CTAP2_INCLUDES) -I$(MBEDTLS_HOST_DIR)/include \
+		$(FIDO_U2F_SRCS) $(FIDO_CTAP2_SRCS) $(MBEDTLS_HOST_SRCS) \
+		test_fido_ctap2.c -o $@
+
 test_fido_service: test_fido_service.c ../components/fido_service/fido_service_core.c \
                    ../components/fido_service/include/fido_service_core.h \
                    ../components/fido/include/fido_ctaphid.h \
                    mbedtls_host_config.h
-	$(CC) $(FIDO_U2F_TEST_CFLAGS) -I. $(FIDO_U2F_INCLUDES) \
+	$(CC) $(FIDO_U2F_TEST_CFLAGS) -I. $(FIDO_U2F_INCLUDES) $(FIDO_CTAP2_INCLUDES) \
 		-I../components/fido_service/include -I../components/fido/include \
 		-I$(MBEDTLS_HOST_DIR)/include \
 		../components/fido_service/fido_service_core.c $(FIDO_U2F_SRCS) \
-		$(MBEDTLS_HOST_SRCS) test_fido_service.c -o $@
+		$(FIDO_CTAP2_SRCS) $(MBEDTLS_HOST_SRCS) test_fido_service.c -o $@
 
 test_ble_events_routing: test_ble_events_routing.c $(BLE_EVENTS_SRC) \
                          stubs/hal_ble.h stubs/esp_hidd.h stubs/esp_event.h \
@@ -499,6 +529,8 @@ test: $(TEST_BINS) check
 	./test_fido_ui
 	./test_fido_ctaphid
 	./test_fido_usb
+	./test_fido_ctap2_cbor
+	./test_fido_ed25519
 	$(CRYPTO_TEST_CMD)
 	$(FIDO_CRYPTO_TEST_CMD)
 
@@ -517,6 +549,7 @@ test_fido_crypto_unavailable:
 
 clean:
 	rm -f $(TEST_BINS) test_password_crypto test_fido_keyhandle test_fido_attest \
-		test_fido_store test_fido_u2f test_fido_service test_password_profile $(BLE_SECURITY_WRAP_OBJ) \
+		test_fido_store test_fido_u2f test_fido_service test_fido_ctap2 \
+		test_password_profile $(BLE_SECURITY_WRAP_OBJ) \
 		$(BLE_SECURITY_WRAP_AR) test_ble_hid_security_link.o \
 		test_ble_hid_security_link_caller.o

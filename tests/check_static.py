@@ -6673,15 +6673,19 @@ def check_fido_u2f_invariants(root, errors):
 
     # Firmware glue: NVS adapter, UI backend, deferred worker, cancel/epoch.
     svc_cmake = svc_cmake_path.read_text(encoding="utf-8")
-    for dep in ("fido", "fido_u2f", "display", "mbedtls", "nvs_flash", "freertos"):
+    for dep in ("fido", "fido_u2f", "fido_ctap2", "display", "mbedtls",
+                "nvs_flash", "freertos"):
         if not re.search(r"\bREQUIRES\b[^\n]*\b" + dep + r"\b", svc_cmake):
             errors.append(f"fido_service/CMakeLists.txt: missing REQUIRES {dep}")
     if "fido_service.c" not in svc_cmake:
         errors.append("fido_service/CMakeLists.txt: missing fido_service.c")
     if "fido_service_core.c" not in svc_cmake:
         errors.append("fido_service/CMakeLists.txt: missing fido_service_core.c")
+    ct2_cmake_path = root / "components" / "fido_ctap2" / "CMakeLists.txt"
+    ct2_cmake = ct2_cmake_path.read_text(encoding="utf-8") if ct2_cmake_path.is_file() else ""
     for cmake_name, cmake_text in (("fido_service/CMakeLists.txt", svc_cmake),
-                                   ("fido_u2f/CMakeLists.txt", u2f_cmake)):
+                                   ("fido_u2f/CMakeLists.txt", u2f_cmake),
+                                   ("fido_ctap2/CMakeLists.txt", ct2_cmake)):
         if "-Wframe-larger-than=2048" not in cmake_text:
             errors.append(
                 f"{cmake_name}: missing -Wframe-larger-than=2048 stack frame guard"
@@ -6702,13 +6706,15 @@ def check_fido_u2f_invariants(root, errors):
         errors.append("fido_service_core.c: missing compile-time worker stack minimum")
     for macro, value in (("FIDO_SERVICE_KEEPALIVE_INTERVAL_US", "100000u"),
                          ("FIDO_SERVICE_CANCEL_WAIT_SLICES", "50u"),
-                         ("FIDO_SERVICE_MAX_REQUEST", "FIDO_U2F_MAX_APDU"),
-                         ("FIDO_SERVICE_MAX_RESPONSE", "1024u")):
+                         ("FIDO_SERVICE_MAX_REQUEST", "FIDO_CTAP2_MAX_REQUEST"),
+                         ("FIDO_SERVICE_MAX_RESPONSE", "FIDO_CTAP2_MAX_RESPONSE")):
         if not re.search(r"#\s*define\s+" + macro + r"\s+" + value + r"\b", svc_core_h):
             errors.append(f"fido_service_core.h: missing/incorrect constant {macro} {value}")
     for token in ("fido_store_init(", "fido_store_reset(", "fido_store_set_enabled(",
                   "fido_store_counter_next(", "fido_u2f_start(", "fido_u2f_confirm(",
-                  "fido_u2f_session_zeroize(", "FIDO_CTAPHID_HANDLER_DEFER",
+                  "fido_u2f_session_zeroize(", "fido_ctap2_start(",
+                  "fido_ctap2_confirm(", "fido_ctap2_session_zeroize(",
+                  "FIDO_CTAPHID_HANDLER_DEFER",
                   "FIDO_CTAPHID_STATUS_UP_NEEDED", "FIDO_SERVICE_CANCEL_WAIT_SLICES",
                   "FIDO_SERVICE_KEEPALIVE_INTERVAL_US"):
         if token not in svc_core_c:
@@ -6800,8 +6806,8 @@ def check_fido_u2f_invariants(root, errors):
             r"status->enabled\s*=\s*snap\.enabled",
             r"status->initializing\s*=\s*snap\.lifecycle\s*==\s*FIDO_SERVICE_INITIALIZING",
             r"status->storage_ok\s*=\s*snap\.storage_ok",
-            r"status->ctap2_supported\s*=\s*false",
-            r"status->ctap2_enabled\s*=\s*false",
+            r"status->ctap2_supported\s*=\s*true",
+            r"status->ctap2_enabled\s*=\s*snap\.enabled",
             r"status->pin_supported\s*=\s*false",
             r"status->pin_set\s*=\s*false",
             r"status->pin_locked\s*=\s*false",
@@ -6915,8 +6921,10 @@ def check_fido_u2f_invariants(root, errors):
         errors.append("fido_service_core.c: missing CTAPHID handler")
     else:
         for token in ("cmd != FIDO_CTAPHID_CMD_MSG",
+                      "FIDO_CTAPHID_CMD_CBOR",
                       "FIDO_CTAPHID_ERR_INVALID_COMMAND",
                       "req_len > FIDO_SERVICE_MAX_REQUEST",
+                      "FIDO_CTAP2_ERR_REQUEST_TOO_LARGE",
                       "FIDO_U2F_SW_WRONG_LENGTH",
                       "FIDO_CTAPHID_HANDLER_DEFER",
                       "__atomic_compare_exchange_n(&core->busy",
@@ -6948,30 +6956,57 @@ def check_fido_u2f_invariants(root, errors):
             "active_prompt_token" not in prompt_trampoline:
         errors.append("fido_service_core.c: prompt callback must validate token and CAS "
                       "exactly one terminal result")
-    core_process = _c_function_body(svc_core_c, "core_worker_process_request")
-    if core_process is None:
+    core_dispatch = _c_function_body(svc_core_c, "core_worker_process_request")
+    if core_dispatch is None:
         errors.append("fido_service_core.c: missing core_worker_process_request")
+    else:
+        for token in ("FIDO_CTAPHID_CMD_CBOR", "core_worker_process_ctap2_request",
+                      "core_worker_process_u2f_request"):
+            if token not in core_dispatch:
+                errors.append(f"fido_service_core.c: request dispatcher missing {token}")
+    core_process = _c_function_body(svc_core_c, "core_worker_process_u2f_request")
+    if core_process is None:
+        errors.append("fido_service_core.c: missing core_worker_process_u2f_request")
     else:
         for token in ("fido_u2f_start", "fido_u2f_confirm", "core_respond_session",
                       "core_wait_for_user_presence", "report_outcome",
-                      "core_finish_worker_request"):
+                      "core_finish_worker_request", "prompt_status",
+                      "report_outcome(core->plat.ctx, success)"):
             if token not in core_process:
-                errors.append(f"fido_service_core.c: worker process missing {token}")
-        if core_process.count("report_outcome(") < 3 or \
-                "report_outcome(core->plat.ctx, success)" not in core_process or \
-                "prompt_status" not in core_process:
-            errors.append("fido_service_core.c: outcome reporting must be tied to confirmed "
-                          "prompt status (success boolean from response)")
+                errors.append(f"fido_service_core.c: U2F worker process missing {token}")
+        if core_process.count("report_outcome(") < 3:
+            errors.append("fido_service_core.c: U2F outcome reporting must be tied to "
+                          "confirmed prompt status (success boolean from response)")
         for forbidden in ("xSemaphore", "ulTaskNotifyTake", "fido_store_reset"):
             if forbidden in core_process:
                 errors.append("fido_service_core.c: worker process must not block on RTOS")
+    core_process_ct2 = _c_function_body(svc_core_c,
+                                        "core_worker_process_ctap2_request")
+    if core_process_ct2 is None:
+        errors.append("fido_service_core.c: missing core_worker_process_ctap2_request")
+    else:
+        for token in ("fido_ctap2_start", "fido_ctap2_confirm",
+                      "core_respond_ctap2_session", "core_wait_for_user_presence",
+                      "core_worker_perform_reset", "report_outcome",
+                      "core_finish_worker_request", "prompt_status",
+                      "report_outcome(core->plat.ctx, success)"):
+            if token not in core_process_ct2:
+                errors.append(f"fido_service_core.c: CTAP2 worker process missing {token}")
+        if core_process_ct2.count("report_outcome(") < 3:
+            errors.append("fido_service_core.c: CTAP2 outcome reporting must be tied to "
+                          "confirmed prompt status (success boolean from response)")
+        for forbidden in ("xSemaphore", "ulTaskNotifyTake", "fido_store_reset"):
+            if forbidden in core_process_ct2:
+                errors.append("fido_service_core.c: worker process must not block on RTOS")
     clear_core = _c_function_body(svc_core_c, "core_finish_worker_request")
     if clear_core is None or "fido_u2f_session_zeroize" not in clear_core or \
+            "fido_ctap2_session_zeroize" not in clear_core or \
             any(tok not in clear_core for tok in (
                 "fido_zeroize(core->req", "fido_zeroize(core->resp",
-                "fido_zeroize(&core->counter_ctx", "active_prompt_token")):
-        errors.append("fido_service_core.c: request cleanup must zeroize session/req/resp/"
-                      "counter and clear prompt token")
+                "fido_zeroize(&core->counter_ctx", "active_prompt_token",
+                "core->req_cmd = 0u")):
+        errors.append("fido_service_core.c: request cleanup must zeroize U2F/CTAP2 "
+                      "sessions/req/resp/counter and clear prompt token")
     core_status = _c_function_body(svc_core_c, "fido_service_core_get_status")
     if core_status is None:
         errors.append("fido_service_core.c: missing get_status")
@@ -6984,13 +7019,27 @@ def check_fido_u2f_invariants(root, errors):
             "FIDO_SERVICE_STORAGE_ERROR" not in svc_core_h or \
             "FIDO_SERVICE_RESETTING" not in svc_core_h:
         errors.append("fido_service_core.h: missing lifecycle states")
-    # No CTAP2/CBOR/ed25519/PIN implementation and no secret logging.
-    for label, code in (("fido_service.c", svc_c), ("fido_service_core.c", svc_core_c),
-                        ("fido_u2f.c", u2f_c), ("fido_u2f.h", strip_c(u2f_h))):
-        for token in (r"FIDO_CTAPHID_CMD_CBOR", r"\bcbor_", r"\bed25519\b",
-                      r"\bclientpin\b", r"\bctap2_init\b"):
+    # Glue delegates to the core; the core delegates protocol/crypto work to
+    # the pure fido_ctap2 / fido_u2f engines. PIN/clientPIN, resident keys and
+    # credential management remain out of scope everywhere.
+    for label, code, tokens in (
+        ("fido_service.c", svc_c,
+         (r"\bfido_ctap2_", r"\bfido_cbor_", r"\bfido_ed25519_",
+          r"\bclientpin\b", r"\bctap2_init\b")),
+        ("fido_service_core.c", svc_core_c,
+         (r"\bclientpin\b", r"\bctap2_init\b", r"\bfido_ed25519_",
+          r"\bmbedtls_", r"\bfido_cbor_", r"\bfido_ctap2_cred",
+          r"\bfido_ctap2_crypto", r"\bfido_ctap2_cbor")),
+        ("fido_u2f.c", u2f_c,
+         (r"FIDO_CTAPHID_CMD_CBOR", r"\bcbor_", r"\bed25519\b",
+          r"\bclientpin\b", r"\bctap2_init\b")),
+        ("fido_u2f.h", strip_c(u2f_h),
+         (r"FIDO_CTAPHID_CMD_CBOR", r"\bcbor_", r"\bed25519\b",
+          r"\bclientpin\b", r"\bctap2_init\b")),
+    ):
+        for token in tokens:
             if re.search(token, code, re.IGNORECASE):
-                errors.append(f"{label}: out-of-scope CTAP2/CBOR/PIN/ed25519 logic ({token})")
+                errors.append(f"{label}: out-of-scope PIN/resident/protocol logic ({token})")
     for log_line in re.findall(r"ESP_LOG[EWIDV]\([^;]*\);", svc_c_raw):
         low = log_line.lower()
         if any(bad in low for bad in ("master", "att_key", "att_cert",
@@ -7026,8 +7075,8 @@ def check_fido_u2f_invariants(root, errors):
                               f"work (found {forbidden})")
 
     # Deferred transport additions and existing invariants.
-    if not re.search(r"#\s*define\s+FIDO_USB_DEFERRED_RESPONSE_MAX\s+1024u?\b", usb_h):
-        errors.append("fido_usb.h: missing 1024-byte deferred response bound")
+    if not re.search(r"#\s*define\s+FIDO_USB_DEFERRED_RESPONSE_MAX\s+2048u?\b", usb_h):
+        errors.append("fido_usb.h: missing 2048-byte CTAP2 deferred response bound")
     for token in ("fido_usb_deferred_respond", "fido_usb_deferred_cancelled",
                   "fido_usb_set_deferred_notify"):
         if token not in usb_h or token not in usb_c:
@@ -7205,7 +7254,9 @@ def check_fido_u2f_invariants(root, errors):
 
     # Host test wiring and coverage markers.
     for test_name in ("test_fido_keyhandle", "test_fido_attest",
-                      "test_fido_store", "test_fido_u2f", "test_fido_service"):
+                      "test_fido_store", "test_fido_u2f", "test_fido_service",
+                      "test_fido_ctap2_cbor", "test_fido_ed25519",
+                      "test_fido_ctap2"):
         if not re.search(r"^" + test_name + r"\s*:", makefile_raw, re.MULTILINE):
             errors.append(f"tests/Makefile: missing {test_name} build target")
         if "./" + test_name not in makefile_raw:
@@ -7226,7 +7277,8 @@ def check_fido_u2f_invariants(root, errors):
     for macro in ("MBEDTLS_X509_CRT_WRITE_C", "MBEDTLS_X509_CREATE_C",
                   "MBEDTLS_ASN1_WRITE_C", "MBEDTLS_PK_WRITE_C",
                   "MBEDTLS_ECDSA_C", "MBEDTLS_ECDSA_DETERMINISTIC",
-                  "MBEDTLS_ECP_DP_SECP256R1_ENABLED"):
+                  "MBEDTLS_ECP_DP_SECP256R1_ENABLED",
+                  "MBEDTLS_CIPHER_MODE_CBC"):
         if macro not in mbedtls_cfg:
             errors.append(f"tests/mbedtls_host_config.h: missing {macro}")
 
@@ -7251,7 +7303,11 @@ def check_fido_u2f_invariants(root, errors):
                            "s_drv_post_fail", "fido_ui_poll", "menu_state_accept_keys",
                            "test_prompt_cancel_generations_and_reservation",
                            "fido_ui_test_prompt_reserved_hook",
-                           "s_reserved_hook_cancel_rc"),
+                           "s_reserved_hook_cancel_rc",
+                           "test_ctap2_prompt_actions_and_disabled_reset",
+                           "FIDO_UI_ACTION_CTAP2_REGISTER",
+                           "FIDO_UI_ACTION_CTAP2_LOGIN",
+                           "FIDO_UI_ACTION_CTAP2_RESET"),
         "test_fido_service.c": ("fido_service_core_worker_store_init",
                                 "fido_service_core_handle_ctaphid",
                                 "fido_service_core_get_status",
@@ -7265,7 +7321,41 @@ def check_fido_u2f_invariants(root, errors):
                                 "FIDO_SERVICE_CANCEL_WAIT_SLICES",
                                 "SCRIPT_TRANSPORT_CANCEL",
                                 "SCRIPT_RESET", "report_calls",
-                                "FIDO_U2F_SW_CONDITIONS_NOT_SATISFIED"),
+                                "FIDO_U2F_SW_CONDITIONS_NOT_SATISFIED",
+                                "getinfo_req",
+                                "FIDO_SERVICE_ACTION_CTAP2_REGISTER",
+                                "FIDO_SERVICE_ACTION_CTAP2_LOGIN",
+                                "FIDO_SERVICE_ACTION_CTAP2_RESET",
+                                "FIDO_CTAP2_ERR_NO_CREDENTIALS"),
+        "test_fido_ctap2_cbor.c": ("FIDO_CBOR_ERR_NONCANONICAL",
+                                   "FIDO_CBOR_ERR_DUPLICATE_KEY",
+                                   "FIDO_CBOR_ERR_UTF8",
+                                   "FIDO_CBOR_ERR_LIMIT",
+                                   "FIDO_CBOR_MAX_BYTES", "7609", "7610",
+                                   "FIDO_CBOR_MAX_DEPTH",
+                                   "tag_only", "tag_map_key", "tag_map_value",
+                                   "tag_array_elem", "key64", "key65",
+                                   "fido_cbor_validate", "fido_cbor_write_map"),
+        "test_fido_ed25519.c": ("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+                                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                                "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+                                "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+                                "test_strict_verification", "NONCANON_ID",
+                                "SIGNBIT_ID", "ORDER8",
+                                "fido_ed25519_sign", "fido_ed25519_verify"),
+        "test_fido_ctap2.c": ("GETINFO_RESP", "GETKEYAGREEMENT_RESP",
+                              "CLIENTPIN_SUBCMD_GET_KEY_AGREEMENT",
+                              "INVALID_SUBCOMMAND", "ED_HANDLE_HMAC",
+                              "ES_HANDLE_HMAC", "CRED_HANDLE_RANDOM",
+                              "HMAC_AUTHDATA32", "HMAC_AUTHDATA64",
+                              "HMAC_CIPHERTEXT32", "CREDENTIAL_EXCLUDED",
+                              "USER_ACTION_TIMEOUT", "NO_CREDENTIALS",
+                              "check_getinfo_contract",
+                              "futureOption",
+                              "excluded_ups",
+                              "fido_ctap2_start", "fido_ctap2_confirm",
+                              "fido_ctap2_cred_unwrap",
+                              "fido_ctap2_aes256_cbc_decrypt"),
     }
     for filename, tokens in test_expectations.items():
         path = root / "tests" / filename
@@ -7276,6 +7366,10 @@ def check_fido_u2f_invariants(root, errors):
         for token in tokens:
             if token not in content:
                 errors.append(f"tests/{filename}: missing test coverage marker {token}")
+        if filename == "test_fido_ctap2.c":
+            for forbidden in ("FIDO_CTAP2_MIN_PIN_LENGTH", "minPINLength"):
+                if forbidden in content:
+                    errors.append(f"tests/{filename}: forbidden getInfo key 13 marker {forbidden!r}")
 
     # Documentation: feature, security prototype warning, OpenSSH steps,
     # limitations and honest no-hardware validation disclosure.
@@ -7310,6 +7404,242 @@ def check_fido_u2f_invariants(root, errors):
                       "fido_ui_prompt_report_outcome"):
             if token not in low:
                 errors.append(f"{name}: missing worker/cancel/outcome documentation token {token!r}")
+        for token in ("hmac-secret", "eddsa", "getinfo",
+                      "makecredential", "getassertion", "authenticatorreset",
+                      "clientpin", "getkeyagreement", "invalid_subcommand",
+                      "pinuvauthprotocols", "key 13",
+                      "invalid_option", "unsupported_option",
+                      "credential_excluded",
+                      "saltauth", "sha-256", "hmac-sha256",
+                      "credrandomwithuv", "credrandomwithoutuv",
+                      "aes-256-cbc", "zero iv", "resident", "none", "161",
+                      "iram", "16,383", "16,384", "5.4.4", "5.4.3",
+                      "fido-c2-v1", "openSSH_9.2p1 Debian-2+deb12u10, OpenSSL 3.0.22 25 Aug 2026".lower(),
+                      "ssh-keygen -t ed25519-sk", "ssh-add",
+                      "non-resident", "not run", "0x3e"):
+            if token not in low:
+                errors.append(f"{name}: missing CTAP2 documentation token {token!r}")
+        for forbidden in ("clientpin:false", "minpinlength", "min_pin_length",
+                          "pinuvautprotocols` is omitted",
+                          "pinuvautprotocols` is not advertised",
+                          "不广播 `pinuvautprotocols`"):
+            if forbidden in low:
+                errors.append(f"{name}: forbidden stale getInfo documentation text {forbidden!r}")
+
+
+def check_fido_ctap2_invariants(root, errors):
+    base = root / "components" / "fido_ctap2"
+    names = ("fido_ctap2.c", "fido_ctap2_cbor.c", "fido_ctap2_crypto.c",
+             "fido_ctap2_cred.c", "fido_ed25519.c")
+    headers = ("fido_ctap2.h", "fido_ctap2_cbor.h", "fido_ctap2_crypto.h",
+               "fido_ctap2_cred.h", "fido_ed25519.h")
+    raw = {}
+    for name in names:
+        path = base / name
+        if not path.is_file():
+            errors.append(f"fido_ctap2: missing {name}")
+        else:
+            raw[name] = path.read_text(encoding="utf-8")
+    for name in headers:
+        path = base / "include" / name
+        if not path.is_file():
+            errors.append(f"fido_ctap2: missing include/{name}")
+        else:
+            raw[name] = path.read_text(encoding="utf-8")
+    if len(raw) != len(names) + len(headers):
+        return
+    # Pure host-testable component: no ESP-IDF/RTOS/NVS/UI/USB includes.
+    for name in names:
+        for inc in re.findall(r"#\s*include\s*[<\"]([^>\"]+)[>\"]",
+                              raw[name]):
+            low = inc.lower()
+            if any(tok in low for tok in ("esp_", "freertos", "nvs", "lvgl",
+                                          "tinyusb", "fido_usb", "fido_ui",
+                                          "fido_service")):
+                errors.append(f"fido_ctap2/{name}: non-pure include {inc!r}")
+    cbor_h = raw["fido_ctap2_cbor.h"]
+    for pattern in (r"#define FIDO_CBOR_MAX_BYTES 7609u",
+                    r"#define FIDO_CBOR_MAX_DEPTH 4u",
+                    r"#define FIDO_CBOR_MAX_ITEMS 256u",
+                    r"#define FIDO_CBOR_MAX_KEY_BYTES 64u"):
+        if not re.search(pattern.replace(" ", r"\s+"), cbor_h):
+            errors.append(f"fido_ctap2_cbor.h: missing limit {pattern}")
+    ct2_h = raw["fido_ctap2.h"]
+    for pattern in (r"#define FIDO_CTAP2_MAX_REQUEST FIDO_CBOR_MAX_BYTES",
+                    r"#define FIDO_CTAP2_MAX_RESPONSE 2048u",
+                    r"#define FIDO_CTAP2_MAX_CREDENTIAL_COUNT 8u",
+                    r"#define FIDO_CTAP2_MAX_CREDENTIAL_ID_LENGTH FIDO_CTAP2_CRED_ID_SIZE",
+                    r"#define FIDO_CTAP2_CLIENTPIN_SUBCMD_GET_KEY_AGREEMENT 0x02u",
+                    r"#define FIDO_CTAP2_ERR_INVALID_SUBCOMMAND 0x3Eu",
+                    r"#define FIDO_CTAP2_ERR_CREDENTIAL_EXCLUDED 0x19u",
+                    r"#define FIDO_CTAP2_ERR_PIN_REQUIRED 0x36u"):
+        if not re.search(pattern.replace(" ", r"\s+"), ct2_h):
+            errors.append(f"fido_ctap2.h: missing constant {pattern}")
+    ct2_raw = raw["fido_ctap2.c"]
+    for forbidden in ("FIDO_CTAP2_MIN_PIN_LENGTH", "minPINLength"):
+        if forbidden in ct2_h or forbidden in ct2_raw:
+            errors.append(f"fido_ctap2: forbidden getInfo key 13 marker {forbidden!r}")
+    ct2_c = strip_c(ct2_raw)
+    if "fido_cbor_validate(" not in ct2_c:
+        errors.append("fido_ctap2.c: request CBOR must be validated before parsing")
+    for forbidden in ("FIDO_CTAP2_CMD_CREDENTIAL_MGMT",
+                      "FIDO_CTAP2_CMD_BIO_ENROLLMENT", "FIDO_CTAP2_CMD_LARGE_BLOBS",
+                      "FIDO_CTAP2_CMD_CONFIG", "FIDO_CTAP2_CMD_SELECTION"):
+        if forbidden in ct2_c:
+            errors.append(f"fido_ctap2.c: out-of-scope command implemented ({forbidden})")
+    for token in ("FIDO_CTAP2_CMD_CLIENT_PIN",
+                  "FIDO_CTAP2_CLIENTPIN_SUBCMD_GET_KEY_AGREEMENT",
+                  "FIDO_CTAP2_ERR_INVALID_SUBCOMMAND",
+                  "handle_client_pin_start", "build_key_agreement_response"):
+        if token not in ct2_c:
+            errors.append(f"fido_ctap2.c: missing minimal clientPIN getKeyAgreement support ({token})")
+    for name, src in raw.items():
+        low = src.lower()
+        for forbidden in ("hkdf", "ctap hmac-secret", "hmac_secret_kdf",
+                          "fido_ctap2_hmac_secret_kdf"):
+            if forbidden in low:
+                errors.append(f"fido_ctap2/{name}: forbidden legacy hmac-secret KDF token {forbidden!r}")
+    for forbidden in ("fido_store_", "nvs_", "esp_", "ESP_LOG",
+                      "fido_u2f_start", "fido_u2f_confirm"):
+        if forbidden in ct2_c:
+            errors.append(f"fido_ctap2.c: forbidden NVS/log/U2F dependency ({forbidden})")
+    getinfo = _c_function_body(ct2_raw, "build_getinfo")
+    if getinfo is None:
+        errors.append("fido_ctap2.c: missing build_getinfo")
+    else:
+        if not re.search(r"fido_cbor_write_map\(&w,\s*10u\)", getinfo):
+            errors.append("fido_ctap2.c: getInfo map must contain 10 entries")
+        for key in ("rk", "uv", "plat"):
+            pat = (r'fido_cbor_write_text\(&w,\s*"' + key +
+                   r'",\s*\d+u?\);\s*\}\s*if \(rc == FIDO_CBOR_OK\) \{\s*'
+                   r'rc = fido_cbor_write_bool\(&w,\s*false\)')
+            if not re.search(pat, getinfo):
+                errors.append(f"fido_ctap2.c: getInfo option {key} must be false")
+        if not re.search(r'fido_cbor_write_text\(&w,\s*"up",\s*2u\);\s*\}\s*'
+                         r'if \(rc == FIDO_CBOR_OK\) \{\s*'
+                         r'rc = fido_cbor_write_bool\(&w,\s*true\)', getinfo):
+            errors.append("fido_ctap2.c: getInfo option up must be true")
+        if '"clientPin"' in getinfo:
+            errors.append("fido_ctap2.c: getInfo must not advertise clientPin")
+        if not re.search(
+                r'fido_cbor_write_uint\(&w,\s*6u\);\s*\}\s*'
+                r'if \(rc == FIDO_CBOR_OK\) \{\s*'
+                r'rc = fido_cbor_write_array\(&w,\s*1u\);\s*\}\s*'
+                r'if \(rc == FIDO_CBOR_OK\) \{\s*'
+                r'rc = fido_cbor_write_uint\(&w,\s*1u\);\s*\}\s*'
+                r'if \(rc == FIDO_CBOR_OK\) \{\s*'
+                r'rc = fido_cbor_end_array\(&w\)', getinfo):
+            errors.append("fido_ctap2.c: getInfo must advertise pinUvAuthProtocols [1]")
+        if re.search(r"fido_cbor_write_uint\(&w,\s*13u\)", getinfo):
+            errors.append("fido_ctap2.c: getInfo must not include key 13 (minPINLength)")
+        for token in ('"FIDO_2_0"', '"hmac-secret"', '"usb"',
+                      "FIDO_CTAP2_MAX_REQUEST",
+                      "FIDO_CTAP2_MAX_CREDENTIAL_COUNT",
+                      "FIDO_CTAP2_MAX_CREDENTIAL_ID_LENGTH",
+                      '"public-key"'):
+            if token not in getinfo:
+                errors.append(f"fido_ctap2.c: getInfo missing {token}")
+        if "credMgmt" in getinfo:
+            errors.append("fido_ctap2.c: getInfo must not claim credMgmt")
+    opts_body = _c_function_body(ct2_raw, "parse_options")
+    opts_c = strip_c(opts_body) if opts_body is not None else ""
+    if opts_body is None:
+        errors.append("fido_ctap2.c: missing parse_options")
+    else:
+        for token in ("!known", "fido_cbor_skip_item(r, 1u)",
+                      "!make_credential || value",
+                      "FIDO_CTAP2_ERR_UNSUPPORTED_OPTION",
+                      "FIDO_CTAP2_ERR_INVALID_OPTION"):
+            if token not in opts_c:
+                errors.append(f"fido_ctap2.c: parse_options missing {token}")
+        if not re.search(
+                r"return\s+make_credential\s*\?\s*"
+                r"FIDO_CTAP2_ERR_INVALID_OPTION\s*:\s*"
+                r"FIDO_CTAP2_ERR_UNSUPPORTED_OPTION\s*;",
+                opts_c):
+            errors.append("fido_ctap2.c: parse_options must map up=false to INVALID_OPTION for MakeCredential and UNSUPPORTED_OPTION for GetAssertion")
+    for token in ("parse_options(r, true)", "parse_options(r, false)"):
+        if token not in ct2_c:
+            errors.append(f"fido_ctap2.c: missing per-command option parse {token}")
+    hmac_body = _c_function_body(ct2_raw, "parse_hmac_secret_ext")
+    if hmac_body is None:
+        errors.append("fido_ctap2.c: missing parse_hmac_secret_ext")
+    else:
+        hmac_c = strip_c(hmac_body)
+        auth_idx = hmac_c.find("salt_auth_len != 16u")
+        enc_idx = hmac_c.find("salt_enc_len != 32u")
+        if auth_idx < 0 or enc_idx < 0 or auth_idx > enc_idx:
+            errors.append("fido_ctap2.c: hmac-secret must verify saltAuth before saltEnc length/decrypt")
+    for token in ('"none"', '"fmt"', '"attStmt"', '"authData"',
+                  '"signature"', '"credential"', '"public-key"'):
+        if token not in ct2_raw:
+            errors.append(f"fido_ctap2.c: missing attestation/assertion field {token}")
+    cred_c = strip_c(raw["fido_ctap2_cred.c"])
+    cred_h = raw["fido_ctap2_cred.h"]
+    for token in ('"fido-c2-v1"', "FIDO_CTAP2_CRED_ID_SIZE", "FIDO_CTAP2_CRED_FLAG_EDDSA",
+                  "FIDO_CTAP2_CRED_FLAG_HMAC_SECRET", "fido_zeroize"):
+        if token not in cred_c and token not in cred_h:
+            errors.append(f"fido_ctap2_cred: missing {token}")
+    if "FIDO_CTAP2_CRED_ID_SIZE 161u" not in cred_h:
+        errors.append("fido_ctap2_cred.h: credential handle size must be 161")
+    if "CTAP2_CRED_PLAINTEXT_SIZE 129u" not in cred_c:
+        errors.append("fido_ctap2_cred.c: wrapped handle plaintext size must be 129")
+    if "FIDO_NVS_KEY_" in cred_c or "FIDO_NVS_KEY_" in ct2_c:
+        errors.append("fido_ctap2: must not add NVS records")
+    ed_c = strip_c(raw["fido_ed25519.c"])
+    for token in ("sha512", "pt_scalarmult", "pt_scalarbase", "secure_zero",
+                  "point_encoding_canonical", "pt_is_small_order"):
+        if token not in ed_c:
+            errors.append(f"fido_ed25519.c: missing {token}")
+    cbor_c = strip_c(raw["fido_ctap2_cbor.c"])
+    for token in ("mt == 6u", "key_len > FIDO_CBOR_MAX_KEY_BYTES"):
+        if token not in cbor_c:
+            errors.append(f"fido_ctap2_cbor.c: missing strict validation {token}")
+    crypto_h = raw["fido_ctap2_crypto.h"]
+    for token in ("FIDO_CTAP2_KEY_AGREEMENT_PRIV_SIZE 32u",
+                  "FIDO_CTAP2_KEY_AGREEMENT_PUB_SIZE 65u",
+                  "fido_ctap2_key_agreement_ensure",
+                  "fido_ctap2_ecdh_p256",
+                  "fido_ctap2_key_agreement_zeroize",
+                  "fido_ctap2_aes256_cbc_encrypt",
+                  "fido_ctap2_aes256_cbc_decrypt",
+                  "fido_ctap2_ct_equal"):
+        if token not in crypto_h:
+            errors.append(f"fido_ctap2_crypto.h: missing {token}")
+    # Documentation: CTAP2 support matrix, hmac-secret protocol v1 and
+    # limitations.
+    for name in ("README.md", "README_CN.md"):
+        path = root / name
+        if not path.is_file():
+            errors.append(f"fido_ctap2: missing {name}")
+            continue
+        doc = path.read_text(encoding="utf-8")
+        low = doc.lower()
+        for token in ("hmac-secret", "eddsa", "getinfo", "makecredential",
+                      "getassertion", "authenticatorreset", "clientpin",
+                      "getkeyagreement", "invalid_subcommand",
+                      "pinuvauthprotocols", "key 13",
+                      "invalid_option", "unsupported_option",
+                      "credential_excluded", "saltauth",
+                      "sha-256", "hmac-sha256", "credrandomwithuv",
+                      "credrandomwithoutuv", "aes-256-cbc", "zero iv",
+                      "resident", "none", "161", "fido-c2-v1",
+                      "iram", "16,383", "16,384", "5.4.4", "5.4.3",
+                      "openssh_9.2p1 debian-2+deb12u10, openssl 3.0.22 25 aug 2026",
+                      "ssh-keygen -t ed25519-sk", "ssh-add", "ssh -i",
+                      "non-resident", "not run", "0x7f", "invalid_parameter",
+                      "pin_auth_invalid", "invalid_subcommand", "0x3e"):
+            if token not in low:
+                errors.append(f"{name}: missing Phase 2 CTAP2 documentation token {token!r}")
+        for forbidden in ("hkdf", "ctap hmac-secret", "spec deviation", "规范偏差",
+                          "clientpin:false", "minpinlength", "min_pin_length",
+                          "pinuvautprotocols` is omitted",
+                          "pinuvautprotocols` is not advertised",
+                          "不广播 `pinuvautprotocols`"):
+            if forbidden in low:
+                errors.append(f"{name}: forbidden legacy/stale CTAP2 documentation text {forbidden!r}")
+
+
 def main():
     root = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
         pathlib.Path(__file__).resolve().parent.parent
@@ -7363,6 +7693,7 @@ def main():
     check_fido_ui_invariants(root, errors)
     check_fido_ctaphid_invariants(root, errors)
     check_fido_u2f_invariants(root, errors)
+    check_fido_ctap2_invariants(root, errors)
     check_board_flash_and_partition_invariants(root, errors)
     check_ble_connection_limit_config(root, errors)
     check_ble_device_connection_capacity(root, errors)

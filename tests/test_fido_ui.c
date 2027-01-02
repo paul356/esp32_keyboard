@@ -2601,6 +2601,74 @@ static void test_prompt_async_cancel(void)
     fido_ui_poll();
 }
 
+static void test_ctap2_prompt_actions_and_disabled_reset(void)
+{
+    reset_scenario(&s_mock_ops);
+    s_mock.status.ctap2_supported = true;
+    s_mock.status.ctap2_enabled = true;
+    const struct {
+        fido_ui_action_t action;
+        const char *title;
+    } cases[] = {
+        {FIDO_UI_ACTION_CTAP2_REGISTER, "Security Key"},
+        {FIDO_UI_ACTION_CTAP2_LOGIN, "SSH Login"},
+        {FIDO_UI_ACTION_CTAP2_RESET, "Reset Key?"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        reset_prompt_counters();
+        CHECK(fido_ui_prompt_request(cases[i].action, SSH_HASH,
+                                     test_prompt_cb, NULL) == ESP_OK);
+        pump_events();
+        CHECK(fido_ui_prompt_is_active());
+        CHECK(visible_text_exact(cases[i].title));
+        CHECK(visible_text_exact("App e30610e8a1621159"));
+        send_event(INPUT_EVENT_ENTER, 0);
+        CHECK(s_prompt_calls == 1);
+        CHECK(s_last_prompt_action == cases[i].action);
+        CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CONFIRMED);
+        CHECK(!fido_ui_prompt_is_active());
+        advance_ms(FIDO_UI_PROMPT_FEEDBACK_MS);
+        fido_ui_poll();
+        pump_events();
+    }
+
+    /* Disabled policy rejects non-reset prompts but still permits the
+     * CTAP2 reset confirmation (authenticatorReset recovery path). */
+    reset_scenario(&s_mock_ops);
+    s_mock.status.enabled = false;
+    s_mock.status.ctap2_supported = true;
+    s_mock.status.ctap2_enabled = false;
+    const fido_ui_action_t blocked[] = {
+        FIDO_UI_ACTION_REGISTER,
+        FIDO_UI_ACTION_LOGIN,
+        FIDO_UI_ACTION_CTAP2_REGISTER,
+        FIDO_UI_ACTION_CTAP2_LOGIN,
+    };
+    for (size_t i = 0; i < sizeof(blocked) / sizeof(blocked[0]); i++) {
+        reset_prompt_counters();
+        CHECK(fido_ui_prompt_request(blocked[i], SSH_HASH,
+                                     test_prompt_cb, NULL) ==
+              ESP_ERR_INVALID_STATE);
+        pump_events();
+        CHECK(!fido_ui_prompt_is_active());
+        CHECK(s_prompt_calls == 0);
+    }
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_CTAP2_RESET, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    CHECK(visible_text_exact("Reset Key?"));
+    send_event(INPUT_EVENT_ENTER, 0);
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_action == FIDO_UI_ACTION_CTAP2_RESET);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CONFIRMED);
+    CHECK(!fido_ui_prompt_is_active());
+    advance_ms(FIDO_UI_PROMPT_FEEDBACK_MS);
+    fido_ui_poll();
+    pump_events();
+}
+
 int main(void)
 {
     test_menu_tree_and_no_backend();
@@ -2619,6 +2687,7 @@ int main(void)
     test_fido_helper_formatting();
     test_prompt_async_cancel();
     test_prompt_cancel_generations_and_reservation();
+    test_ctap2_prompt_actions_and_disabled_reset();
 
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);

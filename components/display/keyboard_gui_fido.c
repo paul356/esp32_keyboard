@@ -45,7 +45,18 @@ ESP_EVENT_DEFINE_BASE(FIDO_UI_EVENTS);
 
 static const char *fido_action_title(fido_ui_action_t action)
 {
-    return action == FIDO_UI_ACTION_LOGIN ? "SSH Login" : "SSH Register";
+    switch (action) {
+    case FIDO_UI_ACTION_LOGIN:
+    case FIDO_UI_ACTION_CTAP2_LOGIN:
+        return "SSH Login";
+    case FIDO_UI_ACTION_CTAP2_REGISTER:
+        return "Security Key";
+    case FIDO_UI_ACTION_CTAP2_RESET:
+        return "Reset Key?";
+    case FIDO_UI_ACTION_REGISTER:
+    default:
+        return "SSH Register";
+    }
 }
 
 static const char *fido_result_text(fido_ui_prompt_result_t result)
@@ -1291,7 +1302,10 @@ esp_err_t fido_ui_prompt_request(fido_ui_action_t action,
                                  fido_ui_prompt_cb_t callback, void *ctx)
 {
     if ((action != FIDO_UI_ACTION_REGISTER &&
-         action != FIDO_UI_ACTION_LOGIN) ||
+         action != FIDO_UI_ACTION_LOGIN &&
+         action != FIDO_UI_ACTION_CTAP2_REGISTER &&
+         action != FIDO_UI_ACTION_CTAP2_LOGIN &&
+         action != FIDO_UI_ACTION_CTAP2_RESET) ||
         !app_hash || !callback) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -1300,8 +1314,13 @@ esp_err_t fido_ui_prompt_request(fido_ui_action_t action,
         return ESP_ERR_INVALID_STATE;
     }
     fido_ui_status_t status;
-    if (fido_ui_get_status(&status) != ESP_OK || !status.available ||
-        !status.enabled) {
+    if (fido_ui_get_status(&status) != ESP_OK || !status.available) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* authenticatorReset has no PIN/UV protection and remains available
+     * while the logical FIDO policy is disabled or storage failed so a host
+     * can recover the device. */
+    if (!status.enabled && action != FIDO_UI_ACTION_CTAP2_RESET) {
         return ESP_ERR_INVALID_STATE;
     }
     uint32_t seq = 0u;

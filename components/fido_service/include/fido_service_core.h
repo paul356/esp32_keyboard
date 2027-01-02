@@ -29,6 +29,7 @@
 #include <stdint.h>
 
 #include "fido_common.h"
+#include "fido_ctap2.h"
 #include "fido_ctaphid.h"
 #include "fido_store.h"
 #include "fido_u2f.h"
@@ -42,8 +43,8 @@ extern "C" {
 #define FIDO_SERVICE_KEEPALIVE_INTERVAL_US 100000u
 #define FIDO_SERVICE_POLL_SLICE_MS 10u
 #define FIDO_SERVICE_CANCEL_WAIT_SLICES 50u
-#define FIDO_SERVICE_MAX_REQUEST FIDO_U2F_MAX_APDU
-#define FIDO_SERVICE_MAX_RESPONSE 1024u
+#define FIDO_SERVICE_MAX_REQUEST FIDO_CTAP2_MAX_REQUEST
+#define FIDO_SERVICE_MAX_RESPONSE FIDO_CTAP2_MAX_RESPONSE
 
 typedef enum {
     FIDO_SERVICE_PROMPT_CONFIRMED = 0,
@@ -56,6 +57,9 @@ typedef enum {
 typedef enum {
     FIDO_SERVICE_ACTION_REGISTER = 0,
     FIDO_SERVICE_ACTION_LOGIN,
+    FIDO_SERVICE_ACTION_CTAP2_REGISTER,
+    FIDO_SERVICE_ACTION_CTAP2_LOGIN,
+    FIDO_SERVICE_ACTION_CTAP2_RESET,
 } fido_service_action_t;
 
 typedef enum {
@@ -138,9 +142,14 @@ struct fido_service_core {
     uint32_t req_cid;
     uint16_t req_len;
     uint32_t req_epoch;
+    uint8_t req_cmd; /* FIDO_CTAPHID_CMD_MSG or FIDO_CTAPHID_CMD_CBOR */
     uint8_t req[FIDO_SERVICE_MAX_REQUEST];
     uint8_t resp[FIDO_SERVICE_MAX_RESPONSE];
     fido_u2f_session_t session;
+    fido_ctap2_session_t ctap2_session;
+    /* Worker-owned per-boot CTAP2 hmac-secret/getKeyAgreement keypair;
+     * zeroized on reset and never persisted/logged. */
+    fido_ctap2_key_agreement_t ctap2_key_agreement;
     fido_service_counter_ctx_t counter_ctx;
 
     /* Prompt request state (worker starts, callback completes). */
