@@ -28,9 +28,39 @@ extern "C" {
 #endif
 
 #define PM_NVS_NAMESPACE        "pwvault"
+#define PM_VAULT_NAMESPACE_A    PM_NVS_NAMESPACE
+#define PM_VAULT_NAMESPACE_B    "pwvault_b"
+#define PM_CONTROL_NAMESPACE    "pwctl"
+#define PM_CONTROL_NVS_KEY      "state"
 #define PM_META_NVS_KEY         "meta"
 #define PM_NVS_KEY_MAX_LEN      PM_NAME_MAX_LEN
 #define PM_NVS_KEY_SIZE         (PM_NVS_KEY_MAX_LEN + 1u)
+
+/* Double-buffer vault slots: the active slot is addressed by the ordinary
+ * vault callbacks; the other slot is only used for restore staging and is
+ * never exposed by read/list/backup/admin paths. */
+#define PM_VAULT_SLOT_A         0u
+#define PM_VAULT_SLOT_B         1u
+
+/* Dedicated control-state blob in namespace "pwctl" under key "state".
+ * Layout (16 bytes, little-endian):
+ *   [0]='P', [1]='C', [2]=version(1), [3]=active_slot(0/1),
+ *   [4..7]=reserved(0), [8..15]=vault_revision u64 LE.
+ * Missing control state maps a legacy initialized vault to active slot A with
+ * revision 0. A 16-byte payload fits one 32-byte NVS variable-length data
+ * chunk; one nvs_set_blob/nvs_commit writes it atomically (NVS replaces the
+ * blob-index entry only after the data chunk is written and CRC-checked). */
+#define PM_CONTROL_MAGIC_0      'P'
+#define PM_CONTROL_MAGIC_1      'C'
+#define PM_CONTROL_FORMAT_VERSION 1u
+#define PM_CONTROL_BLOB_LEN     16u
+#define PM_CONTROL_REVISION_OFFSET 8u
+
+typedef struct {
+    bool present;
+    uint8_t active_slot;
+    uint64_t revision;
+} pm_vault_control_t;
 
 /* Documented ops return code for storage-capacity exhaustion. kv_write (and
  * optionally kv_erase) returns PM_KV_ERR_FULL when the backing store has no
@@ -85,6 +115,16 @@ typedef struct {
     int (*kv_iterate)(void *ctx,
                       int (*cb)(void *cb_ctx, const char *key),
                       void *cb_ctx);
+
+    /* Optional revision persistence. When revision_read is NULL the legacy
+     * in-core behavior is preserved: pm_vault_get_revision reports 0 and
+     * mutations do not persist revisions. When provided, revision_read
+     * returns 0 on success and writes the current revision, while
+     * revision_write returns 0 on success, PM_KV_ERR_FULL when storage is
+     * full, or <0 on another failure. Mutations reserve current+1 before
+     * writing and roll back on ordinary failure. */
+    int (*revision_read)(void *ctx, uint64_t *revision_out);
+    int (*revision_write)(void *ctx, uint64_t revision);
 } pm_vault_ops_t;
 
 typedef struct {
@@ -109,6 +149,18 @@ typedef struct {
 pm_status_t pm_vault_init(pm_vault_t *vault, const pm_vault_ops_t *ops);
 void pm_vault_lock(pm_vault_t *vault);
 bool pm_vault_is_unlocked(const pm_vault_t *vault);
+
+/* Monotonic vault revision. With no revision callback configured this reports
+ * 0 (legacy). Legacy initialized vaults without control state read as 0; the
+ * next successful mutation reserves revision 1. Never wraps: a mutation at
+ * UINT64_MAX fails without changing the vault. */
+pm_status_t pm_vault_get_revision(pm_vault_t *vault, uint64_t *revision_out);
+
+/* Control-state blob codec (16-byte layout documented above). */
+void pm_vault_control_encode(const pm_vault_control_t *control,
+                             uint8_t out[PM_CONTROL_BLOB_LEN]);
+pm_status_t pm_vault_control_decode(const uint8_t *blob, size_t len,
+                                    pm_vault_control_t *out);
 
 /* Metadata probe: PM_OK + *initialized false when no vault exists. */
 pm_status_t pm_vault_probe(pm_vault_t *vault, bool *initialized);
@@ -222,7 +274,6 @@ pm_status_t pm_vault_snapshot_name_list(pm_vault_t *vault,
 pm_status_t pm_vault_name_list_len(pm_vault_t *vault, size_t *out_len);
 pm_status_t pm_vault_read_name_list(pm_vault_t *vault,
                                     uint8_t *out, size_t out_cap, size_t *out_len);
-
 #ifdef __cplusplus
 }
 #endif

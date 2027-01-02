@@ -116,6 +116,12 @@ static connection_context_t* allocate_connection_context(uint16_t conn_id);
 static void free_connection_context(uint16_t conn_id);
 static void cleanup_connection_data(connection_context_t* ctx);
 
+static void clear_vault_backup_sessions(void) {
+    for (int i = 0; i < MAX_CONCURRENT_CONNECTIONS; i++) {
+        pm_backup_session_clear(&connection_contexts[i].backup_session);
+    }
+}
+
 static esp_err_t layout_post_update_event(uint8_t* json_data, size_t data_len);
 
 // Macro-related helper functions
@@ -676,6 +682,8 @@ void layout_service_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatt
         ESP_LOGI(TAG, "Client disconnected, conn_id: %d", param->disconnect.conn_id);
         // Free connection context for this disconnected connection
         free_connection_context(param->disconnect.conn_id);
+        // Any BLE disconnect clears active restore staging/stale staging data.
+        password_manager_restore_reset();
         break;
 
     case ESP_GATTS_MTU_EVT:
@@ -1338,8 +1346,20 @@ void layout_service_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatt
                 // One complete frame per write; execute synchronously so the
                 // 8-byte result is stored before this write's standard response.
                 uint8_t admin_result[PM_ADMIN_RESULT_LEN];
-                password_manager_admin_command(param->write.value, param->write.len,
-                                               admin_result);
+                bool restore_cmd = param->write.value && param->write.len >= 2 &&
+                                   param->write.value[1] >= PM_RESTORE_OPCODE_BEGIN &&
+                                   param->write.value[1] <= PM_RESTORE_OPCODE_ABORT;
+                if (!restore_cmd) {
+                    password_manager_admin_command(param->write.value, param->write.len,
+                                                   admin_result);
+                } else {
+                    password_manager_restore_command(param->write.value, param->write.len,
+                                                     admin_result);
+                    if (param->write.value[1] == PM_RESTORE_OPCODE_COMMIT &&
+                        admin_result[2] == PM_RESTORE_STATUS_OK) {
+                        clear_vault_backup_sessions();
+                    }
+                }
                 pm_secure_zero(admin_result, sizeof(admin_result));
                 if (param->write.value && param->write.len > 0) {
                     pm_secure_zero(param->write.value, param->write.len);
@@ -1571,6 +1591,10 @@ void layout_service_event_handler(esp_gatts_cb_event_t event, esp_gatt_if_t gatt
 
 esp_err_t layout_service_init(void)
 {
+    // Register backup-session invalidation before any factory/restore reset.
+    password_manager_set_backup_reset_hook(clear_vault_backup_sessions);
+    // Service/init reset clears any active restore staging/session.
+    password_manager_restore_reset();
     // Initialize connection contexts array; release anything owned if the
     // service is initialized again after connections were used.
     for (int i = 0; i < MAX_CONCURRENT_CONNECTIONS; i++) {

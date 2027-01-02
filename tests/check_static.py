@@ -5376,6 +5376,411 @@ def check_fido_ui_invariants(root, errors):
                     "README_CN.md: result banner dismissal/consumption UX must be documented"
                 )
 
+def check_password_restore_invariants(root, errors):
+    restore_hdr_path = root / "components" / "password_manager" / "include" / "password_restore.h"
+    restore_path = root / "components" / "password_manager" / "password_restore.c"
+    vault_hdr_path = root / "components" / "password_manager" / "include" / "password_vault.h"
+    vault_path = root / "components" / "password_manager" / "password_vault.c"
+    backup_hdr_path = root / "components" / "password_manager" / "include" / "password_backup.h"
+    backup_path = root / "components" / "password_manager" / "password_backup.c"
+    policy_hdr_path = root / "components" / "password_manager" / "include" / "password_policy.h"
+    manager_path = root / "components" / "password_manager" / "password_manager.c"
+    manager_hdr_path = root / "components" / "password_manager" / "include" / "password_manager.h"
+    layout_hdr_path = root / "components" / "ble" / "private_include" / "layout_service.h"
+    layout_path = root / "components" / "ble" / "layout_service.c"
+    for path in (restore_hdr_path, restore_path, vault_hdr_path, vault_path,
+                 backup_hdr_path, backup_path, policy_hdr_path, manager_path,
+                 manager_hdr_path, layout_hdr_path, layout_path):
+        if not path.is_file():
+            errors.append(f"missing {path} for password restore/revision invariants")
+            return
+
+    restore_hdr = strip_c(restore_hdr_path.read_text(encoding="utf-8"))
+    restore_code = strip_c(restore_path.read_text(encoding="utf-8"))
+    vault_hdr_raw = vault_hdr_path.read_text(encoding="utf-8")
+    vault_hdr = strip_c(vault_hdr_raw)
+    vault_code = strip_c(vault_path.read_text(encoding="utf-8"))
+    backup_hdr = strip_c(backup_hdr_path.read_text(encoding="utf-8"))
+    backup_code = strip_c(backup_path.read_text(encoding="utf-8"))
+    policy_hdr = strip_c(policy_hdr_path.read_text(encoding="utf-8"))
+    manager_code = strip_c(manager_path.read_text(encoding="utf-8"))
+    manager_hdr = strip_c(manager_hdr_path.read_text(encoding="utf-8"))
+    layout_hdr = strip_c(layout_hdr_path.read_text(encoding="utf-8"))
+    layout_code = strip_c(layout_path.read_text(encoding="utf-8"))
+
+    def require_define(text, name, value, where):
+        if not re.search(
+            r"#\s*define\s+" + re.escape(name) + r"\s+" + re.escape(value) + r"(?=\s|$)",
+            text,
+        ):
+            errors.append(f"{where}: missing {name} {value}")
+
+    restore_defines = (
+        ("PM_RESTORE_VERSION", "1u"),
+        ("PM_RESTORE_RESULT_LEN", "8u"),
+        ("PM_RESTORE_FRAME_MAX_LEN", "168u"),
+        ("PM_RESTORE_MAX_RECORDS", "255u"),
+        ("PM_RESTORE_META_FRAME_LEN", "86u"),
+        ("PM_RESTORE_BEGIN_FRAME_LEN", "12u"),
+        ("PM_RESTORE_BEGIN_SHORT_FRAME_LEN", "4u"),
+        ("PM_RESTORE_RECORD_HEADER_LEN", "5u"),
+        ("PM_RESTORE_RECORD_FRAME_MAX_LEN", "116u"),
+        ("PM_RESTORE_COMMIT_FRAME_LEN", "10u"),
+        ("PM_RESTORE_COMMIT_SHORT_FRAME_LEN", "2u"),
+        ("PM_RESTORE_ABORT_FRAME_LEN", "2u"),
+        ("PM_RESTORE_OPCODE_BEGIN", "5u"),
+        ("PM_RESTORE_OPCODE_META", "6u"),
+        ("PM_RESTORE_OPCODE_RECORD", "7u"),
+        ("PM_RESTORE_OPCODE_COMMIT", "8u"),
+        ("PM_RESTORE_OPCODE_ABORT", "9u"),
+        ("PM_RESTORE_STATUS_OK", "0u"),
+        ("PM_RESTORE_STATUS_INVALID_ARG", "1u"),
+        ("PM_RESTORE_STATUS_FULL", "5u"),
+        ("PM_RESTORE_STATUS_BUSY", "8u"),
+        ("PM_RESTORE_STATUS_INTERNAL", "9u"),
+        ("PM_RESTORE_STATUS_REVISION_STALE", "12u"),
+        ("PM_RESTORE_STATUS_REVISION_REQUIRED", "13u"),
+        ("PM_RESTORE_STATUS_NOT_ACTIVE", "14u"),
+        ("PM_RESTORE_STATUS_SEQUENCE", "15u"),
+        ("PM_RESTORE_STATUS_INCOMPLETE", "16u"),
+    )
+    for name, value in restore_defines:
+        require_define(restore_hdr, name, value, "password_restore.h")
+
+    require_define(backup_hdr, "PM_BACKUP_KIND_REVISION", "3u", "password_backup.h")
+    require_define(backup_hdr, "PM_BACKUP_REVISION_LEN", "8u", "password_backup.h")
+
+    vault_defines = (
+        ("PM_VAULT_SLOT_A", "0u"),
+        ("PM_VAULT_SLOT_B", "1u"),
+        ("PM_CONTROL_FORMAT_VERSION", "1u"),
+        ("PM_CONTROL_BLOB_LEN", "16u"),
+        ("PM_CONTROL_REVISION_OFFSET", "8u"),
+    )
+    for name, value in vault_defines:
+        require_define(vault_hdr, name, value, "password_vault.h")
+    for ns_name, ns_value in (
+        ("PM_CONTROL_MAGIC_0", "'P'"),
+        ("PM_CONTROL_MAGIC_1", "'C'"),
+        ("PM_VAULT_NAMESPACE_A", "PM_NVS_NAMESPACE"),
+        ("PM_VAULT_NAMESPACE_B", '"pwvault_b"'),
+        ("PM_CONTROL_NAMESPACE", '"pwctl"'),
+        ("PM_CONTROL_NVS_KEY", '"state"'),
+    ):
+        if not re.search(
+            r"(?m)^[ \t]*#\s*define\s+" + ns_name + r"\s+" + re.escape(ns_value) + r"(?=\s|$)",
+            vault_hdr_raw,
+        ):
+            errors.append(f"password_vault.h: missing {ns_name} {ns_value}")
+    for needed in ("revision_read", "revision_write", "pm_vault_get_revision",
+                   "pm_vault_control_encode", "pm_vault_control_decode"):
+        if needed not in vault_hdr:
+            errors.append(f"password_vault.h: missing {needed}")
+
+    # Verify the fixed 84-byte metadata and 41..111-byte record v3 math.
+    policy_defs = {}
+    for match in re.finditer(
+        r"#\s*define\s+(PM_[A-Z0-9_]+)\s+(\d+)u?\b", policy_hdr
+    ):
+        policy_defs[match.group(1)] = int(match.group(2))
+    expected_math = {
+        "PM_NAME_MIN_LEN": 1,
+        "PM_NAME_MAX_LEN": 15,
+        "PM_PASSWORD_MIN_LEN": 8,
+        "PM_PASSWORD_MAX_LEN": 64,
+        "PM_NONCE_LEN": 12,
+        "PM_TAG_LEN": 16,
+        "PM_KEY_LEN": 32,
+        "PM_SALT_LEN": 16,
+        "PM_RECORD_HEADER_FIXED_LEN": 4,
+        "PM_RECORD_FORMAT_VERSION": 3,
+        "PM_META_FORMAT_VERSION": 1,
+    }
+    for name, value in expected_math.items():
+        if policy_defs.get(name) != value:
+            errors.append(f"password_policy.h: {name} must be {value}")
+    if all(name in policy_defs for name in expected_math):
+        record_min = (policy_defs["PM_RECORD_HEADER_FIXED_LEN"] +
+                      policy_defs["PM_NAME_MIN_LEN"] +
+                      policy_defs["PM_NONCE_LEN"] +
+                      policy_defs["PM_PASSWORD_MIN_LEN"] +
+                      policy_defs["PM_TAG_LEN"])
+        record_max = (policy_defs["PM_RECORD_HEADER_FIXED_LEN"] +
+                      policy_defs["PM_NAME_MAX_LEN"] +
+                      policy_defs["PM_NONCE_LEN"] +
+                      policy_defs["PM_PASSWORD_MAX_LEN"] +
+                      policy_defs["PM_TAG_LEN"])
+        meta_len = (2 + 1 + 1 + 4 + policy_defs["PM_SALT_LEN"] +
+                    policy_defs["PM_NONCE_LEN"] + policy_defs["PM_KEY_LEN"] +
+                    policy_defs["PM_TAG_LEN"])
+        if record_min != 41 or record_max != 111:
+            errors.append("password_policy.h: v3 record bounds must stay 41..111 bytes")
+        if meta_len != 84:
+            errors.append("password_policy.h: metadata blob must stay 84 bytes")
+        if record_max + 5 != 116:
+            errors.append("password_restore.h: record frame max must stay 116 bytes")
+        if meta_len + 2 != 86:
+            errors.append("password_restore.h: META frame length must stay 86 bytes")
+
+    # Restore engine must stay pure: no logging/decryption/unlock/v2 handling.
+    for forbidden in ("ESP_LOG", "printf", "puts", "fprintf", "aes_gcm_decrypt",
+                      "aes_gcm_encrypt", "pbkdf2_sha256", "pm_vault_unlock",
+                      "vault_key", "unlocked", "PM_RECORD_FORMAT_VERSION"):
+        if re.search(r"\b" + re.escape(forbidden) + r"\b", restore_code):
+            errors.append(f"password_restore.c: forbidden symbol {forbidden}")
+        if re.search(r"\b" + re.escape(forbidden) + r"\b", restore_hdr):
+            errors.append(f"password_restore.h: forbidden symbol {forbidden}")
+    for needed in ("pm_meta_parse_blob", "pm_record_parse_blob",
+                   "pm_name_canonical_equal", "pm_name_is_reserved",
+                   "PM_RESTORE_STATUS_REVISION_STALE",
+                   "PM_RESTORE_STATUS_REVISION_REQUIRED",
+                   "PM_RESTORE_STATUS_NOT_ACTIVE",
+                   "PM_RESTORE_STATUS_SEQUENCE",
+                   "PM_RESTORE_STATUS_INCOMPLETE", "UINT64_MAX"):
+        if needed not in restore_code:
+            errors.append(f"password_restore.c: missing {needed}")
+    restore_functions = _extract_functions(restore_code)
+    reset_body = restore_functions.get("pm_restore_reset")
+    if reset_body is None or "restore_discard_stage" not in reset_body:
+        errors.append("password_restore.c: reset must clear session and stale staging")
+    factory_body = restore_functions.get("pm_restore_factory_reset")
+    if factory_body is None or "control_clear" not in factory_body or (
+        factory_body.count("clear_namespace") < 2
+    ):
+        errors.append(
+            "password_restore.c: factory reset must clear both vault namespaces and control"
+        )
+    commit_body = restore_functions.get("restore_handle_commit")
+    if commit_body is None:
+        errors.append("password_restore.c: missing restore_handle_commit")
+    else:
+        for needed in ("restore_validate_stage", "control_write", "pm_vault_lock",
+                       "pm_lockout_init", "clear_namespace", "UINT64_MAX",
+                       "restore_discard_stage"):
+            if needed not in commit_body:
+                errors.append(f"password_restore.c: commit must use {needed}")
+    begin_body = restore_functions.get("restore_handle_begin")
+    if begin_body is None or "restore_clear_inactive_with_ctrl" not in begin_body:
+        errors.append("password_restore.c: begin must clear staging and start inactive slot")
+    record_body = restore_functions.get("restore_handle_record")
+    if record_body is None or "restore_staged_name_exists" not in record_body:
+        errors.append("password_restore.c: record must reject duplicate canonical names")
+
+    # Vault mutation/revision hooks and control codec.
+    for needed in ("pm_vault_revision_reserve", "pm_vault_revision_rollback",
+                   "pm_vault_get_revision", "pm_vault_control_encode",
+                   "pm_vault_control_decode", "UINT64_MAX"):
+        if needed not in vault_code:
+            errors.append(f"password_vault.c: missing {needed}")
+    vault_functions = _extract_functions(vault_code)
+    for func in ("pm_vault_setup", "pm_vault_add_keyed", "pm_vault_manage_update",
+                 "pm_vault_delete", "pm_vault_manage_delete"):
+        body = vault_functions.get(func)
+        if body is None:
+            errors.append(f"password_vault.c: missing {func}")
+        elif ("pm_vault_revision_reserve" not in body or
+              "pm_vault_revision_rollback" not in body):
+            errors.append(
+                f"password_vault.c: {func} must reserve and roll back revision"
+            )
+    if "revision_read" not in vault_functions.get("pm_vault_get_revision", ""):
+        errors.append("password_vault.c: pm_vault_get_revision must read revision callback")
+    decode_body = vault_functions.get("pm_vault_control_decode", "")
+    for needed in ("PM_CONTROL_MAGIC_0", "PM_CONTROL_MAGIC_1",
+                   "PM_CONTROL_FORMAT_VERSION", "PM_CONTROL_BLOB_LEN"):
+        if needed not in decode_body:
+            errors.append(f"password_vault.c: control decode must validate {needed}")
+
+    # Partial-apply revision retention: roll back only when old state is intact.
+    update_body = vault_functions.get("pm_vault_manage_update", "")
+    for needed in ("keep_revision", "old_present", "kv_exists",
+                   "result != PM_OK && !keep_revision"):
+        if needed not in update_body:
+            errors.append(f"password_vault.c: manage_update partial-apply guard missing {needed}")
+    for func in ("pm_vault_delete", "pm_vault_manage_delete"):
+        body = vault_functions.get(func, "")
+        if "kv_exists" not in body or "> 0" not in body or \
+           "pm_vault_revision_rollback" not in body:
+            errors.append(f"password_vault.c: {func} must roll back only if key remains present")
+    for func in ("pm_vault_setup", "pm_vault_add_keyed"):
+        body = vault_functions.get(func, "")
+        if "keep_revision" not in body or "kv_exists" not in body:
+            errors.append(f"password_vault.c: {func} write failure must verify state before rollback")
+
+    # C++ guard must remain one opening and one closing block.
+    if vault_hdr_raw.count("#ifdef __cplusplus") != 2:
+        errors.append("password_vault.h: must have one C++ opening and one closing #ifdef block")
+    if vault_hdr_raw.count("#endif") != 2:
+        errors.append("password_vault.h: must have exactly two #endif directives")
+    if len(re.findall(r"#ifdef __cplusplus\s*}\s*#endif", vault_hdr_raw)) != 1:
+        errors.append("password_vault.h: must have exactly one C++ closing block at EOF")
+
+    # Backup kind 3 reads revision through the vault layer and never writes.
+    if "pm_vault_get_revision" not in backup_code:
+        errors.append("password_backup.c: kind 3 must read vault revision")
+    if "PM_BACKUP_KIND_REVISION" not in backup_code or "PM_BACKUP_REVISION_LEN" not in backup_code:
+        errors.append("password_backup.c: missing kind 3 revision select")
+    if re.search(r"\b(?:kv_write|kv_erase|pm_vault_unlock|aes_gcm_decrypt|"
+                 r"pbkdf2_sha256|vault_key|unlocked)\b", backup_code):
+        errors.append("password_backup.c: kind 3 must remain read-only/crypto-free")
+
+    # Adapter wiring: double-buffer namespaces, control state, restore API.
+    for needed in ("PM_CONTROL_NAMESPACE", "PM_CONTROL_NVS_KEY", "PM_CONTROL_BLOB_LEN",
+                   "PM_VAULT_NAMESPACE_B", "PM_VAULT_SLOT_A", "PM_VAULT_SLOT_B",
+                   "esp_control_read", "esp_control_write", "esp_control_clear",
+                   "esp_revision_read", "esp_revision_write",
+                   "pm_restore_init", "pm_restore_execute", "pm_restore_reset",
+                   "pm_restore_factory_reset", "nvs_clear_ns", "vault_ns_for_slot",
+                   ".revision_read = esp_revision_read",
+                   ".revision_write = esp_revision_write",
+                   "pm_restore_reset(&s_restore)",
+                   "pm_restore_execute(&s_restore"):
+        if needed not in manager_code:
+            errors.append(f"password_manager.c: missing {needed} for restore/revision wiring")
+    if "password_manager_restore_command" not in manager_hdr or \
+       "password_manager_restore_reset" not in manager_hdr or \
+       "password_manager_factory_reset" not in manager_hdr:
+        errors.append("password_manager.h: missing restore/reset/factory-reset API")
+    manager_raw = manager_path.read_text(encoding="utf-8")
+    for line in manager_raw.splitlines():
+        if "ESP_LOG" not in line:
+            continue
+        lowered = line.lower()
+        if "%s" in line or re.search(
+            r"\b(?:frame|blob|secret|password|name)\b", lowered
+        ):
+            errors.append("password_manager.c: logs must not include frames/blobs/secrets")
+            break
+    manager_functions = _extract_functions(manager_code)
+    restore_cmd_body = manager_functions.get("password_manager_restore_command", "")
+    if "memcpy(s_admin_result, result, PM_RESTORE_RESULT_LEN)" not in restore_cmd_body:
+        errors.append("password_manager.c: restore command must store latest result before response")
+    if "s_admin_mutex" not in restore_cmd_body:
+        errors.append("password_manager.c: restore command must use shared admin busy flag")
+
+    # Factory reset fail-closed state, backup-session reset hook, NVS adapter.
+    factory_body = manager_functions.get("password_manager_factory_reset", "")
+    for needed in ("pm_vault_lock(&s_vault)", "pm_lockout_init(&s_vault.lockout)",
+                   "reset_ctx", "pm_restore_factory_reset(&reset_restore)",
+                   "esp_control_read(&s_nvs_ctx, &ctrl)",
+                   "s_nvs_ctx.active_slot = PM_VAULT_SLOT_A",
+                   "s_nvs_ctx.control_present = false",
+                   "invoke_backup_reset_hook", "vault_state_unlock()"):
+        if needed not in factory_body:
+            errors.append(f"password_manager.c: factory reset missing {needed}")
+    clear_pos = factory_body.find("pm_restore_factory_reset(&reset_restore)")
+    active_pos = factory_body.find("s_nvs_ctx.active_slot = PM_VAULT_SLOT_A")
+    unlock_pos = factory_body.rfind("vault_state_unlock()")
+    hook_pos = factory_body.rfind("invoke_backup_reset_hook()")
+    if clear_pos < 0 or active_pos < 0 or clear_pos > active_pos:
+        errors.append("password_manager.c: factory reset must not mutate live active slot before clear")
+    if unlock_pos < 0 or hook_pos < 0 or unlock_pos > hook_pos:
+        errors.append("password_manager.c: factory reset hook must run outside vault mutex")
+    if "commit_ok" not in restore_cmd_body or \
+       restore_cmd_body.find("invoke_backup_reset_hook()") < 0:
+        errors.append("password_manager.c: successful restore commit must invoke backup reset hook")
+    if "vault_state_unlock()" in restore_cmd_body and \
+       restore_cmd_body.find("vault_state_unlock()") > restore_cmd_body.find("invoke_backup_reset_hook()"):
+        errors.append("password_manager.c: restore commit hook must run outside vault mutex")
+    if "invoke_backup_reset_hook" not in manager_functions.get(
+        "password_manager_set_backup_reset_hook", ""
+    ) and "s_backup_reset_hook" not in manager_functions.get(
+        "password_manager_set_backup_reset_hook", ""
+    ):
+        errors.append("password_manager.c: missing backup reset hook setter")
+    if "password_manager_set_backup_reset_hook" not in manager_hdr:
+        errors.append("password_manager.h: missing backup reset hook API")
+    if "password_manager_set_backup_reset_hook(clear_vault_backup_sessions)" not in layout_code:
+        errors.append("layout_service.c: must register backup reset hook at service init")
+
+    err_map_body = manager_functions.get("nvs_err_to_kv", "")
+    if "ESP_ERR_NVS_NOT_ENOUGH_SPACE" not in err_map_body or \
+       "PM_KV_ERR_FULL" not in err_map_body:
+        errors.append("password_manager.c: nvs_err_to_kv must map no-space to PM_KV_ERR_FULL")
+    write_ns_body = manager_functions.get("nvs_kv_write_ns", "")
+    if write_ns_body.count("nvs_err_to_kv(err)") < 2:
+        errors.append("password_manager.c: nvs_kv_write_ns must map open/set/commit errors")
+    for func in ("nvs_kv_erase_ns", "nvs_clear_ns"):
+        body = manager_functions.get(func, "")
+        if body.count("nvs_open(") < 2 or "NVS_READONLY" not in body or \
+           "NVS_READWRITE" not in body:
+            errors.append(f"password_manager.c: {func} must probe read-only before creating namespace")
+    read_ns_body = manager_functions.get("nvs_kv_read_ns", "")
+    if "NVS_READONLY" not in read_ns_body:
+        errors.append("password_manager.c: nvs_kv_read_ns must open read-only")
+
+    # No new GATT characteristics; handle count remains 32; dispatch/reset wiring.
+    password_char_defs = re.findall(
+        r"#\s*define\s+(PASSWORD_[A-Z0-9_]+_CHAR_UUID)\b", layout_hdr
+    )
+    if sorted(password_char_defs) != sorted([
+        "PASSWORD_BACKUP_DATA_CHAR_UUID",
+        "PASSWORD_BACKUP_SELECT_CHAR_UUID",
+        "PASSWORD_ADMIN_COMMAND_CHAR_UUID",
+        "PASSWORD_ADMIN_RESULT_CHAR_UUID",
+    ]):
+        errors.append("layout_service.h: password vault must not add GATT characteristic UUIDs")
+    if len(re.findall(r"\besp_ble_gatts_add_char\s*\(", layout_code)) != 13:
+        errors.append("layout_service.c: characteristic registration count must stay 13")
+    count_match = re.search(r"#\s*define\s+LAYOUT_SERVICE_HANDLE_COUNT\s+(\d+)\b", layout_code)
+    if not count_match or int(count_match.group(1)) != 32:
+        errors.append("layout_service.c: LAYOUT_SERVICE_HANDLE_COUNT must stay 32")
+    for needed in ("password_manager_restore_command",
+                   "password_manager_restore_reset",
+                   "PM_RESTORE_OPCODE_BEGIN", "PM_RESTORE_OPCODE_ABORT",
+                   "PM_RESTORE_OPCODE_COMMIT", "PM_RESTORE_STATUS_OK",
+                   "clear_vault_backup_sessions"):
+        if needed not in layout_code:
+            errors.append(f"layout_service.c: missing restore wiring {needed}")
+    if len(re.findall(r"\bpassword_manager_restore_reset\s*\(", layout_code)) < 2:
+        errors.append("layout_service.c: restore reset must run on disconnect and service init")
+    write_pos = layout_code.find("case ESP_GATTS_WRITE_EVT:")
+    exec_pos = layout_code.find("case ESP_GATTS_EXEC_WRITE_EVT:")
+    if write_pos >= 0 and exec_pos > write_pos:
+        write_section = layout_code[write_pos:exec_pos]
+        if not re.search(
+            r"password_manager_restore_command\s*\(\s*param->write\.value\s*,\s*param->write\.len\b",
+            write_section,
+        ):
+            errors.append("layout_service.c: E104 restore dispatch must pass the complete frame")
+        if not re.search(
+            r"password_manager_restore_command\s*\(\s*param->write\.value\s*,\s*param->write\.len\b[\s\S]{0,220}"
+            r"PM_RESTORE_OPCODE_COMMIT[\s\S]{0,220}PM_RESTORE_STATUS_OK[\s\S]{0,220}"
+            r"clear_vault_backup_sessions\s*\(",
+            write_section,
+        ):
+            errors.append("layout_service.c: restore commit success must clear backup sessions")
+        e104 = re.search(
+            r"param->write\.handle\s*==\s*password_admin_command_char_handle",
+            write_section,
+        )
+        if e104:
+            next_branch = write_section.find("param->write.handle == layout_char_handle",
+                                             e104.end())
+            window = write_section[e104.end(): next_branch if next_branch > 0 else e104.end() + 1200]
+            if re.search(r"\b(?:ESP_LOG\w*|printf|puts)\b", window):
+                errors.append("layout_service.c: restore E104 branch must not log frames")
+    helper = _extract_functions(layout_code).get("clear_vault_backup_sessions")
+    if helper is None or "pm_backup_session_clear" not in helper:
+        errors.append("layout_service.c: missing backup session clearing helper")
+
+    # Legacy rNN/v2 compatibility must not be reintroduced anywhere in the
+    # password manager core/adapter paths.
+    for path, code in (
+        (vault_path, vault_code),
+        (restore_path, restore_code),
+        (backup_path, backup_code),
+        (manager_path, manager_code),
+    ):
+        for legacy in ("legacy", "migrate", "compat", "rnn"):
+            if re.search(r"\b" + legacy + r"[A-Za-z0-9_]*\b", code, re.I):
+                errors.append(
+                    f"{path.name}: legacy/v2 compatibility symbol reintroduced ({legacy})"
+                )
+                break
+        if re.search(r"\bv2\b", code, re.I):
+            errors.append(f"{path.name}: legacy v2 compatibility reintroduced")
+
 
 def main():
     root = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
@@ -5420,6 +5825,7 @@ def main():
     check_boot_gate_wiring(root, errors)
     check_mouse_invariants(root, errors)
     check_password_backup_invariants(root, errors)
+    check_password_restore_invariants(root, errors)
     check_password_lockout_policy_invariants(root, errors)
     check_ble_power_and_fsm_invariants(root, errors)
     check_menu_timeout_invariants(root, errors)
@@ -5441,7 +5847,8 @@ def main():
         "GAP/GATTS callback registration and advertising start call sites are unique; "
         "USB boot gating and deferred-init wiring invariants hold; "
         "mouse report ID/descriptor and mouse-path routing invariants hold; "
-        "encrypted vault backup/admin GATT, name-key and read-only invariants hold; "
+        "encrypted vault backup/admin/restore GATT, name-key, revision and read-only invariants hold; "
+        "restore protocol constants, double-buffer/control wiring, no new GATT chars and no legacy rNN/v2 compatibility hold; "
         "fixed 60 s local-password lockout cap and non-escalating docs/GUI invariants hold; "
         "BLE battery-idle deinit, pure-C FSM/sequencer, monotonic tokens, teardown sleep-safety and Report Target isolation invariants hold; "
         "menu timeout event/navigation/render refresh, update-rate transitions, typing pause, password timing, "

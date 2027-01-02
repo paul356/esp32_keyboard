@@ -14,6 +14,7 @@
 #include "password_vault.h"
 #include "password_backup.h"
 #include "password_admin.h"
+#include "password_restore.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -70,6 +71,24 @@ void password_manager_admin_command(const uint8_t *frame, size_t frame_len,
                                     uint8_t result[PM_ADMIN_RESULT_LEN]);
 /* Copy the latest 8-byte admin result (all zero before the first command). */
 void password_manager_admin_result(uint8_t result[PM_ADMIN_RESULT_LEN]);
+
+/* Encrypted vault restore protocol for 0xE104 opcodes 5..9 / 0xE105 result.
+ * Uses the same shared admin busy flag and vault/LCD serialization as
+ * management commands; the latest 8-byte restore result is also stored in
+ * the admin result slot read through 0xE105. */
+void password_manager_restore_command(const uint8_t *frame, size_t frame_len,
+                                      uint8_t result[PM_RESTORE_RESULT_LEN]);
+/* Clear active restore staging and inactive/stale staging data (BLE
+ * disconnect, service/init reset, boot cleanup). */
+void password_manager_restore_reset(void);
+/* Erase both vault namespaces and the control blob (factory reset/clear),
+ * leaving the vault locked and the shared lockout reset. On partial failure the
+ * persisted control state is re-read and the in-RAM vault remains locked. */
+pm_status_t password_manager_factory_reset(void);
+/* Register a callback (e.g. BLE backup-session cache invalidation) invoked
+ * outside the vault state mutex after a factory-reset attempt or successful
+ * restore commit. Pass NULL to unregister. */
+void password_manager_set_backup_reset_hook(void (*fn)(void));
 
 /* Generate a strong random password using only the character sets enabled in
  * enabled_mask (PM_CHARSET_*); every enabled set appears at least once. */

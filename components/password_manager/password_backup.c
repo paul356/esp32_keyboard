@@ -51,11 +51,13 @@ pm_status_t pm_backup_parse_select(const uint8_t *payload, size_t len,
     uint8_t kind = payload[0];
     if (kind != PM_BACKUP_KIND_META &&
         kind != PM_BACKUP_KIND_NAME_LIST &&
-        kind != PM_BACKUP_KIND_RECORD) {
+        kind != PM_BACKUP_KIND_RECORD &&
+        kind != PM_BACKUP_KIND_REVISION) {
         return PM_ERR_INVALID_ARG;
     }
     uint8_t name_len = payload[3];
-    if (kind == PM_BACKUP_KIND_META || kind == PM_BACKUP_KIND_NAME_LIST) {
+    if (kind == PM_BACKUP_KIND_META || kind == PM_BACKUP_KIND_NAME_LIST ||
+        kind == PM_BACKUP_KIND_REVISION) {
         if (len != 4u || name_len != 0u) {
             return PM_ERR_INVALID_ARG;
         }
@@ -96,7 +98,8 @@ pm_status_t pm_backup_select(pm_vault_t *vault, pm_backup_session_t *session,
     }
     if (kind != PM_BACKUP_KIND_META &&
         kind != PM_BACKUP_KIND_NAME_LIST &&
-        kind != PM_BACKUP_KIND_RECORD) {
+        kind != PM_BACKUP_KIND_RECORD &&
+        kind != PM_BACKUP_KIND_REVISION) {
         return PM_ERR_INVALID_ARG;
     }
     if (kind == PM_BACKUP_KIND_RECORD) {
@@ -157,6 +160,30 @@ pm_status_t pm_backup_select(pm_vault_t *vault, pm_backup_session_t *session,
             }
             return PM_ERR_INVALID_ARG;
         }
+    } else if (kind == PM_BACKUP_KIND_REVISION) {
+        uint8_t meta[PM_META_BLOB_LEN];
+        size_t meta_len = 0;
+        st = pm_vault_read_raw_meta(vault, meta, sizeof(meta), &meta_len);
+        pm_secure_zero(meta, sizeof(meta));
+        if (st != PM_OK) {
+            return st;
+        }
+        uint64_t revision = 0;
+        st = pm_vault_get_revision(vault, &revision);
+        if (st != PM_OK) {
+            return st;
+        }
+        if (offset > PM_BACKUP_REVISION_LEN) {
+            return PM_ERR_INVALID_ARG;
+        }
+        data = malloc(PM_BACKUP_REVISION_LEN);
+        if (!data) {
+            return PM_ERR_STORAGE;
+        }
+        for (size_t i = 0; i < PM_BACKUP_REVISION_LEN; i++) {
+            data[i] = (uint8_t)((revision >> (i * 8u)) & 0xFFu);
+        }
+        data_len = PM_BACKUP_REVISION_LEN;
     } else {
         uint8_t blob[PM_RECORD_BLOB_MAX];
         size_t len = 0;

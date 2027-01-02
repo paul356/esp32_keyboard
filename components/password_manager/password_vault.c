@@ -40,7 +40,102 @@ static bool pm_vault_ops_valid(const pm_vault_ops_t *ops)
            ops->kv_iterate;
 }
 
+void pm_vault_control_encode(const pm_vault_control_t *control,
+                             uint8_t out[PM_CONTROL_BLOB_LEN])
+{
+    if (!control || !out) {
+        return;
+    }
+    memset(out, 0, PM_CONTROL_BLOB_LEN);
+    out[0] = (uint8_t)PM_CONTROL_MAGIC_0;
+    out[1] = (uint8_t)PM_CONTROL_MAGIC_1;
+    out[2] = (uint8_t)PM_CONTROL_FORMAT_VERSION;
+    out[3] = control->active_slot;
+    for (size_t i = 0; i < 8u; i++) {
+        out[PM_CONTROL_REVISION_OFFSET + i] =
+            (uint8_t)((control->revision >> (i * 8u)) & 0xFFu);
+    }
+}
+
+pm_status_t pm_vault_control_decode(const uint8_t *blob, size_t len,
+                                    pm_vault_control_t *out)
+{
+    if (!blob || !out) {
+        return PM_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+    if (len != PM_CONTROL_BLOB_LEN) {
+        return PM_ERR_CORRUPT;
+    }
+    if (blob[0] != (uint8_t)PM_CONTROL_MAGIC_0 ||
+        blob[1] != (uint8_t)PM_CONTROL_MAGIC_1 ||
+        blob[2] != (uint8_t)PM_CONTROL_FORMAT_VERSION ||
+        blob[3] > PM_VAULT_SLOT_B) {
+        return PM_ERR_CORRUPT;
+    }
+    for (size_t i = 4u; i < PM_CONTROL_REVISION_OFFSET; i++) {
+        if (blob[i] != 0u) {
+            return PM_ERR_CORRUPT;
+        }
+    }
+    uint64_t revision = 0;
+    for (size_t i = 0; i < 8u; i++) {
+        revision |= ((uint64_t)blob[PM_CONTROL_REVISION_OFFSET + i]) << (i * 8u);
+    }
+    out->present = true;
+    out->active_slot = blob[3];
+    out->revision = revision;
+    return PM_OK;
+}
+
 static pm_status_t pm_vault_require_integrity(pm_vault_t *vault);
+
+typedef struct {
+    bool reserved;
+    uint64_t previous;
+} pm_revision_txn_t;
+
+static pm_status_t pm_vault_revision_reserve(pm_vault_t *vault,
+                                             pm_revision_txn_t *txn)
+{
+    if (!vault || !txn) {
+        return PM_ERR_INVALID_ARG;
+    }
+    memset(txn, 0, sizeof(*txn));
+    if (!vault->ops.revision_read && !vault->ops.revision_write) {
+        return PM_OK;
+    }
+    if (!vault->ops.revision_read || !vault->ops.revision_write) {
+        return PM_ERR_STORAGE;
+    }
+    uint64_t current = 0;
+    if (vault->ops.revision_read(vault->ops.ctx, &current) != 0) {
+        return PM_ERR_STORAGE;
+    }
+    if (current == UINT64_MAX) {
+        return PM_ERR_STORAGE;
+    }
+    int rc = vault->ops.revision_write(vault->ops.ctx, current + 1u);
+    if (rc == PM_KV_ERR_FULL) {
+        return PM_ERR_FULL;
+    }
+    if (rc != 0) {
+        return PM_ERR_STORAGE;
+    }
+    txn->reserved = true;
+    txn->previous = current;
+    return PM_OK;
+}
+
+static void pm_vault_revision_rollback(pm_vault_t *vault,
+                                       pm_revision_txn_t *txn)
+{
+    if (!vault || !txn || !txn->reserved) {
+        return;
+    }
+    txn->reserved = false;
+    (void)vault->ops.revision_write(vault->ops.ctx, txn->previous);
+}
 
 pm_status_t pm_vault_init(pm_vault_t *vault, const pm_vault_ops_t *ops)
 {
@@ -65,6 +160,23 @@ void pm_vault_lock(pm_vault_t *vault)
 bool pm_vault_is_unlocked(const pm_vault_t *vault)
 {
     return vault && vault->unlocked;
+}
+
+pm_status_t pm_vault_get_revision(pm_vault_t *vault, uint64_t *revision_out)
+{
+    if (!vault || !revision_out) {
+        return PM_ERR_INVALID_ARG;
+    }
+    *revision_out = 0;
+    if (!vault->ops.revision_read) {
+        return PM_OK;
+    }
+    uint64_t revision = 0;
+    if (vault->ops.revision_read(vault->ops.ctx, &revision) != 0) {
+        return PM_ERR_STORAGE;
+    }
+    *revision_out = revision;
+    return PM_OK;
 }
 
 static pm_status_t pm_vault_read_meta(pm_vault_t *vault,
@@ -121,6 +233,9 @@ pm_status_t pm_vault_setup(pm_vault_t *vault,
         return PM_ERR_INVALID_ARG;
     }
     pm_vault_lock(vault);
+    bool keep_revision = false;
+    pm_revision_txn_t revision_txn;
+    memset(&revision_txn, 0, sizeof(revision_txn));
     pm_status_t st = pm_validate_local_password(local_password, local_len);
     if (st != PM_OK) {
         return st;
@@ -173,12 +288,19 @@ pm_status_t pm_vault_setup(pm_vault_t *vault,
         goto cleanup;
     }
 
+    st = pm_vault_revision_reserve(vault, &revision_txn);
+    if (st != PM_OK) {
+        goto cleanup;
+    }
+
     uint8_t blob[PM_META_BLOB_LEN];
     pm_meta_build_blob(&fields, blob);
     rc = vault->ops.kv_write(vault->ops.ctx, PM_META_NVS_KEY, blob, sizeof(blob));
     if (rc != 0) {
         pm_secure_zero(blob, sizeof(blob));
         st = (rc == PM_KV_ERR_FULL) ? PM_ERR_FULL : PM_ERR_STORAGE;
+        keep_revision =
+            (vault->ops.kv_exists(vault->ops.ctx, PM_META_NVS_KEY) != 0);
         goto cleanup;
     }
     pm_secure_zero(blob, sizeof(blob));
@@ -193,6 +315,9 @@ cleanup:
     pm_secure_zero(aad, sizeof(aad));
     pm_secure_zero(&fields, sizeof(fields));
     if (st != PM_OK) {
+        if (!keep_revision) {
+            pm_vault_revision_rollback(vault, &revision_txn);
+        }
         pm_vault_lock(vault);
     }
     return st;
@@ -764,6 +889,9 @@ static pm_status_t pm_vault_add_keyed(pm_vault_t *vault,
     memset(tag, 0, sizeof(tag));
     size_t aad_len = 0;
     size_t blob_len = 0;
+    bool keep_revision = false;
+    pm_revision_txn_t revision_txn;
+    memset(&revision_txn, 0, sizeof(revision_txn));
 
     st = pm_record_make_aad(trimmed, trimmed_len, aad, &aad_len);
     if (st != PM_OK) {
@@ -786,19 +914,30 @@ static pm_status_t pm_vault_add_keyed(pm_vault_t *vault,
         goto cleanup;
     }
 
+    st = pm_vault_revision_reserve(vault, &revision_txn);
+    if (st != PM_OK) {
+        goto cleanup;
+    }
+
     char key[PM_NVS_KEY_SIZE];
     memset(key, 0, sizeof(key));
     memcpy(key, trimmed, trimmed_len);
     key[trimmed_len] = '\0';
     rc = vault->ops.kv_write(vault->ops.ctx, key, blob, blob_len);
-    pm_secure_zero(key, sizeof(key));
     if (rc != 0) {
         st = (rc == PM_KV_ERR_FULL) ? PM_ERR_FULL : PM_ERR_STORAGE;
+        keep_revision = (vault->ops.kv_exists(vault->ops.ctx, key) != 0);
+    }
+    pm_secure_zero(key, sizeof(key));
+    if (rc != 0) {
         goto cleanup;
     }
     st = PM_OK;
 
 cleanup:
+    if (st != PM_OK && !keep_revision) {
+        pm_vault_revision_rollback(vault, &revision_txn);
+    }
     pm_secure_zero(ciphertext, sizeof(ciphertext));
     pm_secure_zero(blob, sizeof(blob));
     pm_secure_zero(aad, sizeof(aad));
@@ -940,8 +1079,20 @@ pm_status_t pm_vault_delete(pm_vault_t *vault,
     if (!found) {
         return PM_ERR_NOT_FOUND;
     }
+    pm_revision_txn_t revision_txn;
+    memset(&revision_txn, 0, sizeof(revision_txn));
+    st = pm_vault_revision_reserve(vault, &revision_txn);
+    if (st != PM_OK) {
+        return st;
+    }
     int r = vault->ops.kv_erase(vault->ops.ctx, ref.key);
     if (r != 0) {
+        /* Roll the revision back only when the old record is still present.
+         * If the failed erase removed the key, or presence cannot be probed,
+         * the vault may have changed; keep the incremented revision. */
+        if (vault->ops.kv_exists(vault->ops.ctx, ref.key) > 0) {
+            pm_vault_revision_rollback(vault, &revision_txn);
+        }
         return PM_ERR_STORAGE;
     }
     return PM_OK;
@@ -1056,6 +1207,9 @@ pm_status_t pm_vault_manage_update(pm_vault_t *vault,
     const char *plain_password = new_password;
     size_t plain_len = new_password_len;
     pm_status_t result = PM_OK;
+    bool keep_revision = false;
+    pm_revision_txn_t revision_txn;
+    memset(&revision_txn, 0, sizeof(revision_txn));
 
     if (!replace) {
         int drc = vault->ops.aes_gcm_decrypt(vault->ops.ctx,
@@ -1116,6 +1270,11 @@ pm_status_t pm_vault_manage_update(pm_vault_t *vault,
         goto cleanup_new;
     }
 
+    result = pm_vault_revision_reserve(vault, &revision_txn);
+    if (result != PM_OK) {
+        goto cleanup_new;
+    }
+
     char new_key[PM_NVS_KEY_SIZE];
     memset(new_key, 0, sizeof(new_key));
     memcpy(new_key, final_name, final_name_len);
@@ -1125,12 +1284,35 @@ pm_status_t pm_vault_manage_update(pm_vault_t *vault,
         int wrc = vault->ops.kv_write(vault->ops.ctx, new_key, new_blob, new_blob_len);
         if (wrc != 0) {
             result = (wrc == PM_KV_ERR_FULL) ? PM_ERR_FULL : PM_ERR_STORAGE;
+            /* A failed write can still have changed the existing key. Only
+             * roll back when the pre-update bytes are demonstrably intact. */
+            uint8_t current[PM_RECORD_BLOB_MAX];
+            memset(current, 0, sizeof(current));
+            size_t current_len = 0;
+            int rr = vault->ops.kv_read(vault->ops.ctx, new_key, current,
+                                        sizeof(current), &current_len);
+            bool intact = (rr == 0 && current_len == old_len &&
+                           memcmp(current, old_blob, old_len) == 0);
+            pm_secure_zero(current, sizeof(current));
+            if (!intact) {
+                keep_revision = true;
+            }
         }
     } else {
         int wrc = vault->ops.kv_write(vault->ops.ctx, new_key, new_blob, new_blob_len);
         if (wrc != 0) {
-            (void)vault->ops.kv_erase(vault->ops.ctx, new_key);
             result = (wrc == PM_KV_ERR_FULL) ? PM_ERR_FULL : PM_ERR_STORAGE;
+            /* Rename write failure: clean up the new key. Roll back later only
+             * if the cleanup verifies that the new key is gone; a cleanup
+             * failure means the vault may have changed and keeps the revision.
+             * Report STORAGE when cleanup itself fails. */
+            int erc = vault->ops.kv_erase(vault->ops.ctx, new_key);
+            /* Erase error is still a clean rollback when the key is confirmed
+             * absent; otherwise the new key may remain and revision stays. */
+            if (erc != 0 && vault->ops.kv_exists(vault->ops.ctx, new_key) != 0) {
+                keep_revision = true;
+                result = PM_ERR_STORAGE;
+            }
         } else {
             uint8_t verify[PM_RECORD_BLOB_MAX];
             memset(verify, 0, sizeof(verify));
@@ -1140,7 +1322,10 @@ pm_status_t pm_vault_manage_update(pm_vault_t *vault,
                              memcmp(verify, new_blob, new_blob_len) == 0);
             pm_secure_zero(verify, sizeof(verify));
             if (!verified) {
-                (void)vault->ops.kv_erase(vault->ops.ctx, new_key);
+                int erc = vault->ops.kv_erase(vault->ops.ctx, new_key);
+                if (erc != 0 && vault->ops.kv_exists(vault->ops.ctx, new_key) != 0) {
+                    keep_revision = true;
+                }
                 result = PM_ERR_STORAGE;
             } else if (vault->ops.kv_erase(vault->ops.ctx, target->key) != 0) {
                 int old_present = vault->ops.kv_exists(vault->ops.ctx, target->key);
@@ -1148,7 +1333,15 @@ pm_status_t pm_vault_manage_update(pm_vault_t *vault,
                  * deterministically present (> 0). Absent (0) or a probe
                  * error (< 0) must not delete the only remaining copy. */
                 if (old_present > 0) {
-                    (void)vault->ops.kv_erase(vault->ops.ctx, new_key);
+                    int erc = vault->ops.kv_erase(vault->ops.ctx, new_key);
+                    if (erc != 0 && vault->ops.kv_exists(vault->ops.ctx, new_key) != 0) {
+                        keep_revision = true;
+                    }
+                } else {
+                    /* The old key is gone or its presence is unknown: the
+                     * verified new copy stays, so the vault changed and the
+                     * incremented revision must be retained. */
+                    keep_revision = true;
                 }
                 result = PM_ERR_STORAGE;
             }
@@ -1163,6 +1356,9 @@ cleanup_new:
     pm_secure_zero(nonce, sizeof(nonce));
     pm_secure_zero(tag, sizeof(tag));
 cleanup:
+    if (result != PM_OK && !keep_revision) {
+        pm_vault_revision_rollback(vault, &revision_txn);
+    }
     pm_secure_zero(old_password, sizeof(old_password));
     pm_secure_zero(&old_info, sizeof(old_info));
     pm_secure_zero(old_blob, sizeof(old_blob));
@@ -1178,8 +1374,19 @@ pm_status_t pm_vault_manage_delete(pm_vault_t *vault, const pm_vault_ref_t *targ
     if (st != PM_OK) {
         return st;
     }
+    pm_revision_txn_t revision_txn;
+    memset(&revision_txn, 0, sizeof(revision_txn));
+    st = pm_vault_revision_reserve(vault, &revision_txn);
+    if (st != PM_OK) {
+        return st;
+    }
     int r = vault->ops.kv_erase(vault->ops.ctx, target->key);
     if (r != 0) {
+        /* Retain the reserved revision unless the old record is verified
+         * still present (unchanged vault). */
+        if (vault->ops.kv_exists(vault->ops.ctx, target->key) > 0) {
+            pm_vault_revision_rollback(vault, &revision_txn);
+        }
         return PM_ERR_STORAGE;
     }
     return PM_OK;
