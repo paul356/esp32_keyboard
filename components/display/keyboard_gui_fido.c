@@ -1183,6 +1183,18 @@ static void fido_prompt_snapshot_reset_request(fido_prompt_pending_t *req,
     }
 }
 
+/*
+ * GUI/init/test-teardown reset only.
+ *
+ * This snapshots active/pending prompt state WITHOUT holding or taking the
+ * prompt reservation. It is only safe when called from the GUI/idle context
+ * during initialization, re-initialization or test teardown, when no
+ * backend/keyboard task can concurrently call fido_ui_prompt_request().
+ * Never call it concurrently with a request producer: a racing reservation or
+ * pending payload could be lost or the reservation could be released twice.
+ * If this ever becomes a production re-init path, serialize the reset onto
+ * the GUI loop or acquire the prompt reservation first.
+ */
 void keyboard_gui_fido_reset(void)
 {
     fido_prompt_pending_t req;

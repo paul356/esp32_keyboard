@@ -749,6 +749,21 @@ static void pump_events(void)
     }
 }
 
+static bool last_queued_event(esp_event_base_t *base, int32_t *id)
+{
+    if (s_event_count == 0) {
+        return false;
+    }
+    size_t index = (s_event_tail + TEST_MAX_EVENTS - 1) % TEST_MAX_EVENTS;
+    if (base) {
+        *base = s_events[index].base;
+    }
+    if (id) {
+        *id = s_events[index].id;
+    }
+    return true;
+}
+
 static void clear_events(void)
 {
     s_event_head = 0;
@@ -2172,6 +2187,61 @@ static void test_keyboard_gui_fido_reset_cleanup(void)
     CHECK(current_is("Reset Credentials"));
 }
 
+static void test_password_picker_event_handler_prompt_guard(void)
+{
+    reset_scenario(&s_mock_ops);
+    reset_prompt_counters();
+    goto_security_child("Reset Credentials");
+    CHECK(current_is("Reset Credentials"));
+    CHECK(any_text_contains("Reset SSH keys?"));
+
+    /* Capture the exact OPEN_PASSWORD_PICKER_EVENT queued by the inactive
+     * request path, then dispatch it through the registered handler. */
+    int open_before = s_open_picker_calls;
+    keyboard_gui_passwords_request_open();
+    esp_event_base_t open_base = NULL;
+    int32_t open_id = -1;
+    CHECK(last_queued_event(&open_base, &open_id));
+    CHECK(open_base != NULL);
+    pump_events();
+    CHECK(s_open_picker_calls == open_before + 1);
+    CHECK(current_is("Reset Credentials"));
+    CHECK(!fido_ui_prompt_is_active());
+
+    /* With a prompt active, queue the same event directly (bypassing the
+     * request-side guard) so the registered handler itself must reject it. */
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    CHECK(current_is("Reset Credentials"));
+    CHECK(any_text_contains("Reset SSH keys?"));
+    CHECK(visible_text_exact("SSH Register"));
+    open_before = s_open_picker_calls;
+    CHECK(drv_loop_post_event(open_base, open_id, NULL, 0, 0) == ESP_OK);
+    pump_events();
+    CHECK(s_open_picker_calls == open_before);
+    CHECK(fido_ui_prompt_is_active());
+    CHECK(current_is("Reset Credentials"));
+    CHECK(any_text_contains("Reset SSH keys?"));
+    CHECK(visible_text_exact("SSH Register"));
+    CHECK(s_prompt_calls == 0);
+
+    /* After the prompt ends, the same handler accepts the event again. */
+    send_event(INPUT_EVENT_ESC, 0);
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CANCELLED);
+    CHECK(!fido_ui_prompt_is_active());
+    advance_ms(FIDO_UI_PROMPT_FEEDBACK_MS);
+    fido_ui_poll();
+    CHECK(drv_loop_post_event(open_base, open_id, NULL, 0, 0) == ESP_OK);
+    pump_events();
+    CHECK(s_open_picker_calls == open_before + 1);
+    CHECK(current_is("Reset Credentials"));
+    CHECK(any_text_contains("Reset SSH keys?"));
+}
+
 static void test_function_key_prompt_suppression_mapping(void)
 {
     reset_scenario(&s_mock_ops);
@@ -2232,6 +2302,7 @@ int main(void)
     test_prompt_reentrant_request_paths();
     test_prompt_validation_post_failure_and_async_outcome();
     test_keyboard_gui_fido_reset_cleanup();
+    test_password_picker_event_handler_prompt_guard();
     test_function_key_prompt_suppression_mapping();
     test_fido_helper_formatting();
 

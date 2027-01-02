@@ -33,6 +33,12 @@ esp_err_t keyboard_gui_fido_init(void);
 
 /**
  * @brief Reset FIDO prompt/modal state and delete the reusable overlay.
+ *
+ * GUI/idle-context only: intended for init/re-init and host-test teardown.
+ * It snapshots pending/active prompt state WITHOUT holding the prompt
+ * reservation and must never run concurrently with a backend or keyboard task
+ * calling fido_ui_prompt_request(). If this ever becomes a production re-init
+ * path, serialize it onto the GUI loop or acquire the prompt reservation first.
  */
 void keyboard_gui_fido_reset(void);
 

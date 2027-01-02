@@ -5072,6 +5072,48 @@ def check_fido_ui_invariants(root, errors):
         errors.append(
             "keyboard_gui_fido.c: GUI-ready flag must use atomic store"
         )
+    internal_h_path = (display_dir / "private_include" /
+                       "keyboard_gui_internal.h")
+    internal_h_raw = (internal_h_path.read_text(encoding="utf-8")
+                      if internal_h_path.is_file() else "")
+    if not internal_h_raw:
+        errors.append("FIDO UI: missing private_include/keyboard_gui_internal.h")
+    else:
+        reset_decl_doc = internal_h_raw.split("keyboard_gui_fido_reset", 1)[0]
+        reset_decl_doc = reset_decl_doc[max(0, len(reset_decl_doc) - 900):]
+        for marker in (
+            "GUI/idle-context only", "fido_ui_prompt_request()",
+            "reservation", "GUI loop",
+        ):
+            if marker.lower() not in reset_decl_doc.lower():
+                errors.append(
+                    "keyboard_gui_internal.h: keyboard_gui_fido_reset doc must "
+                    f"state caller-context contract ({marker})"
+                )
+    reset_doc = fido_gui_raw.split("void keyboard_gui_fido_reset(void)", 1)[0]
+    reset_doc = reset_doc[max(0, len(reset_doc) - 900):]
+    for marker in (
+        "GUI/init/test-teardown reset only", "without holding",
+        "fido_ui_prompt_request()", "reservation",
+    ):
+        if marker.lower() not in reset_doc.lower():
+            errors.append(
+                "keyboard_gui_fido.c: keyboard_gui_fido_reset implementation doc "
+                f"must state reservation/caller-context contract ({marker})"
+            )
+    for source_root in (root / "components", root / "main"):
+        if not source_root.is_dir():
+            continue
+        for source_path in source_root.rglob("*.c"):
+            if source_path == fido_gui_path:
+                continue
+            source_code = strip_c(source_path.read_text(encoding="utf-8"))
+            if re.search(r"\bkeyboard_gui_fido_reset\s*\(", source_code):
+                errors.append(
+                    "production code must not call keyboard_gui_fido_reset() "
+                    f"({source_path.relative_to(root)}); it is GUI/idle/test "
+                    "teardown only unless serialized onto the GUI loop"
+                )
     reset_body = _c_function_body(fido_gui, "keyboard_gui_fido_reset")
     if reset_body is None:
         errors.append("keyboard_gui_fido.c: missing keyboard_gui_fido_reset")
