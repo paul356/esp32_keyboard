@@ -19,8 +19,8 @@ static bool s_backend_registered = false;
 esp_err_t fido_ui_register_backend(const fido_ui_backend_ops_t *ops)
 {
     if (!ops) {
+        __atomic_store_n(&s_backend_registered, false, __ATOMIC_RELEASE);
         memset(&s_backend_ops, 0, sizeof(s_backend_ops));
-        s_backend_registered = false;
         ESP_LOGI(TAG, "FIDO UI backend cleared (state unsupported)");
         return ESP_OK;
     }
@@ -29,14 +29,14 @@ esp_err_t fido_ui_register_backend(const fido_ui_backend_ops_t *ops)
         return ESP_ERR_INVALID_ARG;
     }
     s_backend_ops = *ops;
-    s_backend_registered = true;
+    __atomic_store_n(&s_backend_registered, true, __ATOMIC_RELEASE);
     ESP_LOGI(TAG, "FIDO UI backend registered");
     return ESP_OK;
 }
 
 bool fido_ui_backend_registered(void)
 {
-    return s_backend_registered;
+    return __atomic_load_n(&s_backend_registered, __ATOMIC_ACQUIRE);
 }
 
 esp_err_t fido_ui_get_status(fido_ui_status_t *status)
@@ -45,7 +45,8 @@ esp_err_t fido_ui_get_status(fido_ui_status_t *status)
         return ESP_ERR_INVALID_ARG;
     }
     memset(status, 0, sizeof(*status));
-    if (!s_backend_registered || !s_backend_ops.get_status) {
+    if (!__atomic_load_n(&s_backend_registered, __ATOMIC_ACQUIRE) ||
+        !s_backend_ops.get_status) {
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -71,7 +72,8 @@ bool fido_ui_pin_settings_available(void)
 
 esp_err_t fido_ui_set_enabled(bool enabled)
 {
-    if (!s_backend_registered || !s_backend_ops.set_enabled) {
+    if (!__atomic_load_n(&s_backend_registered, __ATOMIC_ACQUIRE) ||
+        !s_backend_ops.set_enabled) {
         return ESP_ERR_INVALID_STATE;
     }
     return s_backend_ops.set_enabled(enabled);
@@ -79,7 +81,8 @@ esp_err_t fido_ui_set_enabled(bool enabled)
 
 esp_err_t fido_ui_reset_credentials(void)
 {
-    if (!s_backend_registered || !s_backend_ops.reset_credentials) {
+    if (!__atomic_load_n(&s_backend_registered, __ATOMIC_ACQUIRE) ||
+        !s_backend_ops.reset_credentials) {
         return ESP_ERR_INVALID_STATE;
     }
     return s_backend_ops.reset_credentials();

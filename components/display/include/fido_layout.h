@@ -36,16 +36,27 @@
     (FIDO_RESET_CARD_HEIGHT_PX + 2u * FIDO_LINE_GAP_PX + \
      FIDO_RESET_WARNING_HEIGHT_PX + FIDO_RESET_HINT_HEIGHT_PX)
 
+/* Prompt: full-screen overlay with a 2 px focus border and 1 px inner
+ * padding, so the usable box is 278x70 inside the 284x76 panel. The header
+ * and content children must fit that inner box exactly. */
+#define FIDO_PROMPT_CARD_BORDER_PX 2u
+#define FIDO_PROMPT_PAD_PX FIDO_SCREEN_PAD_PX
+#define FIDO_PROMPT_WIDTH_PX \
+    (LCD_WIDTH - 2u * (FIDO_PROMPT_CARD_BORDER_PX + FIDO_PROMPT_PAD_PX))
+#define FIDO_PROMPT_HEIGHT_PX \
+    (LCD_HEIGHT - 2u * (FIDO_PROMPT_CARD_BORDER_PX + FIDO_PROMPT_PAD_PX))
+#define FIDO_PROMPT_HEADER_HEIGHT_PX FIDO_HEADER_HEIGHT_PX
+#define FIDO_PROMPT_CONTENT_HEIGHT_PX \
+    (FIDO_PROMPT_HEIGHT_PX - FIDO_PROMPT_HEADER_HEIGHT_PX)
+
 /* Prompt: app identity line + action hint line + outcome feedback line. */
 #define FIDO_PROMPT_APP_HEIGHT_PX FIDO_FONT_10_LINE_HEIGHT_PX
 #define FIDO_PROMPT_HINT_HEIGHT_PX FIDO_FONT_8_LINE_HEIGHT_PX
 #define FIDO_PROMPT_FEEDBACK_HEIGHT_PX FIDO_FONT_8_LINE_HEIGHT_PX
-#define FIDO_PROMPT_CONTENT_HEIGHT_PX \
+#define FIDO_PROMPT_LINES_HEIGHT_PX \
     (FIDO_PROMPT_APP_HEIGHT_PX + 2u * FIDO_LINE_GAP_PX + \
      FIDO_PROMPT_HINT_HEIGHT_PX + 2u * FIDO_LINE_GAP_PX + \
      FIDO_PROMPT_FEEDBACK_HEIGHT_PX)
-
-#define FIDO_PROMPT_CARD_BORDER_PX 2u
 
 _Static_assert(2u * FIDO_SCREEN_PAD_PX + FIDO_HEADER_HEIGHT_PX +
                    FIDO_CONTENT_HEIGHT_PX == LCD_HEIGHT,
@@ -60,8 +71,24 @@ _Static_assert(FIDO_SCREEN_LINES_HEIGHT_PX <= FIDO_CONTENT_HEIGHT_PX,
                "FIDO status/toggle/PIN lines must fit the content area");
 _Static_assert(FIDO_RESET_CONTENT_HEIGHT_PX <= FIDO_CONTENT_HEIGHT_PX,
                "Reset confirmation card, warning and hint must fit the content area");
-_Static_assert(FIDO_PROMPT_CONTENT_HEIGHT_PX <= FIDO_CONTENT_HEIGHT_PX,
+_Static_assert(FIDO_PROMPT_WIDTH_PX ==
+                   LCD_WIDTH - 2u * (FIDO_PROMPT_CARD_BORDER_PX +
+                                     FIDO_PROMPT_PAD_PX),
+               "Prompt inner width must reserve its border and padding");
+_Static_assert(FIDO_PROMPT_HEIGHT_PX ==
+                   LCD_HEIGHT - 2u * (FIDO_PROMPT_CARD_BORDER_PX +
+                                      FIDO_PROMPT_PAD_PX),
+               "Prompt inner height must reserve its border and padding");
+_Static_assert(FIDO_PROMPT_HEADER_HEIGHT_PX +
+                   FIDO_PROMPT_CONTENT_HEIGHT_PX == FIDO_PROMPT_HEIGHT_PX,
+               "Prompt header and content must fit inside the bordered inner box");
+_Static_assert(PW_HEADER_TITLE_WIDTH_PX + PW_HEADER_PAD_X_PX +
+                   PW_HEADER_STATUS_WIDTH_PX <= FIDO_PROMPT_WIDTH_PX,
+               "Prompt header title and status must fit inside the bordered inner box");
+_Static_assert(FIDO_PROMPT_LINES_HEIGHT_PX <= FIDO_PROMPT_CONTENT_HEIGHT_PX,
                "Prompt app line, action hint and feedback must fit the content area");
+_Static_assert(FIDO_PROMPT_LINES_HEIGHT_PX <= FIDO_CONTENT_HEIGHT_PX,
+               "Prompt app line, action hint and feedback must fit the panel content area");
 _Static_assert(FIDO_PROMPT_APP_HEIGHT_PX >=
                    FIDO_FONT_10_LINE_HEIGHT_PX,
                "Prompt app identity line height must fit Montserrat 10");
@@ -72,5 +99,5 @@ _Static_assert(FIDO_PROMPT_FEEDBACK_HEIGHT_PX >=
                    FIDO_FONT_8_LINE_HEIGHT_PX,
                "Prompt outcome feedback line height must fit Montserrat 8");
 _Static_assert(FIDO_UI_APP_LINE_MAX_LEN <=
-                   (FIDO_CONTENT_WIDTH_PX / 6u),
-               "Prompt app identity line must fit horizontally in 282 px");
+                   (FIDO_PROMPT_WIDTH_PX / 6u),
+               "Prompt app identity line must fit horizontally in the bordered inner box");

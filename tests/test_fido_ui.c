@@ -112,6 +112,7 @@ static struct _lv_obj_t s_lv_pool[TEST_LV_MAX_OBJS];
 static struct _lv_obj_t s_screen;
 static struct _lv_obj_t s_layer_top;
 static size_t s_lv_live;
+static int s_lv_fail_alloc = -1;
 
 #define TEST_LV_MAX_TIMERS 4
 struct _lv_timer_t {
@@ -137,10 +138,17 @@ static void lv_model_reset(void)
     s_screen.in_use = true;
     s_layer_top.in_use = true;
     s_lv_live = 0;
+    s_lv_fail_alloc = -1;
 }
 
 static struct _lv_obj_t *lv_alloc(lv_obj_t *parent, bool is_label)
 {
+    if (s_lv_fail_alloc == 0) {
+        return NULL;
+    }
+    if (s_lv_fail_alloc > 0) {
+        s_lv_fail_alloc--;
+    }
     if (!parent) {
         parent = &s_screen;
     }
@@ -268,6 +276,77 @@ static size_t live_prompt_overlay_objects(void)
         }
     }
     return count;
+}
+
+static bool prompt_layout_fits_panel(void)
+{
+    struct _lv_obj_t *panel = NULL;
+    for (size_t i = 0; i < TEST_LV_MAX_OBJS; i++) {
+        struct _lv_obj_t *obj = &s_lv_pool[i];
+        if (obj->in_use && obj->parent == &s_layer_top &&
+            obj->width == LCD_WIDTH && obj->height == LCD_HEIGHT &&
+            obj->border_width == (int32_t)FIDO_PROMPT_CARD_BORDER_PX &&
+            obj->pad_all == (int32_t)FIDO_PROMPT_PAD_PX) {
+            panel = obj;
+            break;
+        }
+    }
+    if (!panel) {
+        return false;
+    }
+    int32_t inner_w =
+        panel->width - 2 * (panel->border_width + panel->pad_all);
+    int32_t inner_h =
+        panel->height - 2 * (panel->border_width + panel->pad_all);
+    if (inner_w != (int32_t)FIDO_PROMPT_WIDTH_PX ||
+        inner_h != (int32_t)FIDO_PROMPT_HEIGHT_PX) {
+        return false;
+    }
+    int32_t total_h = 0;
+    int32_t child_count = 0;
+    for (struct _lv_obj_t *child = panel->first_child;
+         child; child = child->next_sibling) {
+        if (child->width > inner_w || child->height > inner_h) {
+            return false;
+        }
+        total_h += child->height;
+        child_count++;
+        int32_t child_w =
+            child->width - 2 * (child->border_width + child->pad_all);
+        int32_t child_h =
+            child->height - 2 * (child->border_width + child->pad_all);
+        int32_t content_h = 0;
+        int32_t content_w = 0;
+        size_t n = 0;
+        for (struct _lv_obj_t *gc = child->first_child;
+             gc; gc = gc->next_sibling) {
+            if (gc->width > child_w || gc->height > child_h) {
+                return false;
+            }
+            content_h += gc->height;
+            content_w += gc->width;
+            n++;
+        }
+        if (child->flex_flow == LV_FLEX_FLOW_ROW) {
+            if (n > 1) {
+                content_w += (int32_t)(n - 1) * child->pad_column;
+            }
+            if (content_w > child_w) {
+                return false;
+            }
+        } else {
+            if (n > 1) {
+                content_h += (int32_t)(n - 1) * child->pad_row;
+            }
+            if (content_h > child_h) {
+                return false;
+            }
+        }
+    }
+    if (child_count > 1) {
+        total_h += (child_count - 1) * panel->pad_row;
+    }
+    return child_count >= 2 && total_h <= inner_h;
 }
 
 lv_color_t lv_color_black(void)
@@ -584,6 +663,7 @@ static test_event_t s_events[TEST_MAX_EVENTS];
 static size_t s_event_head;
 static size_t s_event_tail;
 static size_t s_event_count;
+static bool s_drv_post_fail;
 
 esp_err_t drv_loop_register_handler(esp_event_base_t event_base,
                                     int32_t event_id,
@@ -606,6 +686,9 @@ esp_err_t drv_loop_post_event(esp_event_base_t event_base, int32_t event_id,
                               TickType_t ticks_to_wait)
 {
     (void)ticks_to_wait;
+    if (s_drv_post_fail) {
+        return ESP_FAIL;
+    }
     if (s_event_count >= TEST_MAX_EVENTS) {
         return ESP_ERR_NO_MEM;
     }
@@ -641,20 +724,28 @@ esp_err_t drv_loop_unregister_handler(esp_event_base_t event_base,
     return ESP_OK;
 }
 
+static bool pump_one_event(void)
+{
+    if (s_event_count == 0) {
+        return false;
+    }
+    test_event_t ev = s_events[s_event_head];
+    s_event_head = (s_event_head + 1) % TEST_MAX_EVENTS;
+    s_event_count--;
+    for (size_t i = 0; i < s_handler_count; i++) {
+        if (s_handlers[i].base == ev.base &&
+            s_handlers[i].id == ev.id &&
+            s_handlers[i].handler) {
+            s_handlers[i].handler(s_handlers[i].arg, ev.base, ev.id,
+                                  ev.data);
+        }
+    }
+    return true;
+}
+
 static void pump_events(void)
 {
-    while (s_event_count > 0) {
-        test_event_t ev = s_events[s_event_head];
-        s_event_head = (s_event_head + 1) % TEST_MAX_EVENTS;
-        s_event_count--;
-        for (size_t i = 0; i < s_handler_count; i++) {
-            if (s_handlers[i].base == ev.base &&
-                s_handlers[i].id == ev.id &&
-                s_handlers[i].handler) {
-                s_handlers[i].handler(s_handlers[i].arg, ev.base, ev.id,
-                                      ev.data);
-            }
-        }
+    while (pump_one_event()) {
     }
 }
 
@@ -704,6 +795,8 @@ static bool s_clear_keyboard_while_prompt_active;
 static bool s_typing;
 static int s_update_stats_calls;
 static int s_passwords_poll_calls;
+static int s_open_picker_calls;
+static bool (*s_suppression_fn)(void);
 
 void clear_keyboard(void)
 {
@@ -723,6 +816,7 @@ void keyboard_gui_passwords_poll(void)
 
 void keyboard_gui_passwords_open_picker(void)
 {
+    s_open_picker_calls++;
 }
 
 void keyboard_gui_bt_pair_kb_prompt_for_passkey(struct menu_item *self,
@@ -765,6 +859,11 @@ void function_key_set_password_picker_callback(
     void (*fn)(void))
 {
     (void)fn;
+}
+
+void function_key_set_suppression_callback(bool (*fn)(void))
+{
+    s_suppression_fn = fn;
 }
 
 input_event_e scancode_to_input_event(uint8_t scancode)
@@ -1004,6 +1103,8 @@ static void reset_scenario(const fido_ui_backend_ops_t *ops)
     s_clear_keyboard_while_prompt_active = false;
     s_update_stats_calls = 0;
     s_passwords_poll_calls = 0;
+    s_open_picker_calls = 0;
+    s_drv_post_fail = false;
     mock_setup();
     fido_ui_register_backend(ops);
     CHECK(menu_state_init());
@@ -1241,6 +1342,43 @@ static void reset_prompt_counters(void)
     s_report_outcome_in_cb = 0;
 }
 
+typedef struct {
+    int id;
+    int calls;
+    fido_ui_action_t action;
+    fido_ui_prompt_result_t result;
+} reentrant_prompt_ctx_t;
+
+static reentrant_prompt_ctx_t *s_reenter_first;
+static reentrant_prompt_ctx_t *s_reenter_second;
+static int s_reenter_request_rc = -999;
+
+static const uint8_t ALT_HASH[FIDO_UI_APP_HASH_SIZE] = {
+    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+};
+
+static void reentrant_prompt_cb(fido_ui_action_t action,
+                                fido_ui_prompt_result_t result, void *ctx)
+{
+    reentrant_prompt_ctx_t *req = (reentrant_prompt_ctx_t *)ctx;
+    if (!req) {
+        return;
+    }
+    req->calls++;
+    req->action = action;
+    req->result = result;
+    if (req == s_reenter_first && req->calls == 1 && s_reenter_second) {
+        /* Re-enter the prompt API from the callback after the reservation
+         * was released; the new request must remain intact. */
+        s_reenter_request_rc = fido_ui_prompt_request(
+            FIDO_UI_ACTION_LOGIN, ALT_HASH, reentrant_prompt_cb,
+            s_reenter_second);
+    }
+}
+
 static void test_status_and_toggle_with_backend(void)
 {
     reset_scenario(&s_mock_ops);
@@ -1362,8 +1500,10 @@ static void test_reset_flow(void)
     reset_scenario(&s_mock_ops);
     s_mock.status.enabled = true;
     s_mock.status.signature_counter = 5;
+    s_mock.reset_calls = 0;
     goto_security_child("Reset Credentials");
     CHECK(current_is("Reset Credentials"));
+    CHECK(s_mock.reset_calls == 0);
     CHECK(visible_text_exact("Reset SSH keys?"));
     CHECK(visible_text_exact("Erases all SSH keys"));
     CHECK(visible_text_exact("Enter=Confirm Esc=Cancel"));
@@ -1432,6 +1572,24 @@ static void test_reset_flow(void)
     s_mock.reset_err = ESP_OK;
     send_event(INPUT_EVENT_ESC, 0);
     CHECK(current_is("Security Key"));
+
+    /* Registered backend with failed get_status on Reset shows explicit error,
+     * starts no confirmation timer and never calls reset. */
+    s_mock.get_err = ESP_FAIL;
+    s_mock.reset_calls = 0;
+    goto_security_child("Reset Credentials");
+    CHECK(current_is("Reset Credentials"));
+    CHECK(visible_text_exact("State: Error"));
+    CHECK(visible_text_exact("Backend: Read failed"));
+    send_event(INPUT_EVENT_ENTER, 0);
+    CHECK(s_mock.reset_calls == 0);
+    advance_ms(FIDO_UI_RESET_CONFIRM_TIMEOUT_MS + 1000);
+    fido_ui_poll();
+    CHECK(current_is("Reset Credentials"));
+    CHECK(s_mock.reset_calls == 0);
+    send_event(INPUT_EVENT_ESC, 0);
+    CHECK(current_is("Security Key"));
+    s_mock.get_err = ESP_OK;
 }
 
 static void test_pin_gating_and_guidance(void)
@@ -1753,6 +1911,7 @@ static void test_prompt_overlay_lifecycle_and_cleanup(void)
                                  test_prompt_cb, NULL) == ESP_OK);
     pump_events();
     CHECK(fido_ui_prompt_is_active());
+    CHECK(prompt_layout_fits_panel());
     size_t first_objects = live_objects();
     size_t overlay_objects = live_prompt_overlay_objects();
     CHECK(first_objects > baseline);
@@ -1772,6 +1931,7 @@ static void test_prompt_overlay_lifecycle_and_cleanup(void)
                                      SSH_HASH, test_prompt_cb, NULL) == ESP_OK);
         pump_events();
         CHECK(fido_ui_prompt_is_active());
+        CHECK(prompt_layout_fits_panel());
         if (i % 3 == 0) {
             send_event(INPUT_EVENT_ENTER, 0);
             CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CONFIRMED);
@@ -1809,11 +1969,241 @@ static void test_prompt_overlay_lifecycle_and_cleanup(void)
     CHECK(current_is("Main Menu"));
 }
 
+static void run_reentrant_prompt_case(int mode)
+{
+    /* mode 0: normal finish; mode 1: busy rejection; mode 2: overlay error. */
+    reset_scenario(&s_mock_ops);
+    reset_prompt_counters();
+    reentrant_prompt_ctx_t first = {0};
+    reentrant_prompt_ctx_t second = {0};
+    first.id = 1;
+    second.id = 2;
+    s_reenter_first = &first;
+    s_reenter_second = &second;
+    s_reenter_request_rc = -999;
+    if (mode == 1) {
+        s_typing = true;
+    } else if (mode == 2) {
+        s_lv_fail_alloc = 0;
+    }
+
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 reentrant_prompt_cb, &first) == ESP_OK);
+    CHECK(pump_one_event());
+    if (mode == 0) {
+        CHECK(fido_ui_prompt_is_active());
+        CHECK(first.calls == 0);
+        CHECK(visible_text_exact("SSH Register"));
+        send_event(INPUT_EVENT_ENTER, 0);
+        CHECK(first.result == FIDO_UI_PROMPT_CONFIRMED);
+    } else if (mode == 1) {
+        CHECK(!fido_ui_prompt_is_active());
+        CHECK(first.result == FIDO_UI_PROMPT_BUSY);
+        s_typing = false;
+    } else {
+        CHECK(!fido_ui_prompt_is_active());
+        CHECK(first.result == FIDO_UI_PROMPT_ERROR);
+        CHECK(live_prompt_overlay_objects() == 0);
+        s_lv_fail_alloc = -1;
+    }
+    CHECK(first.calls == 1);
+    CHECK(first.action == FIDO_UI_ACTION_REGISTER);
+    CHECK(second.calls == 0);
+    /* The callback's reentrant request must return OK and its pending
+     * action/callback/context/app_line must survive the old finish path. */
+    CHECK(s_reenter_request_rc == ESP_OK);
+
+    CHECK(pump_one_event());
+    CHECK(fido_ui_prompt_is_active());
+    CHECK(second.calls == 0);
+    CHECK(visible_text_exact("SSH Login"));
+    CHECK(visible_text_exact("App 1111111111111111"));
+    CHECK(visible_text_exact("Waiting"));
+    CHECK(prompt_layout_fits_panel());
+
+    send_event(INPUT_EVENT_ESC, 0);
+    CHECK(second.calls == 1);
+    CHECK(second.action == FIDO_UI_ACTION_LOGIN);
+    CHECK(second.result == FIDO_UI_PROMPT_CANCELLED);
+    CHECK(first.calls == 1);
+    CHECK(!fido_ui_prompt_is_active());
+    CHECK(!pump_one_event());
+    s_reenter_first = NULL;
+    s_reenter_second = NULL;
+    advance_ms(FIDO_UI_PROMPT_FEEDBACK_MS);
+    fido_ui_poll();
+}
+
+static void test_prompt_reentrant_request_paths(void)
+{
+    run_reentrant_prompt_case(0);
+    run_reentrant_prompt_case(1);
+    run_reentrant_prompt_case(2);
+}
+
+static void test_prompt_validation_post_failure_and_async_outcome(void)
+{
+    reset_scenario(&s_mock_ops);
+    reset_prompt_counters();
+
+    /* Invalid args reject without reservation/prompt/callback. */
+    CHECK(fido_ui_get_status(NULL) == ESP_ERR_INVALID_ARG);
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, NULL,
+                                 test_prompt_cb, NULL) == ESP_ERR_INVALID_ARG);
+    CHECK(fido_ui_prompt_request((fido_ui_action_t)99, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_ERR_INVALID_ARG);
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_LOGIN, SSH_HASH, NULL,
+                                 NULL) == ESP_ERR_INVALID_ARG);
+    pump_events();
+    CHECK(s_prompt_calls == 0);
+    CHECK(!fido_ui_prompt_is_active());
+    CHECK(live_prompt_overlay_objects() == 0);
+
+    /* Queue post failure must clear pending and release reservation. */
+    s_drv_post_fail = true;
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_FAIL);
+    s_drv_post_fail = false;
+    pump_events();
+    CHECK(s_prompt_calls == 0);
+    CHECK(!fido_ui_prompt_is_active());
+    CHECK(live_prompt_overlay_objects() == 0);
+
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    send_event(INPUT_EVENT_ESC, 0);
+    CHECK(s_prompt_calls == 1);
+    advance_ms(FIDO_UI_PROMPT_FEEDBACK_MS);
+    fido_ui_poll();
+    CHECK(!fido_ui_prompt_dismiss_feedback_pending());
+
+    /* Async report_outcome after the callback returns updates the visible
+     * result banner on the next poll. */
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_LOGIN, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    send_event(INPUT_EVENT_ENTER, 0);
+    CHECK(s_prompt_calls == 1);
+    CHECK(visible_text_exact("Done"));
+    CHECK(visible_text_exact("Confirmed"));
+    fido_ui_prompt_report_outcome(true);
+    fido_ui_poll();
+    CHECK(visible_text_exact("Success"));
+    CHECK(!visible_text_exact("Confirmed"));
+
+    reset_prompt_counters();
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    send_event(INPUT_EVENT_ENTER, 0);
+    CHECK(s_prompt_calls == 1);
+    CHECK(visible_text_exact("Confirmed"));
+    fido_ui_prompt_report_outcome(false);
+    fido_ui_poll();
+    CHECK(visible_text_exact("Failed"));
+    CHECK(!visible_text_exact("Confirmed"));
+}
+
+static void test_keyboard_gui_fido_reset_cleanup(void)
+{
+    /* Pending request + active screen: reset deletes the screen and delivers
+     * CANCELLED exactly once before clearing the pending request. */
+    reset_scenario(&s_mock_ops);
+    reset_prompt_counters();
+    /* Prime the one-time menu Enter-feedback overlay so the baseline
+     * includes it; Reset cleanup must only remove FIDO-owned UI. */
+    goto_security_child("Status");
+    menu_return_to_keyboard_mode();
+    size_t baseline = live_objects();
+    size_t baseline_overlay = live_prompt_overlay_objects();
+    goto_security_child("Status");
+    CHECK(live_objects() > baseline);
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    CHECK(!fido_ui_prompt_is_active());
+    keyboard_gui_fido_reset();
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CANCELLED);
+    CHECK(!fido_ui_prompt_is_active());
+    CHECK(live_objects() == baseline);
+    keyboard_gui_fido_reset();
+    CHECK(s_prompt_calls == 1);
+    pump_events();
+    CHECK(s_prompt_calls == 1);
+    CHECK(live_objects() == baseline);
+
+    /* Active prompt + active Reset screen: reset deletes both UI trees,
+     * cancels once and clears the reset timer so polling cannot touch freed
+     * state. */
+    reset_scenario(&s_mock_ops);
+    reset_prompt_counters();
+    goto_security_child("Status");
+    menu_return_to_keyboard_mode();
+    baseline = live_objects();
+    baseline_overlay = live_prompt_overlay_objects();
+    goto_security_child("Reset Credentials");
+    CHECK(current_is("Reset Credentials"));
+    CHECK(live_objects() > baseline);
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_LOGIN, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    CHECK(prompt_layout_fits_panel());
+    CHECK(live_prompt_overlay_objects() > baseline_overlay);
+    CHECK(s_prompt_calls == 0);
+    s_mock.reset_calls = 0;
+    keyboard_gui_fido_reset();
+    CHECK(s_prompt_calls == 1);
+    CHECK(s_last_prompt_result == FIDO_UI_PROMPT_CANCELLED);
+    CHECK(!fido_ui_prompt_is_active());
+    CHECK(live_prompt_overlay_objects() == baseline_overlay);
+    CHECK(live_objects() == baseline);
+    advance_ms(FIDO_UI_RESET_CONFIRM_TIMEOUT_MS + 1000);
+    fido_ui_poll();
+    CHECK(s_mock.reset_calls == 0);
+    pump_events();
+    CHECK(s_prompt_calls == 1);
+    CHECK(current_is("Reset Credentials"));
+}
+
+static void test_function_key_prompt_suppression_mapping(void)
+{
+    reset_scenario(&s_mock_ops);
+    reset_prompt_counters();
+    CHECK(s_suppression_fn == fido_ui_prompt_is_active);
+    CHECK(!s_suppression_fn());
+
+    CHECK(fido_ui_prompt_request(FIDO_UI_ACTION_REGISTER, SSH_HASH,
+                                 test_prompt_cb, NULL) == ESP_OK);
+    pump_events();
+    CHECK(fido_ui_prompt_is_active());
+    CHECK(s_suppression_fn());
+    int open_before = s_open_picker_calls;
+    keyboard_gui_passwords_request_open();
+    pump_events();
+    CHECK(s_open_picker_calls == open_before);
+
+    send_event(INPUT_EVENT_ESC, 0);
+    CHECK(!s_suppression_fn());
+    keyboard_gui_passwords_request_open();
+    pump_events();
+    CHECK(s_open_picker_calls == open_before + 1);
+    advance_ms(FIDO_UI_PROMPT_FEEDBACK_MS);
+    fido_ui_poll();
+}
+
 static void test_fido_helper_formatting(void)
 {
     char line[FIDO_UI_APP_LINE_MAX_LEN];
     fido_ui_format_app_identity(SSH_HASH, line);
     CHECK(strcmp(line, "App e30610e8a1621159") == 0);
+    fido_ui_format_app_identity(SSH_HASH, NULL);
     CHECK(FIDO_UI_PROMPT_TIMEOUT_MS == 30000u);
     CHECK(FIDO_UI_RESET_CONFIRM_TIMEOUT_MS == 10000u);
     CHECK(FIDO_UI_APP_HASH_DISPLAY_BYTES == 8u);
@@ -1821,6 +2211,12 @@ static void test_fido_helper_formatting(void)
     CHECK(LCD_HEIGHT == 76);
     CHECK(FIDO_CONTENT_HEIGHT_PX == 59u);
     CHECK(FIDO_HEADER_HEIGHT_PX == 15u);
+    CHECK(FIDO_PROMPT_CARD_BORDER_PX == 2u);
+    CHECK(FIDO_PROMPT_PAD_PX == 1u);
+    CHECK(FIDO_PROMPT_WIDTH_PX == 278u);
+    CHECK(FIDO_PROMPT_HEIGHT_PX == 70u);
+    CHECK(FIDO_PROMPT_CONTENT_HEIGHT_PX == 55u);
+    CHECK(FIDO_PROMPT_LINES_HEIGHT_PX == 35u);
 }
 
 int main(void)
@@ -1833,6 +2229,10 @@ int main(void)
     test_prompt_timeout_and_busy_guards();
     test_input_gate_consumes_keys_and_blocks_host();
     test_prompt_overlay_lifecycle_and_cleanup();
+    test_prompt_reentrant_request_paths();
+    test_prompt_validation_post_failure_and_async_outcome();
+    test_keyboard_gui_fido_reset_cleanup();
+    test_function_key_prompt_suppression_mapping();
     test_fido_helper_formatting();
 
     if (failures != 0) {

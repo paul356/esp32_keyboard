@@ -58,7 +58,7 @@ The keyboard has an LCD in the upper-right corner. By default it shows the **inp
     └── Reset Credentials
 ```
 
-The **Security Key** menu is currently a UI shell: FIDO/U2F/SSH backend integration is pending, so Status reports `State: Unsupported` / `Backend: Unavailable` and Enable / Disable and Reset Credentials never fake success until a FIDO backend is enabled. **PIN Settings** appears only when a future backend reports CTAP2 + clientPIN capability. SSH Register/SSH Login confirmation prompts show the action, the `App` prefix from the first 8 bytes of SHA-256(application), Enter/Esc controls and a 30 s timeout; Reset Credentials requires an explicit Enter confirmation with a 10 s timeout.
+The **Security Key** menu is currently a UI shell: FIDO/U2F/SSH backend integration is pending, so Status reports `State: Unsupported` / `Backend: Unavailable` and Enable / Disable and Reset Credentials never fake success until a FIDO backend is enabled. **PIN Settings** appears only when a future backend reports CTAP2 + clientPIN capability. SSH Register/SSH Login confirmation prompts show the action, the `App` prefix from the first 8 bytes of SHA-256(application), Enter/Esc controls and a 30 s timeout; Reset Credentials requires an explicit Enter confirmation with a 10 s timeout. After a prompt result, the brief result banner is dismissed by the next non-timeout menu event, which is consumed by that dismissal (keyboard-mode typing is unaffected); timeouts still pass through.
 
 Navigate the menu by rotating the knob (left/right) to move between items, pressing **Enter** to select, and pressing **Esc** to go back. The keyboard captures all key input while the menu is active; press **Esc** repeatedly or wait 5 seconds to return to the input info screen.
 

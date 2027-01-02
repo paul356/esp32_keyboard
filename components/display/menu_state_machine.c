@@ -95,8 +95,12 @@ bool menu_state_process_event(input_event_e event, unsigned char ch)
     if (fido_ui_prompt_is_active()) {
         return fido_ui_prompt_handle_input(event, ch);
     }
-    /* Dismiss the prompt's brief result banner on the next menu event so it
-     * never lingers or feeds that event to the menu underneath. */
+    /* The prompt result banner is intentionally visual-only but consumes
+     * the next non-timeout menu event: that event only dismisses the banner
+     * and never reaches the menu underneath, so users need a second key
+     * press to act in the menu after a prompt result. Keyboard-mode typing
+     * does not pass through this menu path and is unaffected; timeout
+     * events still pass through after dismissing the banner. */
     if (fido_ui_prompt_dismiss_feedback_pending()) {
         fido_ui_prompt_dismiss_feedback();
         if (event != INPUT_EVENT_TIMEOUT) {

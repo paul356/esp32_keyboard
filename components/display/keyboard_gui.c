@@ -139,7 +139,9 @@ static void prompt_for_passkey_event_handler(void *arg, esp_event_base_t base, i
 static void open_password_picker_event_handler(void *arg, esp_event_base_t base, int32_t id, void *event_data)
 {
     if (base == KEYBOARD_GUI_EVENTS && id == OPEN_PASSWORD_PICKER_EVENT) {
-        if (keyboard_gui_passwords_is_typing()) {
+        /* Defense in depth: a function key or queued event must not open the
+         * password picker and navigate the menu under an active FIDO prompt. */
+        if (keyboard_gui_passwords_is_typing() || fido_ui_prompt_is_active()) {
             return;
         }
         keyboard_gui_passwords_open_picker();
@@ -192,6 +194,7 @@ esp_err_t keyboard_gui_init(void)
     }
 
     function_key_set_password_picker_callback(keyboard_gui_passwords_request_open);
+    function_key_set_suppression_callback(fido_ui_prompt_is_active);
 
     keyboard_gui_init_keyboard_stats();
 
@@ -362,6 +365,9 @@ esp_err_t keyboard_gui_post_input_event_isr(input_event_e event, char keycode)
 
 void keyboard_gui_passwords_request_open(void)
 {
+    if (fido_ui_prompt_is_active()) {
+        return;
+    }
     esp_err_t ret = drv_loop_post_event(KEYBOARD_GUI_EVENTS,
                                         OPEN_PASSWORD_PICKER_EVENT,
                                         NULL, 0, 0);

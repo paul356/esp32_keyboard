@@ -31,10 +31,16 @@
 
 static char ip_str[20];
 static function_key_password_picker_fn s_password_picker_fn = NULL;
+static function_key_suppression_fn s_suppression_fn = NULL;
 
 void function_key_set_password_picker_callback(function_key_password_picker_fn fn)
 {
     s_password_picker_fn = fn;
+}
+
+void function_key_set_suppression_callback(function_key_suppression_fn fn)
+{
+    s_suppression_fn = fn;
 }
 
 const int title_length = 20;
@@ -133,6 +139,13 @@ static esp_err_t turn_on_hotspot(void)
 
 esp_err_t process_function_key(uint16_t keycode)
 {
+    /* Modal UI (e.g. FIDO confirmation prompt) suppresses all function-key
+     * side effects at the keymap boundary, including password picker posting,
+     * device-info typing, WiFi/hotspot changes, NKRO and BLE actions. */
+    if (s_suppression_fn && s_suppression_fn()) {
+        return ESP_OK;
+    }
+
     switch (keycode) {
     case FUNCTION_KEY_DEVICE_INFO:
         print_device_info();
