@@ -23,10 +23,13 @@
 #include "report.h"
 #include "esp_log.h"
 #include "keycode_config.h"
+#include "fido_usb.h"
 
 #define TAG "HID_DESC"
 #define EPNUM_HID1 0x3
 #define EPNUM_HID2 0x4
+#define EPNUM_FIDO_OUT 0x01
+#define EPNUM_FIDO_IN 0x81
 
 enum {
     STRID_LANGID = 0,
@@ -37,8 +40,12 @@ enum {
 };
 
 enum {
-    TUSB_DESC_TOTAL_LEN = TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN * 2
+    TUSB_DESC_TOTAL_LEN = TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN * 2 + TUD_HID_INOUT_DESC_LEN
 };
+
+_Static_assert(TUSB_DESC_TOTAL_LEN == 91, "USB configuration descriptor must be 91 bytes");
+_Static_assert(ITF_NUM_FIDO == FIDO_USB_HID_INTERFACE, "FIDO interface index mismatch");
+_Static_assert(FIDO_EPSIZE == 64, "FIDO endpoint size must be 64 bytes");
 
 #ifdef NKRO_ENABLE
 #define TUD_HID_REPORT_DESC_NKRO_KEYBOARD(...) \
@@ -134,10 +141,21 @@ uint8_t const desc_boot_report[] ={
     TUD_HID_REPORT_DESC_KEYBOARD()
 };
 
+// FIDO/U2F HID report descriptor (Usage Page 0xF1D0, Usage 0x01, no report ID,
+// 64-byte IN and OUT reports). Literal bytes avoid a TinyUSB version dependency.
+uint8_t const desc_fido_report[] = {
+    0x06, 0xD0, 0xF1, 0x09, 0x01, 0xA1, 0x01, 0x09, 0x20,
+    0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x40,
+    0x81, 0x02, 0x09, 0x21, 0x15, 0x00, 0x26, 0xFF, 0x00,
+    0x75, 0x08, 0x95, 0x40, 0x91, 0x02, 0xC0
+};
+_Static_assert(sizeof(desc_fido_report) == 34, "FIDO report descriptor must be 34 bytes");
+
 static uint8_t const descriptor_hid_default[] = {
     TUD_CONFIG_DESCRIPTOR(1, ITF_NUM_TOTAL, 0, TUSB_DESC_TOTAL_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 500),
     TUD_HID_DESCRIPTOR(ITF_NUM_BOOT_KB, STRID_HID, 1, sizeof(desc_boot_report), 0x80 | EPNUM_HID1, ESP32S3_EPSIZE, 10),
-    TUD_HID_DESCRIPTOR(ITF_NUM_COMPOSITE, STRID_HID, 0, sizeof(desc_hid_report), 0x80 | EPNUM_HID2, ESP32S3_EPSIZE, 10)
+    TUD_HID_DESCRIPTOR(ITF_NUM_COMPOSITE, STRID_HID, 0, sizeof(desc_hid_report), 0x80 | EPNUM_HID2, ESP32S3_EPSIZE, 10),
+    TUD_HID_INOUT_DESCRIPTOR(ITF_NUM_FIDO, STRID_HID, 0, sizeof(desc_fido_report), EPNUM_FIDO_OUT, EPNUM_FIDO_IN, FIDO_EPSIZE, 1)
 };
 
 static const char * descriptor_str_default[] = {
@@ -216,10 +234,17 @@ bool get_nkro_flag(void)
 
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t itf)
 {
-    if (itf == ITF_NUM_BOOT_KB)
-        return desc_boot_report;
-    else
-        return desc_hid_report;
+    switch (itf)
+    {
+        case ITF_NUM_BOOT_KB:
+            return desc_boot_report;
+        case ITF_NUM_COMPOSITE:
+            return desc_hid_report;
+        case ITF_NUM_FIDO:
+            return desc_fido_report;
+        default:
+            return desc_boot_report;
+    }
 }
 
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type, uint8_t* buffer, uint16_t reqlen)
@@ -237,7 +262,19 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id, hid_report_t
 // received data on OUT endpoint ( Report ID = 0, Type = 0 )
 void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type, uint8_t const* buffer, uint16_t bufsize)
 {
-    (void)instance;
+    if (instance == ITF_NUM_FIDO)
+    {
+        if (report_type == HID_REPORT_TYPE_OUTPUT)
+        {
+            fido_usb_receive(buffer, bufsize);
+        }
+        return;
+    }
+
+    if (instance != ITF_NUM_BOOT_KB && instance != ITF_NUM_COMPOSITE)
+    {
+        return;
+    }
 
     if (report_type == HID_REPORT_TYPE_OUTPUT)
     {
@@ -266,6 +303,51 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_
 
 void tud_hid_set_protocol_cb(uint8_t instance, uint8_t protocol)
 {
+    if (instance != ITF_NUM_BOOT_KB && instance != ITF_NUM_COMPOSITE)
+    {
+        return;
+    }
     ESP_LOGI(TAG, "Set keyboard protocol from %d to %d", keyboard_protocol, protocol);
     keyboard_protocol = protocol;
+}
+
+void tud_hid_report_complete_cb(uint8_t instance, uint8_t const* report, uint16_t len)
+{
+    (void)report;
+    (void)len;
+    if (instance == ITF_NUM_FIDO)
+    {
+        fido_usb_tx_complete();
+    }
+}
+
+void tud_hid_report_failed_cb(uint8_t instance, hid_report_type_t report_type, uint8_t const* report, uint16_t xferred_bytes)
+{
+    (void)report;
+    (void)xferred_bytes;
+    if (instance == ITF_NUM_FIDO && report_type == HID_REPORT_TYPE_INPUT)
+    {
+        fido_usb_tx_failed();
+    }
+}
+
+void tud_mount_cb(void)
+{
+    fido_usb_reset();
+}
+
+void tud_umount_cb(void)
+{
+    fido_usb_reset();
+}
+
+void tud_suspend_cb(bool remote_wakeup_en)
+{
+    (void)remote_wakeup_en;
+    fido_usb_reset();
+}
+
+void tud_resume_cb(void)
+{
+    fido_usb_reset();
 }

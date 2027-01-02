@@ -41,6 +41,14 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id, hid_report_t
                                uint8_t *buffer, uint16_t reqlen);
 void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id, hid_report_type_t report_type,
                            uint8_t const *buffer, uint16_t bufsize);
+void tud_hid_set_protocol_cb(uint8_t instance, uint8_t protocol);
+void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_t len);
+void tud_hid_report_failed_cb(uint8_t instance, hid_report_type_t report_type,
+                              uint8_t const *report, uint16_t xferred_bytes);
+void tud_mount_cb(void);
+void tud_umount_cb(void);
+void tud_suspend_cb(bool remote_wakeup_en);
+void tud_resume_cb(void);
 
 /* Minimal TinyUSB HID report-descriptor DSL for host tests. */
 #define HID_REPORT_DATA_0(data)
@@ -162,10 +170,45 @@ enum {
     HID_COLLECTION_END \
 
 #define TUD_CONFIG_DESC_LEN 9
-#define TUD_HID_DESC_LEN 9
-#define TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP 0xA0
-#define TUD_CONFIG_DESCRIPTOR(...) 9, 2, 0, 0, 0, 0, 0, 0, 0
-#define TUD_HID_DESCRIPTOR(...) 9, 0x21, 0x11, 0x01, 0, 1, 0x22, 0, 0
+#define TUD_HID_DESC_LEN 25
+#define TUD_HID_INOUT_DESC_LEN 32
+#ifndef CFG_TUD_HID
+#define CFG_TUD_HID 3
+#endif
+#ifndef CFG_TUD_HID_EP_BUFSIZE
+#define CFG_TUD_HID_EP_BUFSIZE 64
+#endif
+#define TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP 0x20
+#define TUSB_DESC_CONFIGURATION 0x02
+#define TUSB_DESC_INTERFACE 0x04
+#define TUSB_DESC_ENDPOINT 0x05
+#define TUSB_CLASS_HID 0x03
+#define TUSB_XFER_INTERRUPT 0x03
+#define HID_SUBCLASS_BOOT 1
+#define HID_ITF_PROTOCOL_NONE 0
+#define HID_DESC_TYPE_HID 0x21
+#define HID_DESC_TYPE_REPORT 0x22
+#define STUB_U16_LE(x) (uint8_t)((x) & 0xFF), (uint8_t)(((x) >> 8) & 0xFF)
+#define TUD_CONFIG_DESCRIPTOR(config_num, itfcount, stridx, total_len, attribute, power_ma) \
+    9, TUSB_DESC_CONFIGURATION, STUB_U16_LE(total_len), (uint8_t)(itfcount), \
+    (uint8_t)(config_num), (uint8_t)(stridx), (uint8_t)(0x80u | (attribute)), \
+    (uint8_t)((power_ma) / 2)
+#define TUD_HID_DESCRIPTOR(itfnum, stridx, boot_protocol, report_desc_len, epin, epsize, ep_interval) \
+    9, TUSB_DESC_INTERFACE, (uint8_t)(itfnum), 0, 1, TUSB_CLASS_HID, \
+    (uint8_t)(((boot_protocol) != HID_ITF_PROTOCOL_NONE) ? HID_SUBCLASS_BOOT : 0), \
+    (uint8_t)(boot_protocol), (uint8_t)(stridx), \
+    9, HID_DESC_TYPE_HID, 0x11, 0x01, 0, 1, HID_DESC_TYPE_REPORT, STUB_U16_LE(report_desc_len), \
+    7, TUSB_DESC_ENDPOINT, (uint8_t)(epin), TUSB_XFER_INTERRUPT, STUB_U16_LE(epsize), \
+    (uint8_t)(ep_interval)
+#define TUD_HID_INOUT_DESCRIPTOR(itfnum, stridx, boot_protocol, report_desc_len, epout, epin, epsize, ep_interval) \
+    9, TUSB_DESC_INTERFACE, (uint8_t)(itfnum), 0, 2, TUSB_CLASS_HID, \
+    (uint8_t)(((boot_protocol) != HID_ITF_PROTOCOL_NONE) ? HID_SUBCLASS_BOOT : 0), \
+    (uint8_t)(boot_protocol), (uint8_t)(stridx), \
+    9, HID_DESC_TYPE_HID, 0x11, 0x01, 0, 1, HID_DESC_TYPE_REPORT, STUB_U16_LE(report_desc_len), \
+    7, TUSB_DESC_ENDPOINT, (uint8_t)(epout), TUSB_XFER_INTERRUPT, STUB_U16_LE(epsize), \
+    (uint8_t)(ep_interval), \
+    7, TUSB_DESC_ENDPOINT, (uint8_t)(epin), TUSB_XFER_INTERRUPT, STUB_U16_LE(epsize), \
+    (uint8_t)(ep_interval)
 #define CONFIG_TINYUSB_DESC_MANUFACTURER_STRING "Test Manufacturer"
 #define CONFIG_TINYUSB_DESC_PRODUCT_STRING "Test Product"
 #define CONFIG_TINYUSB_DESC_SERIAL_STRING "123456"

@@ -44,6 +44,7 @@
 #include "function_control.h"
 #include "keyboard_gui.h"
 #include "hid_desc.h"
+#include "fido_usb.h"
 #include "password_manager.h"
 #include "quantum.h"
 
@@ -273,6 +274,7 @@ void app_main()
     password_manager_set_output_callback(password_type_to_host, NULL);
     log_memory_usage("After keyboard reporter registration");
 
+    fido_usb_init();
     enable_usb_hid();
     log_memory_usage("After USB HID enable");
 
@@ -327,6 +329,8 @@ void app_main()
         if (s_usb_boot_waiting) {
             try_complete_usb_boot();
         }
+
+        fido_usb_tick((uint32_t)(esp_timer_get_time() / 1000));
 
         if (s_boot_initialized && ((count++) % 200) == 0) {
             // Process power management based on idle state
