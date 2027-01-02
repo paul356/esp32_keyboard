@@ -12,6 +12,21 @@ MOUSEKEY_SRC = ../components/tmk_core/common/mousekey.c
 MOUSE_SESSION_SRC = ../components/tmk_core/common/mouse_session.c
 MOUSE_ROUTING_SRC = ../components/tmk_core/common/esp32s3/keyboard_report.c
 HID_DESC_SRC = ../components/hid_desc/hid_desc.c
+FIDO_CTAPHID_SRC = ../components/fido/fido_ctaphid.c
+FIDO_USB_SRC = ../components/fido/fido_usb.c
+FIDO_USB_TEST_WRAP = -Wl,--wrap=fido_ctaphid_handle_packet \
+                     -Wl,--wrap=fido_ctaphid_reset \
+                     -Wl,--wrap=fido_ctaphid_tick \
+                     -Wl,--wrap=fido_ctaphid_claim_dispatch \
+                     -Wl,--wrap=fido_ctaphid_complete_dispatch \
+                     -Wl,--wrap=fido_ctaphid_zeroize_dispatch_buffers \
+                     -Wl,--wrap=fido_ctaphid_release_dispatch \
+                     -Wl,--wrap=fido_ctaphid_set_handler \
+                     -Wl,--wrap=fido_ctaphid_enqueue_keepalive \
+                     -Wl,--wrap=fido_ctaphid_tx_peek \
+                     -Wl,--wrap=fido_ctaphid_tx_pop \
+                     -Wl,--wrap=fido_ctaphid_tx_pending \
+                     -Wl,--wrap=fido_ctaphid_tx_head_token
 BLE_EVENTS_SRC = ../components/ble/ble_events.c
 BLE_SECURITY_SRC = ../components/ble/ble_hid_security.c
 FUNCTION_CONTROL_SRC = ../components/control/function_control.c
@@ -73,7 +88,8 @@ TEST_BINS = test_ble_recovery_policy test_ble_adv_fsm test_ble_adv_sequencer tes
             test_mouse_report test_mousekey test_mouse_routing test_key_definitions test_mouse_actions \
             test_password_manager test_password_admin test_password_backup test_password_restore test_password_setup_policy \
             test_password_picker_policy test_function_key test_menu_state_timeout \
-            test_menu_enter_feedback test_password_gui_timeout test_fido_ui
+            test_menu_enter_feedback test_password_gui_timeout test_fido_ui \
+            test_fido_ctaphid test_fido_usb
 MBEDTLS_HOST_OK := $(and $(MBEDTLS_HOST_DIR),$(wildcard $(MBEDTLS_HOST_DIR)/include/mbedtls/gcm.h),$(wildcard $(MBEDTLS_HOST_DIR)/library/gcm.c))
 ifeq ($(MBEDTLS_HOST_OK),)
 TEST_BINS += test_password_crypto_unavailable
@@ -241,10 +257,26 @@ MOUSE_ROUTING_INCLUDES = -Istubs -I../components/keymap/include \
                          -I../components/wifi/include
 
 test_ble_report_map: test_ble_report_map.c $(HID_DESC_SRC) stubs/tinyusb.h \
-                     ../components/hid_desc/include/hid_desc.h
+                     ../components/hid_desc/include/hid_desc.h \
+                     ../components/fido/include/fido_usb.h \
+                     ../components/fido/include/fido_ctaphid.h
 	$(CC) $(CFLAGS) -Wno-unused-parameter -DNKRO_ENABLE -DMOUSEKEY_ENABLE -D__ESP32S3__ \
-		-Istubs -I../components/hid_desc/include -I../components/tmk_core/common \
-		-I../components/quantum $(HID_DESC_SRC) test_ble_report_map.c -o $@
+		-Istubs -I../components/hid_desc/include -I../components/fido/include \
+		-I../components/tmk_core/common -I../components/quantum \
+		$(HID_DESC_SRC) test_ble_report_map.c -o $@
+
+test_fido_ctaphid: test_fido_ctaphid.c $(FIDO_CTAPHID_SRC) \
+                   ../components/fido/include/fido_ctaphid.h
+	$(CC) $(CFLAGS) -I../components/fido/include $(FIDO_CTAPHID_SRC) \
+		test_fido_ctaphid.c -o $@
+
+test_fido_usb: test_fido_usb.c $(FIDO_USB_SRC) $(FIDO_CTAPHID_SRC) \
+               ../components/fido/include/fido_ctaphid.h \
+               ../components/fido/include/fido_usb.h \
+               stubs/freertos/FreeRTOS.h stubs/esp_random.h stubs/esp_timer.h \
+               stubs/tinyusb.h
+	$(CC) $(CFLAGS) -Istubs -I../components/fido/include $(FIDO_USB_TEST_WRAP) \
+		$(FIDO_USB_SRC) $(FIDO_CTAPHID_SRC) test_fido_usb.c -o $@
 
 test_ble_events_routing: test_ble_events_routing.c $(BLE_EVENTS_SRC) \
                          stubs/hal_ble.h stubs/esp_hidd.h stubs/esp_event.h \
@@ -385,6 +417,8 @@ test: $(TEST_BINS) check
 	./test_menu_enter_feedback
 	./test_password_gui_timeout
 	./test_fido_ui
+	./test_fido_ctaphid
+	./test_fido_usb
 	$(CRYPTO_TEST_CMD)
 
 check:

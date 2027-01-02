@@ -24,6 +24,7 @@
 #include "report.h"
 
 #define ESP32S3_EPSIZE 16 // MAX interrupt packet size for esp32s3
+#define FIDO_EPSIZE 64
 #define BOOT_REPORT_LEN 8
 #define BOOT_REPORT_OFFSET 2
 #define MOUSE_REPORT_LEN 5
@@ -36,8 +37,9 @@
 
 enum {
     ITF_NUM_BOOT_KB = 0,
-    ITF_NUM_COMPOSITE,
-    ITF_NUM_TOTAL
+    ITF_NUM_COMPOSITE = 1,
+    ITF_NUM_FIDO = 2,
+    ITF_NUM_TOTAL = 3
 };
 
 /* The BLE HID transport exposes one composite HID service with a single

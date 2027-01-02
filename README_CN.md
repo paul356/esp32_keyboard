@@ -27,6 +27,7 @@ ESP32 系列芯片是乐鑫科技（[Espressif Inc.](https://www.espressif.com)�
 - 内置 Web 服务器，用于键盘状态查看与键位管理
 - 功能键：`info`、`intro`、`hotspot`、`toggle_nkro`、`clear_bonds`、`toggle_broadcast`、`input_password`
 - USB 与 BLE 鼠标模拟：带加速的光标移动、左键/右键点击
+- USB 复合 HID 增加第三个 FIDO/CTAPHID 接口（64 字节中断 IN/OUT 端点，支持 CTAPHID `INIT`/`PING`/`MSG`/`CBOR`/`CANCEL`/`ERROR`/`KEEPALIVE` 传输；**尚未实现 U2F/CTAP1/CTAP2 凭据/密钥/加密/NVS/UI 后端逻辑**）
 - 安全的本机密码管理器：本地密码保护，密码加密存储于 NVS，名称作为明文元数据保存，并在认证后输入到当前活动的 USB/BLE 报告目标
 - 开源固件，支持深度自定义
 
@@ -218,6 +219,57 @@ App 恢复流程与备份 JSON schema v3：保留现有 v2 JSON 字段，并增�
 - **按键与滚轮：** `KC_MS_BTN1`–`KC_MS_BTN5` 按下和抬起鼠标按键。按住可保持按下（拖拽），松开发送抬起报告。`KC_MS_WH_UP`/`KC_MS_WH_DOWN`/`KC_MS_WH_LEFT`/`KC_MS_WH_RIGHT` 发送滚轮和水平平移报告，`KC_MS_ACCEL0`–`KC_MS_ACCEL2` 在按住期间选择加速档位。
 - **传输方式：** 鼠标报告在 USB 复合 HID 描述符与 BLE HID 报告映射中均使用 HID Report ID 2，并沿用现有报告目标路由（USB、BLE 或广播）。切换报告目标、BLE 活动连接或 BLE 广播模式时，会先在原路由上释放按住的鼠标状态再切换；切换图层会清除按住的鼠标状态并发送零报告；BLE 反初始化时同步清除本地鼠标状态，不会向正在销毁的协议栈投递事件。原有 Boot 键盘、6KRO 与 NKRO 报告及接口保持不变。
 - **可配置性：** 鼠标键均为普通可重映射键码（`KC_MS_UP`、`KC_MS_DOWN`、`KC_MS_LEFT`、`KC_MS_RIGHT`、`KC_MS_BTN1`、`KC_MS_BTN2`、`KC_MS_BTN3`–`KC_MS_BTN5`、`KC_MS_WH_*`、`KC_MS_ACCEL0`–`KC_MS_ACCEL2`），在布局 JSON 和键位编辑器中显示为 `BS MS_UP`、`BS MS_BTN1` 等。默认不映射任何鼠标键；可按需分配到第 0–2 层的任意位置。
+
+### USB 复合 HID 与 FIDO CTAPHID 传输
+
+USB 设备通过一个配置描述符暴露三个 HID 接口（总长 91 字节，`bNumInterfaces=3`，保留远程唤醒与 500 mA 配置；`CONFIG_TINYUSB_HID_COUNT=3`）。
+
+| 接口 | 功能 | 类 / 子类 / 协议 | 端点 | 报告描述符 |
+|---|---|---|---|---|
+| 0 | Boot 键盘 | HID (3) / Boot (1) / Keyboard (1) | `0x83` IN，16 B，间隔 10 | `desc_boot_report`，65 B |
+| 1 | 复合键盘/NKRO/鼠标 | HID (3) / None (0) / None (0) | `0x84` IN，16 B，间隔 10 | `desc_hid_report`，189 B（报告 ID 1、5、2） |
+| 2 | FIDO/CTAPHID | HID (3) / None (0) / None (0) | `0x01` OUT、`0x81` IN，各 64 B，间隔 1 | `desc_fido_report`，34 B（Usage Page `0xF1D0`，Usage `0x01`，无报告 ID） |
+
+接口 0/1 及其端点、报告描述符、Boot 协议处理与键盘/NKRO/鼠标报告路径保持逐字节不变。FIDO OUT 报告只送入 CTAPHID 传输层，绝不会被当作键盘 LED 数据处理；接口 2 上的 HID SET_PROTOCOL 不会改变键盘 Boot/报告模式。接口 2 使用低编号的 `0x01`/`0x81` 端点对及其独立的 64 字节报告描述符。
+
+#### CTAPHID 传输（线协议与限制）
+
+传输引擎是纯 C 协议模块（`components/fido/fido_ctaphid.c`），外加一层薄 TinyUSB 粘合层（`components/fido/fido_usb.c`）。每个 HID 报告固定为 64 字节且无报告 ID 前缀：
+
+- **初始包：** 字节 0–3 为 `CID`（4 字节通道 ID，网络/大端序，字节原样复制），字节 4 为 `CMD`（最高位为 1），字节 5–6 为 `BCNT`（16 位大端，最大 **7609**），字节 7–63 为负载（最多 57 字节）。短消息以 0 填充；超过 `BCNT` 的填充被忽略。
+- **续包：** 字节 0–3 为 `CID`，字节 4 为 `SEQ`（`0x00..0x7F`，最高位保留/拒绝），字节 5–63 为负载（最多 59 字节）。最大消息长度 `57 + 128 * 59 = 7609` 字节；`SEQ` 从 `0x00` 开始。
+- **命令：** `INIT` `0x86`、`PING` `0x81`、`MSG` `0x83`、`CBOR` `0x90`、`CANCEL` `0x91`、设备到主机 `KEEPALIVE` `0xBB`、`ERROR` `0xBF`。`WINK` `0x88` 及未知命令返回 `ERROR INVALID_COMMAND`（`0x01`）。
+- **错误码：** `INVALID_COMMAND` `0x01`、`INVALID_PARAMETER` `0x02`、`INVALID_LENGTH` `0x03`、`INVALID_SEQ` `0x04`、`MSG_TIMEOUT` `0x05`、`CHANNEL_BUSY` `0x06`、`INVALID_CHANNEL` `0x0B`、`OTHER` `0x7F`。`ERROR` 响应是在请求 `CID` 上发送的 64 字节初始包：`CMD=0xBF`、`BCNT=1`、1 字节错误码，其余 0 填充。
+
+行为说明：
+
+- **INIT：** 广播 `CID=0xFFFFFFFF` 要求 `BCNT=8`（8 字节 nonce）。17 字节响应回显 nonce，返回大端序新分配的 `CID`、协议版本 `2`、设备主版本 `1`、次版本 `0`、构建号 `0`、能力 `0x00`（不支持 WINK）。设备维护 **4** 个通道的有界表（非 0、非广播、唯一）；表满时返回 `CHANNEL_BUSY` 且不驱逐已有通道。对已分配 `CID` 的 INIT 是重同步：`BCNT=8` 时取消该 `CID` 上在途/待处理的请求，清零其重组/待处理缓冲，清除该 `CID` 已排队的 TX 帧（无法撤回已进入 USB 在途的包），不分配新通道也不影响其他通道，并在同一 `CID` 上返回 17 字节响应，其中分配的 `CID` 等于请求 `CID`。未分配的非广播 `CID` 返回 `INVALID_CHANNEL`，长度错误返回 `INVALID_LENGTH`。4 通道不驱逐的限制意味着若四个通道都被遗弃，仍需 USB 复位才能回收。
+- **PING：** 仅限已分配 `CID`；接受 0–7609 字节并原样回显负载，`BCNT` 与初始/续包分片完全匹配。`BCNT > 7609` 返回 `INVALID_LENGTH`。
+- **MSG / CBOR：** 仅限已分配 `CID`；完整重组后的消息进入延迟处理队列。粘合层在主循环 tick 的任务上下文（所有临界区之外）调用处理器；处理器获得请求字节和 7609 字节响应缓冲，指针仅在调用期间有效，可调用 KEEPALIVE API 而不会死锁；处理器不得保留这些缓冲，也不得递归调用传输层 init/reset。存在待处理/处理中的请求时，新请求返回 `CHANNEL_BUSY`。**本仓库目前尚未注册任何 U2F/CTAP1/CTAP2 处理器**，因此合法的完整 `MSG`/`CBOR` 返回 `ERROR INVALID_COMMAND`；非法/超长消息不会调用处理器。
+- **CANCEL：** 按 CTAP 2.x §11.2.9.1.5，设备对 CANCEL 永不发送响应。若 `CID` 已分配、`BCNT=0` 且该 `CID` 存在活动重组或待处理的延迟分发，则中止请求并清零缓冲；**不会**清除已完成的排队 TX 帧，也不影响其他通道。空闲、其他通道、未分配/广播或非零长度的 CANCEL 一律静默忽略，不改变状态。异步 CBOR 处理器取消 / `CTAP2_ERR_KEEPALIVE_CANCEL` 留待未来 CTAP 处理器模型实现。
+- **KEEPALIVE：** 仅设备到主机 API，1 字节状态 `1`（处理中）或状态 `2`（需要用户确认；status `1` / status `2`），`BCNT=1`，零填充。有界队列最多允许 6 个 KEEPALIVE，同时为最长响应保留 129 个槽位；其他状态/参数被拒绝且不会破坏状态。主机发送的 `KEEPALIVE` 在合法 `CID` 上返回 `INVALID_COMMAND`。
+- **续包：** 无活动重组时的续包视为伪续包并静默忽略（无错误、无状态变化）。存在活动重组时，发往另一已分配 `CID` 的续包在该 `CID` 上返回 `CHANNEL_BUSY` 且不中止活动事务；未分配/广播 `CID` 被忽略；同一 `CID` 上错误/重复/乱序 `SEQ` 中止并清零活动请求，返回 `ERROR INVALID_SEQ`。重组长度必须等于 `BCNT`；尾部填充忽略。最高位为 1 的包是初始命令，必须先校验 `CID`：合法已分配 `CID` 上的 `WINK`、主机 `KEEPALIVE`、主机 `ERROR` 与未知命令返回 `INVALID_COMMAND` 且不中止待处理事务；未分配/广播 `CID` 返回 `INVALID_CHANNEL`。
+- **并发/超时：** 全设备同时只存在一个重组、待分发或已认领处理器事务。存在活动/待处理事务时，另一个合法 `PING`/`MSG`/`CBOR` 请求在请求方 `CID` 上返回 `CHANNEL_BUSY`，不影响当前事务；非法 `CID` 仍返回 `INVALID_CHANNEL`。未完成重组 500 ms 超时（`uint32_t` 回绕安全 tick），清零部分缓冲并在队列有空间时于该 `CID` 入队 `ERROR MSG_TIMEOUT`；已完成待分发/处理中的请求不超时。TX 队列满时超时错误安全丢弃而不覆盖已排队帧；若响应放不下且至少有一个空槽，则改为入队 `CHANNEL_BUSY`。
+- **OUT 报告队列与延迟：** TinyUSB 接收回调只校验 64 字节报告，并在短临界区内复制到有界 **32 报告** OUT 环形队列；回调绝不调用引擎、RNG 或 TinyUSB API。主循环 tick 在所有临界区之外排空队列，以开中断状态完成包处理、RNG、重组、响应构造、清零、超时与处理器分发。因此一条报告最多等待一个 5 ms 主循环 tick（加上整批处理时间）；续包突发按顺序排空。环形队列满时丢弃最新报告（不覆盖旧报告；主机因缺失分片观察到超时或无效序号错误）。
+- **复位/挂起/恢复/卸载：** USB mount/umount/suspend/resume 回调只设置复位标志；在等待复位/复位期间，新 OUT 报告与 TX 泵送均被丢弃。主循环 tick 在一个 5 ms tick 内、临界区之外清空 OUT 环形队列、KEEPALIVE 请求队列、TX 事件以及引擎状态（通道、重组、待分发、TX 队列与静态缓冲），之后必须重新 `INIT`。处理器运行期间收到复位时，其响应被抑制，返回后缓冲被清零。
+- **发送队列与回调：** 有界 **135** 包 FIFO：**129** 个槽位预留给一个最长响应（`1` 个初始包 + `128` 个续包 = 129 帧），另有 **6** 个 KEEPALIVE/控制槽位。IN 传输在途期间队列头保持不动。接口 2 的 `tud_hid_report_complete_cb` 与 `tud_hid_report_failed_cb`（仅 `HID_REPORT_TYPE_INPUT`）只设置短临界区保护的 TX 事件标志；主循环 tick 在临界区之外消费事件，完成且队列头 token 匹配时只弹出一帧，INPUT 失败则保留同一队列头供重试（不会出现续包空洞）。`tud_hid_n_report` 失败/端点为未就绪时同样保留队列头。泵送只在主循环任务上下文、所有临界区之外调用 `tud_ready`/`tud_mounted`/`tud_hid_n_ready(2)`/`tud_hid_n_report(2, 0, packet, 64)`。从主任务或延迟处理器调用 `fido_usb_send_keepalive` 会直接入队并立即泵送；其他任务调用则进入 8 项请求队列，由下一次 tick 排空。`tud_hid_report_complete_cb` 绝不在 TinyUSB 互斥锁下递归泵送。内存均为静态分配（两个 7609 字节引擎缓冲、约 8.6 KB TX FIFO、2 KB OUT 环形队列与小请求队列；合计约 26 KB BSS；TinyUSB 任务中不做堆分配）。
+
+**实现范围：** 本次改动仅增加 USB HID 接口和 CTAPHID 传输层，**不包含任何 U2F/CTAP1/CTAP2 凭据、密钥、证明、密码学、NVS、计数器、PIN 或后端 UI 逻辑**；LCD 的 Security Key 菜单仍是原有 UI 外壳，`components/display/fido_ui.*` 未改动。处理回调是后续协议工作的接入点。
+
+**真机验证限制：** 准备此改动的环境中**未进行**真机及 Linux/Windows/macOS 逐系统 USB 枚举/绑定验证。主机单元测试和 ESP-IDF 构建仅验证描述符字节、线协议分片和静态不变量。请在真机上按以下清单验证后再视为枚举通过：
+
+- **构建与主机检查（在仓库根目录）：**
+  ```sh
+  make -C tests clean test
+  python3 tests/check_static.py .
+  get_idf   # 或 source <esp-idf>/export.sh
+  idf.py set-target esp32s3
+  idf.py build
+  ```
+- **Linux：** 运行 `lsusb -v` 与 `lsusb -t`，确认只有一个配置且 `bNumInterfaces 3`、`wTotalLength 91`；查看各 `/sys/class/hidraw/hidraw*/device/report_descriptor`（FIDO 报告描述符应以 `06 d0 f1 09 01 a1 01` 开头）与 `/sys/class/hidraw/hidraw*/device/uevent`；用 udev 规则给桌面用户授权（例如匹配设备 `idVendor`/`idProduct` 并添加 `TAG+="uaccess"`）。可用 libfido2 的 `fido2-token -L` 探测 CTAPHID；在实现 U2F/CTAP 逻辑之前，`ssh-keygen -t ecdsa-sk` 预期会以 `INVALID_COMMAND` 失败。
+- **macOS：** 运行 `system_profiler SPUSBDataType` 与 `ioreg -p IOUSB -l -w0`；确认三个 HID 接口已由 IOHID 绑定且 FIDO 接口可见。`fido2-token -L` 仅用于描述符/CTAPHID 探测；SK 凭据操作尚未实现。
+- **Windows：** 在设备管理器 → 人体学输入设备中确认键盘、复合与 FIDO HID 设备均已枚举（PowerShell 的 `Get-PnpDevice -Class HIDClass` 也可列出）。Windows 使用系统 HID 类驱动，无需 WinUSB/libusb；`libfido2` 工具使用 Windows HIDAPI 后端。在实现 U2F/CTAP 凭据逻辑前，不要期望 `ssh-keygen -t ecdsa-sk` 成功。
+- **回归清单：** BIOS/UEFI 下的 Boot 键盘、6KRO/NKRO、鼠标报告 ID 2、键盘 Caps Lock LED 处理、USB 挂起/恢复（FIDO 通道被清除并需重新 `INIT`），以及 CTAPHID 通信期间键盘输入不中断。
 
 ### BLE / iOS HID 兼容性
 

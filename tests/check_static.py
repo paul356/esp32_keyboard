@@ -497,6 +497,55 @@ def _c_function_body(code, name):
     return code[open_brace + 1 : close_brace]
 
 
+
+def _critical_regions(text):
+    """Return (start, end_or_None, region_text) for each portENTER_CRITICAL.
+
+    The scan is brace-aware: early returns/exits inside nested blocks do not
+    terminate the region; only a matching portEXIT_CRITICAL at the same brace
+    depth as the enter closes it. This ensures the whole runtime critical
+    region (including tail code after early returns) is inspected.
+    """
+    regions = []
+    enter_re = re.compile(r"\bportENTER_CRITICAL\s*\(")
+    exit_re = re.compile(r"\bportEXIT_CRITICAL\s*\(")
+    for enter in enter_re.finditer(text):
+        open_paren = enter.end() - 1
+        close_paren = _match_delimiter(text, open_paren, "(", ")")
+        if close_paren < 0:
+            continue
+        semi = text.find(";", close_paren)
+        if semi < 0:
+            continue
+        entry_depth = text[: semi + 1].count("{") - text[: semi + 1].count("}")
+        end = None
+        pos = semi + 1
+        while True:
+            exit_match = exit_re.search(text, pos)
+            if exit_match is None:
+                break
+            exit_open = exit_match.end() - 1
+            exit_close = _match_delimiter(text, exit_open, "(", ")")
+            if exit_close < 0:
+                break
+            exit_semi = text.find(";", exit_close)
+            if exit_semi < 0:
+                break
+            exit_depth = (
+                text[: exit_match.start()].count("{")
+                - text[: exit_match.start()].count("}")
+            )
+            if exit_depth <= entry_depth:
+                end = exit_semi + 1
+                break
+            pos = exit_semi + 1
+        if end is None:
+            region = text[enter.start():]
+        else:
+            region = text[enter.start():end]
+        regions.append((enter.start(), end, region))
+    return regions
+
 def _c_function_definition_body(code, name):
     match = re.search(
         r"(?m)^(?:static\s+)?(?:[\w\*]+\s+)+" + re.escape(name) +
@@ -3415,7 +3464,7 @@ def check_board_flash_and_partition_invariants(root, errors):
         "# CONFIG_ESPTOOLPY_FLASHSIZE_4MB is not set",
         "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y",
         'CONFIG_ESPTOOLPY_FLASHSIZE="8MB"',
-        "CONFIG_TINYUSB_HID_COUNT=2",
+        "CONFIG_TINYUSB_HID_COUNT=3",
     ):
         if line not in sdkconfig_lines:
             errors.append(f"sdkconfig: missing {line!r}")
@@ -5782,6 +5831,461 @@ def check_password_restore_invariants(root, errors):
             errors.append(f"{path.name}: legacy v2 compatibility reintroduced")
 
 
+
+def check_fido_ctaphid_invariants(root, errors):
+    hid_dir = root / "components" / "hid_desc"
+    fido_dir = root / "components" / "fido"
+    hid_h_path = hid_dir / "include" / "hid_desc.h"
+    hid_c_path = hid_dir / "hid_desc.c"
+    hid_cmake_path = hid_dir / "CMakeLists.txt"
+    fido_h_path = fido_dir / "include" / "fido_ctaphid.h"
+    fido_c_path = fido_dir / "fido_ctaphid.c"
+    fido_usb_h_path = fido_dir / "include" / "fido_usb.h"
+    fido_usb_c_path = fido_dir / "fido_usb.c"
+    fido_cmake_path = fido_dir / "CMakeLists.txt"
+    main_c_path = root / "main" / "mk32_main.c"
+    main_cmake_path = root / "main" / "CMakeLists.txt"
+    test_c_path = root / "tests" / "test_fido_ctaphid.c"
+    test_usb_c_path = root / "tests" / "test_fido_usb.c"
+    makefile_path = root / "tests" / "Makefile"
+    required_paths = (
+        ("hid_desc.h", hid_h_path),
+        ("hid_desc.c", hid_c_path),
+        ("hid_desc/CMakeLists.txt", hid_cmake_path),
+        ("fido_ctaphid.h", fido_h_path),
+        ("fido_ctaphid.c", fido_c_path),
+        ("fido_usb.h", fido_usb_h_path),
+        ("fido_usb.c", fido_usb_c_path),
+        ("fido/CMakeLists.txt", fido_cmake_path),
+        ("main/mk32_main.c", main_c_path),
+        ("main/CMakeLists.txt", main_cmake_path),
+        ("test_fido_ctaphid.c", test_c_path),
+        ("test_fido_usb.c", test_usb_c_path),
+        ("tests/Makefile", makefile_path),
+    )
+    missing = False
+    for label, path in required_paths:
+        if not path.is_file():
+            errors.append(f"FIDO CTAPHID: missing {label}")
+            missing = True
+    if missing:
+        return
+
+    hid_h_raw = hid_h_path.read_text(encoding="utf-8")
+    hid_c_raw = hid_c_path.read_text(encoding="utf-8")
+    hid_h = strip_c(hid_h_raw)
+    hid_c = strip_c(hid_c_raw)
+    fido_h = strip_c(fido_h_path.read_text(encoding="utf-8"))
+    fido_c = strip_c(fido_c_path.read_text(encoding="utf-8"))
+    fido_usb_h = strip_c(fido_usb_h_path.read_text(encoding="utf-8"))
+    fido_usb_c = strip_c(fido_usb_c_path.read_text(encoding="utf-8"))
+
+    for pattern, description in (
+        (r"\bITF_NUM_BOOT_KB\s*=\s*0\b", "ITF_NUM_BOOT_KB=0"),
+        (r"\bITF_NUM_COMPOSITE\s*=\s*1\b", "ITF_NUM_COMPOSITE=1"),
+        (r"\bITF_NUM_FIDO\s*=\s*2\b", "ITF_NUM_FIDO=2"),
+        (r"\bITF_NUM_TOTAL\s*=\s*3\b", "ITF_NUM_TOTAL=3"),
+        (r"#\s*define\s+FIDO_EPSIZE\s+64u?\b", "FIDO_EPSIZE=64"),
+    ):
+        if not re.search(pattern, hid_h):
+            errors.append(f"hid_desc.h: missing {description}")
+
+    for pattern, description in (
+        (r"#\s*define\s+EPNUM_FIDO_OUT\s+0[xX]0*1\b", "EPNUM_FIDO_OUT=0x01"),
+        (r"#\s*define\s+EPNUM_FIDO_IN\s+0[xX]81\b", "EPNUM_FIDO_IN=0x81"),
+    ):
+        if not re.search(pattern, hid_c):
+            errors.append(f"hid_desc.c: missing {description}")
+
+    compact_hid = re.sub(r"\s+", " ", hid_c)
+    if not re.search(
+        r"\bTUSB_DESC_TOTAL_LEN\s*=\s*TUD_CONFIG_DESC_LEN\s*\+\s*"
+        r"TUD_HID_DESC_LEN\s*\*\s*2\s*\+\s*TUD_HID_INOUT_DESC_LEN\b",
+        compact_hid,
+    ):
+        errors.append(
+            "hid_desc.c: TUSB_DESC_TOTAL_LEN must include TUD_HID_INOUT_DESC_LEN"
+        )
+    if not re.search(
+        r"_Static_assert\s*\(\s*TUSB_DESC_TOTAL_LEN\s*==\s*91\b", hid_c
+    ):
+        errors.append("hid_desc.c: missing 91-byte configuration descriptor assert")
+
+    expected_fido_desc = [
+        0x06, 0xD0, 0xF1, 0x09, 0x01, 0xA1, 0x01, 0x09, 0x20,
+        0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x40,
+        0x81, 0x02, 0x09, 0x21, 0x15, 0x00, 0x26, 0xFF, 0x00,
+        0x75, 0x08, 0x95, 0x40, 0x91, 0x02, 0xC0,
+    ]
+    desc_match = re.search(r"\bdesc_fido_report\s*\[\s*\]\s*=\s*\{([^}]*)\}", hid_c)
+    if desc_match is None:
+        errors.append("hid_desc.c: missing literal desc_fido_report")
+    else:
+        raw_bytes = re.findall(r"0x[0-9A-Fa-f]+|\b\d+\b", desc_match.group(1))
+        actual = []
+        for token in raw_bytes:
+            try:
+                actual.append(int(token, 0))
+            except ValueError:
+                errors.append(f"hid_desc.c: invalid FIDO report byte {token!r}")
+        if actual != expected_fido_desc:
+            errors.append(
+                "hid_desc.c: desc_fido_report must match the 34-byte 0xF1D0/0x01 "
+                "64-byte IN/OUT descriptor"
+            )
+
+    if not re.search(
+        r"TUD_HID_INOUT_DESCRIPTOR\s*\(\s*ITF_NUM_FIDO\s*,[\s\S]*?"
+        r"EPNUM_FIDO_OUT\s*,\s*EPNUM_FIDO_IN\s*,\s*FIDO_EPSIZE\s*,\s*1\s*\)",
+        hid_c,
+    ):
+        errors.append(
+            "hid_desc.c: FIDO interface must use TUD_HID_INOUT_DESCRIPTOR with "
+            "EPNUM_FIDO_OUT/EPNUM_FIDO_IN/FIDO_EPSIZE/interval 1"
+        )
+
+    report_body = _c_function_body(hid_c, "tud_hid_descriptor_report_cb")
+    if report_body is None:
+        errors.append("hid_desc.c: missing tud_hid_descriptor_report_cb")
+    else:
+        for token in (
+            "ITF_NUM_BOOT_KB", "desc_boot_report",
+            "ITF_NUM_COMPOSITE", "desc_hid_report",
+            "ITF_NUM_FIDO", "desc_fido_report",
+        ):
+            if token not in report_body:
+                errors.append(
+                    f"hid_desc.c: tud_hid_descriptor_report_cb missing {token}"
+                )
+        default_match = re.search(
+            r"\bdefault\s*:\s*return\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", report_body
+        )
+        if default_match is None:
+            errors.append("hid_desc.c: report callback needs a safe default branch")
+        elif default_match.group(1) == "desc_fido_report":
+            errors.append("hid_desc.c: unknown HID instance must not return desc_fido_report")
+
+    set_report_body = _c_function_body(hid_c, "tud_hid_set_report_cb")
+    if set_report_body is None:
+        errors.append("hid_desc.c: missing tud_hid_set_report_cb")
+    else:
+        if "fido_usb_receive" not in set_report_body:
+            errors.append("hid_desc.c: FIDO OUT path must call fido_usb_receive")
+        fido_blocks = [
+            block
+            for block in _find_if_blocks(set_report_body)
+            if "ITF_NUM_FIDO" in block["cond"]
+            and "fido_usb_receive" in block["then_body"]
+        ]
+        if not fido_blocks:
+            errors.append(
+                "hid_desc.c: FIDO OUT routing must be guarded by instance == ITF_NUM_FIDO"
+            )
+        else:
+            block = fido_blocks[0]
+            if "return" not in block["then_body"]:
+                errors.append("hid_desc.c: FIDO OUT branch must return before LED handling")
+            caps_pos = set_report_body.find("caps_on")
+            if caps_pos >= 0 and caps_pos < block["then_start"]:
+                errors.append(
+                    "hid_desc.c: FIDO OUT branch must run before keyboard LED handling"
+                )
+        if "caps_on" not in set_report_body or "KEYBOARD_LED_CAPSLOCK" not in set_report_body:
+            errors.append("hid_desc.c: keyboard LED handling must remain for interfaces 0/1")
+
+    protocol_body = _c_function_body(hid_c, "tud_hid_set_protocol_cb")
+    if protocol_body is None:
+        errors.append("hid_desc.c: missing tud_hid_set_protocol_cb")
+    else:
+        guard = re.search(
+            r"if\s*\(([^)]*ITF_NUM_BOOT_KB[^)]*ITF_NUM_COMPOSITE[^)]*)\)\s*"
+            r"\{\s*return\s*;\s*\}",
+            protocol_body,
+        )
+        assign_pos = protocol_body.find("keyboard_protocol =")
+        if guard is None:
+            errors.append(
+                "hid_desc.c: tud_hid_set_protocol_cb must guard keyboard interfaces 0/1"
+            )
+        elif assign_pos < 0 or assign_pos < guard.start():
+            errors.append(
+                "hid_desc.c: keyboard_protocol update must follow the interface guard"
+            )
+
+    complete_body = _c_function_body(hid_c, "tud_hid_report_complete_cb")
+    if complete_body is None:
+        errors.append("hid_desc.c: missing tud_hid_report_complete_cb")
+    elif "ITF_NUM_FIDO" not in complete_body or not re.search(
+        r"fido_usb_tx_(?:complete|pump)\s*\(", complete_body
+    ):
+        errors.append(
+            "hid_desc.c: FIDO IN completion must call the transport TX pump"
+        )
+
+    failed_body = _c_function_body(hid_c, "tud_hid_report_failed_cb")
+    if failed_body is None or "ITF_NUM_FIDO" not in failed_body or \
+       "fido_usb_tx_failed" not in failed_body:
+        errors.append("hid_desc.c: missing FIDO IN failure callback wiring")
+
+    for cb in ("tud_umount_cb", "tud_suspend_cb", "tud_resume_cb"):
+        body = _c_function_body(hid_c, cb)
+        if body is None:
+            errors.append(f"hid_desc.c: missing {cb}")
+        elif "fido_usb_reset" not in body:
+            errors.append(f"hid_desc.c: {cb} must reset/cancel CTAPHID state")
+    mount_body = _c_function_body(hid_c, "tud_mount_cb")
+    if mount_body is not None and "fido_usb_reset" not in mount_body:
+        errors.append("hid_desc.c: tud_mount_cb must reset CTAPHID state")
+
+    for pattern, description in (
+        (r"#\s*define\s+FIDO_CTAPHID_PACKET_SIZE\s+64u?\b", "64-byte packet size"),
+        (r"#\s*define\s+FIDO_CTAPHID_MAX_MESSAGE_SIZE\s+7609u?\b", "7609-byte max message"),
+        (r"#\s*define\s+FIDO_CTAPHID_CHANNEL_TIMEOUT_MS\s+500u?\b", "500 ms timeout"),
+        (r"#\s*define\s+FIDO_CTAPHID_MAX_CHANNELS\s+4u?\b", "4 channel slots"),
+        (r"#\s*define\s+FIDO_CTAPHID_MAX_RESPONSE_PACKETS\s+129u?\b",
+         "129 maximum response frames"),
+        (r"#\s*define\s+FIDO_CTAPHID_STATUS_PROCESSING\s+1u?\b",
+         "KEEPALIVE processing status 1"),
+        (r"#\s*define\s+FIDO_CTAPHID_STATUS_UP_NEEDED\s+2u?\b",
+         "KEEPALIVE up-needed status 2"),
+    ):
+        if not re.search(pattern, fido_h):
+            errors.append(f"fido_ctaphid.h: missing {description}")
+    if re.search(r"#\s*define\s+FIDO_CTAPHID_STATUS_PROCESSING\s+0u?\b", fido_h) or \
+       re.search(r"#\s*define\s+FIDO_CTAPHID_STATUS_UP_NEEDED\s+1u?\b", fido_h):
+        errors.append("fido_ctaphid.h: KEEPALIVE statuses must be 1/2 per CTAP 2.x")
+
+    for token in ("fido_ctaphid_claim_dispatch", "fido_ctaphid_complete_dispatch",
+                  "fido_ctaphid_zeroize_dispatch_buffers", "fido_ctaphid_release_dispatch"):
+        if token not in fido_h or token not in fido_c:
+            errors.append(f"fido_ctaphid: missing deferred dispatch API {token}")
+    for token in ("fido_ctaphid_claim_dispatch", "fido_ctaphid_complete_dispatch",
+                  "fido_ctaphid_zeroize_dispatch_buffers", "fido_ctaphid_release_dispatch"):
+        if token not in fido_usb_c:
+            errors.append(f"fido_usb.c: glue must use deferred dispatch API {token}")
+
+    for label, raw_code in (
+        ("fido_ctaphid.h", fido_h_path.read_text(encoding="utf-8")),
+        ("fido_ctaphid.c", fido_c_path.read_text(encoding="utf-8")),
+    ):
+        for inc in re.findall(r"#\s*include\s*[<\"]([^>\"]+)[>\"]", raw_code):
+            lower = inc.lower()
+            if any(
+                forbidden in lower
+                for forbidden in (
+                    "tinyusb", "tusb.h", "esp_", "freertos", "sdkconfig",
+                    "hal_", "soc/", "driver/",
+                )
+            ):
+                errors.append(
+                    f"{label}: pure engine must not include TinyUSB/ESP-IDF header {inc!r}"
+                )
+
+    forbidden_fido = re.compile(
+        r"\b(?:u2f|ctap1|ctap2|credentials?|attest\w*|private_key|nvs_\w*)\b",
+        re.IGNORECASE,
+    )
+    for path in sorted(fido_dir.rglob("*")):
+        if path.suffix not in (".c", ".h"):
+            continue
+        raw_code = path.read_text(encoding="utf-8")
+        if forbidden_fido.search(strip_c(raw_code)):
+            errors.append(
+                f"{path.relative_to(root)}: must not contain U2F/CTAP credential "
+                "logic symbols"
+            )
+
+    if not re.search(r"\bFIDO_USB_HID_INTERFACE\s+2u?\b", fido_usb_h):
+        errors.append("fido_usb.h: FIDO_USB_HID_INTERFACE must be 2")
+    if not re.search(r"#\s*define\s+FIDO_USB_RX_QUEUE_REPORTS\s+32u?\b", fido_usb_h):
+        errors.append("fido_usb.h: bounded OUT-report ring must be 32 reports")
+    for token in ("tud_hid_n_ready", "tud_hid_n_report", "fido_ctaphid_tx_peek",
+                  "fido_ctaphid_tx_pop", "fido_ctaphid_tx_head_token",
+                  "fido_usb_tx_failed", "s_rxq", "s_tx_event",
+                  "FIDO_USB_RX_QUEUE_REPORTS"):
+        if token not in fido_usb_c:
+            errors.append(f"fido_usb.c: missing {token} in TX pump/queue glue")
+
+    # Critical sections may contain only bounded flag/index updates and at most
+    # 64-byte packet copies. Engine/RNG/TinyUSB/OSAL/loop/multi-KB operations
+    # must all run in task context outside critical sections.
+    critical_regions = _critical_regions(fido_usb_c)
+    if len(critical_regions) < 5:
+        errors.append("fido_usb.c: expected multiple short critical sections")
+    allowed_critical_calls = {
+        "portENTER_CRITICAL", "portEXIT_CRITICAL", "memcpy", "if",
+    }
+    forbidden_critical = (
+        r"\bfido_ctaphid_\w+", r"\besp_\w+", r"\btud_\w+",
+        r"\bxTask\w+", r"\bvTask\w+", r"\bdispatch\.handler\b",
+        r"\bdispatch\.handler_ctx\b", r"\bhandler\s*\(",
+        r"\bmemset\b", r"\bmemmove\b", r"\bstr[a-z]+\b",
+        r"\b(?:malloc|calloc|realloc|free)\b", r"\bprintf\b", r"\bsnprintf\b",
+        r"\bportMAX_DELAY\b", r"\bpdMS_TO_TICKS\b", r"\bwhile\b",
+        r"\bfor\b", r"\bdo\b", r"\bsizeof\b", r"\bESP_\w+",
+    )
+    for _start, end, critical_body in critical_regions:
+        if end is None:
+            errors.append("fido_usb.c: portENTER_CRITICAL without matching exit")
+            continue
+        for call_name in re.findall(r"\b([A-Za-z_]\w*)\s*\(", critical_body):
+            if call_name not in allowed_critical_calls:
+                errors.append(
+                    "fido_usb.c: critical section must not call "
+                    f"{call_name} (only flag/index updates and bounded memcpy)"
+                )
+        for pattern in forbidden_critical:
+            if re.search(pattern, critical_body):
+                errors.append(
+                    "fido_usb.c: critical section contains forbidden heavy/"
+                    f"engine/TinyUSB/RNG/loop operation matching {pattern}"
+                )
+        for memcpy_match in re.finditer(r"\bmemcpy\s*\(", critical_body):
+            open_paren = memcpy_match.end() - 1
+            close_paren = _match_delimiter(critical_body, open_paren, "(", ")")
+            args = critical_body[open_paren + 1:close_paren] if close_paren >= 0 else ""
+            if not re.search(r"FIDO_CTAPHID_PACKET_SIZE\b|\b64u?\b", args):
+                errors.append(
+                    "fido_usb.c: critical-section memcpy must copy a bounded "
+                    "64-byte packet only"
+                )
+
+    receive_body = _c_function_body(fido_usb_c, "fido_usb_receive")
+    if receive_body is None:
+        errors.append("fido_usb.c: missing fido_usb_receive")
+    else:
+        if "s_rxq" not in receive_body or "memcpy" not in receive_body:
+            errors.append("fido_usb.c: fido_usb_receive must only queue the 64B report")
+        for forbidden in ("fido_ctaphid_", "esp_", "tud_", "handler", "dispatch"):
+            if forbidden in receive_body:
+                errors.append(
+                    f"fido_usb.c: fido_usb_receive must not call/process {forbidden}"
+                )
+
+    tick_body = _c_function_body(fido_usb_c, "fido_usb_tick")
+    if tick_body is None:
+        errors.append("fido_usb.c: missing fido_usb_tick")
+    else:
+        for marker in ("fido_usb_service_reset(", "fido_usb_drain_reports(",
+                       "fido_usb_service_dispatch(", "fido_usb_pump(",
+                       "fido_ctaphid_tick("):
+            if marker not in tick_body:
+                errors.append(f"fido_usb.c: fido_usb_tick missing {marker}")
+
+    drain_body = _c_function_body(fido_usb_c, "fido_usb_drain_reports")
+    if drain_body is None or "fido_ctaphid_handle_packet(" not in drain_body:
+        errors.append("fido_usb.c: main-loop drain must call fido_ctaphid_handle_packet")
+
+    for cb in ("fido_usb_tx_complete", "fido_usb_tx_failed", "fido_usb_reset"):
+        cb_body = _c_function_body(fido_usb_c, cb)
+        if cb_body is None:
+            errors.append(f"fido_usb.c: missing callback {cb}")
+            continue
+        for forbidden in ("fido_ctaphid_", "tud_", "esp_", "handler", "dispatch"):
+            if forbidden in cb_body:
+                errors.append(
+                    f"fido_usb.c: callback {cb} must only set short-protected flags"
+                )
+
+    for required in ("tud_ready", "tud_mounted", "tud_hid_n_ready", "tud_hid_n_report"):
+        if required not in fido_usb_c:
+            errors.append(f"fido_usb.c: missing {required} in task-context pump")
+    if "portENTER_CRITICAL" in fido_usb_c and "fido_usb_pump(" not in fido_usb_c:
+        errors.append("fido_usb.c: missing serialized task-context TX pump")
+    failed_body = _c_function_body(hid_c, "tud_hid_report_failed_cb")
+    if failed_body is not None and ("HID_REPORT_TYPE_INPUT" not in failed_body or
+                                    "fido_usb_tx_failed" not in failed_body):
+        errors.append(
+            "hid_desc.c: tud_hid_report_failed_cb must route only FIDO INPUT failures"
+        )
+    if not re.search(
+        r"_Static_assert\s*\(\s*CFG_TUD_HID_EP_BUFSIZE\s*>=\s*"
+        r"(?:FIDO_CTAPHID_PACKET_SIZE|64u?)\b",
+        fido_usb_c,
+    ):
+        errors.append("fido_usb.c: missing CFG_TUD_HID_EP_BUFSIZE >= 64 assert")
+    if not re.search(
+        r"_Static_assert\s*\(\s*TUD_HID_INOUT_DESC_LEN\s*==\s*32u?\b", fido_usb_c
+    ):
+        errors.append("fido_usb.c: missing TUD_HID_INOUT_DESC_LEN == 32 assert")
+
+    hid_cmake = hid_cmake_path.read_text(encoding="utf-8")
+    if not re.search(r"\bREQUIRES\b[^\n]*\bfido\b", hid_cmake):
+        errors.append("hid_desc/CMakeLists.txt: must depend on fido")
+    fido_cmake = fido_cmake_path.read_text(encoding="utf-8")
+    if "fido_ctaphid.c" not in fido_cmake or "fido_usb.c" not in fido_cmake:
+        errors.append("fido/CMakeLists.txt: must build both fido_ctaphid.c and fido_usb.c")
+    if re.search(r"\bhid_desc\b", strip_c(fido_cmake)):
+        errors.append("fido/CMakeLists.txt: must not depend on hid_desc (circular)")
+    main_cmake = main_cmake_path.read_text(encoding="utf-8")
+    if not re.search(r"\bREQUIRES\b[^\n]*\bfido\b", main_cmake):
+        errors.append("main/CMakeLists.txt: must depend on fido")
+
+    main_code = strip_c(main_c_path.read_text(encoding="utf-8"))
+    if "fido_usb_tick" not in main_code:
+        errors.append("mk32_main.c: main loop must call fido_usb_tick for timeout")
+
+    makefile_raw = makefile_path.read_text(encoding="utf-8")
+    if not re.search(r"^test_fido_ctaphid\s*:", makefile_raw, re.MULTILINE):
+        errors.append("tests/Makefile: missing test_fido_ctaphid build target")
+    if "./test_fido_ctaphid" not in makefile_raw:
+        errors.append("tests/Makefile: test_fido_ctaphid must run under make test")
+    test_bins_match = re.search(
+        r"TEST_BINS\s*=[\s\S]*?(?=\nMBEDTLS_HOST_OK\b)", makefile_raw
+    )
+    if test_bins_match is None or "test_fido_ctaphid" not in test_bins_match.group(0):
+        errors.append("tests/Makefile: test_fido_ctaphid missing from TEST_BINS")
+    if not test_c_path.is_file():
+        errors.append("tests/test_fido_ctaphid.c: missing host CTAPHID test suite")
+    if not re.search(r"^test_fido_usb\s*:", makefile_raw, re.MULTILINE):
+        errors.append("tests/Makefile: missing test_fido_usb build target")
+    if "./test_fido_usb" not in makefile_raw:
+        errors.append("tests/Makefile: test_fido_usb must run under make test")
+    if test_bins_match is None or "test_fido_usb" not in test_bins_match.group(0):
+        errors.append("tests/Makefile: test_fido_usb missing from TEST_BINS")
+    if not test_usb_c_path.is_file():
+        errors.append("tests/test_fido_usb.c: missing host glue test suite")
+    else:
+        usb_test = strip_c(test_usb_c_path.read_text(encoding="utf-8"))
+        for stub_name in ("esp_fill_random", "tud_ready", "tud_mounted",
+                          "tud_hid_n_ready", "tud_hid_n_report"):
+            stub_body = _c_function_body(usb_test, stub_name)
+            if stub_body is None or "CHECK(s_critical_depth == 0)" not in stub_body:
+                errors.append(
+                    f"tests/test_fido_usb.c: {stub_name} stub must assert "
+                    "s_critical_depth == 0"
+                )
+        if "__wrap_fido_ctaphid_handle_packet" not in usb_test:
+            errors.append(
+                "tests/test_fido_usb.c: missing engine handle_packet depth wrapper"
+            )
+        if "FIDO_USB_RX_QUEUE_REPORTS + 1u" not in usb_test:
+            errors.append(
+                "tests/test_fido_usb.c: missing OUT-report ring overflow test"
+            )
+        if "--wrap=fido_ctaphid_handle_packet" not in makefile_raw:
+            errors.append(
+                "tests/Makefile: test_fido_usb must link the engine depth wrapper"
+            )
+    for name in ("README.md", "README_CN.md"):
+        doc_path = root / name
+        if not doc_path.is_file():
+            errors.append(f"FIDO CTAPHID: missing {name}")
+            continue
+        doc = doc_path.read_text(encoding="utf-8")
+        if "status `1`" not in doc or "status `2`" not in doc:
+            errors.append(f"{name}: KEEPALIVE statuses must be documented as 1/2")
+        if "135" not in doc or "129" not in doc:
+            errors.append(f"{name}: TX queue/max response frame counts must be 135/129")
+        if "136" in doc:
+            errors.append(f"{name}: stale 136-packet TX queue count still documented")
+        if "CANCEL" not in doc:
+            errors.append(f"{name}: CANCEL semantics must be documented")
+        if "32" not in doc or "5 ms" not in doc:
+            errors.append(
+                f"{name}: 32-report main-loop queue and 5 ms tick latency must be documented"
+            )
+
 def main():
     root = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else (
         pathlib.Path(__file__).resolve().parent.parent
@@ -5833,6 +6337,7 @@ def main():
     check_password_menu_cleanup_invariants(root, errors)
     check_password_icon_invariants(root, errors)
     check_fido_ui_invariants(root, errors)
+    check_fido_ctaphid_invariants(root, errors)
     check_board_flash_and_partition_invariants(root, errors)
     check_ble_connection_limit_config(root, errors)
     check_ble_device_connection_capacity(root, errors)
@@ -5859,7 +6364,8 @@ def main():
         "8MB flash defaults and 8MB dual-OTA partition layout (0x3f0000 slots, aligned, non-overlapping) hold; "
         "BLE 6-connection ACL/MAX_ACT=8/EFF=8/SMP_MAX_BONDS=15 config and legacy BTDM max-connection removal hold; "
         "ble_device connection wrappers scale from CONFIG_BT_ACL_CONNECTIONS without hard-coded 4-connection limits; "
-        "Security Key menu/capability gating, prompt/reset suppression, 30s/10s timeouts and input-capture invariants hold"
+        "Security Key menu/capability gating, prompt/reset suppression, 30s/10s timeouts and input-capture invariants hold; "
+        "FIDO HID interface/descriptor/EP routing, CTAPHID pure-engine boundaries, deferred task-context dispatch, single-owner main-loop engine processing outside short critical sections, 32-report OUT ring, TX retry/head token, bounded queue/timeout wiring and host tests hold"
     )
     return 0
 
