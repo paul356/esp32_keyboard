@@ -29,6 +29,7 @@
 #include "keyboard_gui_internal.h"
 #include "menu_enter_feedback.h"
 #include "menu_icons.h"
+#include "fido_ui.h"
 
 static const char *TAG = "menu_state";
 
@@ -77,7 +78,7 @@ bool menu_state_init(void)
 
 bool menu_state_accept_keys(void)
 {
-    return s_menu_context.menu_active;
+    return s_menu_context.menu_active || fido_ui_prompt_is_active();
 }
 
 bool menu_state_process_event(input_event_e event, unsigned char ch)
@@ -87,6 +88,21 @@ bool menu_state_process_event(input_event_e event, unsigned char ch)
 
     ESP_LOGI(TAG, "Processing event %d in menu item: %s", event,
              s_menu_context.current_menu ? s_menu_context.current_menu->text : "NULL");
+
+    /* A modal FIDO confirmation prompt owns all local input before menu
+     * navigation/actions: Esc cancels the prompt without navigating, Enter
+     * confirms without firing menu Enter feedback, encoder/arrows ignored. */
+    if (fido_ui_prompt_is_active()) {
+        return fido_ui_prompt_handle_input(event, ch);
+    }
+    /* Dismiss the prompt's brief result banner on the next menu event so it
+     * never lingers or feeds that event to the menu underneath. */
+    if (fido_ui_prompt_dismiss_feedback_pending()) {
+        fido_ui_prompt_dismiss_feedback();
+        if (event != INPUT_EVENT_TIMEOUT) {
+            return true;
+        }
+    }
 
     if (!s_menu_context.current_menu) {
         return false;
@@ -586,6 +602,22 @@ static void menu_setup_tree(void)
     menu_item_add_child(s_menu_context.root_menu, games_menu);
     menu_item_add_child(s_menu_context.root_menu, passwords_menu);
     menu_item_add_child(s_menu_context.root_menu, about);
+
+    /* Security Key (FIDO/U2F/SSH) menu. Without a registered backend the
+     * screens explicitly report Unsupported; PIN Settings is created only
+     * when the backend reports CTAP2 + clientPIN capability at setup time. */
+    struct menu_item *security_menu = menu_item_create("Security Key", &keyboard_lock_icon, keyboard_gui_prepare_nonleaf_item, keyboard_gui_post_nonleaf_item, NULL, NULL);
+    struct menu_item *fido_status = menu_item_create("Status", &info_icon, keyboard_gui_fido_prepare_status, keyboard_gui_fido_post_status, NULL, NULL);
+    struct menu_item *fido_toggle = menu_item_create("Enable / Disable", &switch_icon, keyboard_gui_fido_prepare_toggle, keyboard_gui_fido_post_toggle, NULL, keyboard_gui_fido_toggle_action);
+    struct menu_item *fido_reset = menu_item_create("Reset Credentials", &keyboard_meter_reset_icon, keyboard_gui_fido_prepare_reset, keyboard_gui_fido_post_reset, NULL, keyboard_gui_fido_reset_action);
+    menu_item_add_child(security_menu, fido_status);
+    menu_item_add_child(security_menu, fido_toggle);
+    menu_item_add_child(security_menu, fido_reset);
+    if (fido_ui_pin_settings_available()) {
+        struct menu_item *fido_pin = menu_item_create("PIN Settings", &switch_icon, keyboard_gui_fido_prepare_pin, keyboard_gui_fido_post_pin, NULL, NULL);
+        menu_item_add_child(security_menu, fido_pin);
+    }
+    menu_item_add_child(s_menu_context.root_menu, security_menu);
 
     // Create keyboard mode submenu items
     struct menu_item *keyboard_reset_meter = menu_item_create("Reset Meter", &keyboard_meter_reset_icon, keyboard_gui_prepare_reset_meter, keyboard_gui_post_reset_meter, NULL, keyboard_gui_reset_meter_action);

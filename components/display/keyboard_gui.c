@@ -39,6 +39,8 @@
 #include "gui_refresh_scheduler.h"
 #include "menu_enter_feedback.h"
 #include "function_key.h"
+#include "action.h"
+#include "fido_ui.h"
 
 #define UPDATE_LVGL_PERIOD_MS  250  // Update LVGL every second
 
@@ -154,6 +156,8 @@ static esp_err_t start_gui_routine_task(void)
 
     ESP_RETURN_ON_ERROR(drv_loop_register_handler(KEYBOARD_GUI_EVENTS, OPEN_PASSWORD_PICKER_EVENT, open_password_picker_event_handler, NULL), TAG, "Failed to register open password picker event handler");
 
+    ESP_RETURN_ON_ERROR(keyboard_gui_fido_init(), TAG, "Failed to initialize FIDO prompt handler");
+
     const esp_timer_create_args_t update_timer_args = {
         .callback = &update_lvgl_timer_func,
         .name = "update_lvgl_timer"
@@ -208,6 +212,9 @@ void keyboard_gui_update(void)
     if (!s_gui_initialized) {
         return;
     }
+
+    // Poll FIDO prompt/reset-confirmation timers and prompt outcome feedback.
+    fido_ui_poll();
 
     // Poll async password output result and pause menu timeout while typing.
     keyboard_gui_passwords_poll();
@@ -332,6 +339,15 @@ bool keyboard_gui_handle_key_input(uint8_t mods, uint8_t *scan_code, int code_le
 void keyboard_gui_set_input_bypass(bool bypass)
 {
     s_input_bypass_owner = bypass ? (void *)xTaskGetCurrentTaskHandle() : NULL;
+}
+
+void keyboard_gui_release_held_keys(void)
+{
+    /* Bypass menu/prompt capture only for this zero report so any key held
+     * before the modal prompt stops repeating on the host. */
+    keyboard_gui_set_input_bypass(true);
+    clear_keyboard();
+    keyboard_gui_set_input_bypass(false);
 }
 
 esp_err_t keyboard_gui_post_input_event_isr(input_event_e event, char keycode)

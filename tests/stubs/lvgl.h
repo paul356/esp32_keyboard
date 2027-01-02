@@ -129,5 +129,6 @@ void lv_timer_resume(lv_timer_t *timer);
 void lv_timer_reset(lv_timer_t *timer);
 void lv_timer_set_period(lv_timer_t *timer, uint32_t period);
 void *lv_timer_get_user_data(lv_timer_t *timer);
+void lv_timer_handler(void);
 
 #endif

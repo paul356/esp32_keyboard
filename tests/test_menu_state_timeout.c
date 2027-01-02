@@ -388,6 +388,33 @@ bool keyboard_gui_passwords_handle_escape(void *user_ctx)
         return true;                                                          \
     }
 
+
+bool fido_ui_prompt_is_active(void)
+{
+    return false;
+}
+
+bool fido_ui_prompt_handle_input(input_event_e event, char ch)
+{
+    (void)event;
+    (void)ch;
+    return false;
+}
+
+void fido_ui_prompt_dismiss_feedback(void)
+{
+}
+
+bool fido_ui_prompt_dismiss_feedback_pending(void)
+{
+    return false;
+}
+
+bool fido_ui_pin_settings_available(void)
+{
+    return false;
+}
+
 STUB_PREPARE(keyboard_gui_prepare_keyboard_info)
 STUB_PREPARE(keyboard_gui_post_keyboard_info)
 STUB_PREPARE(keyboard_gui_prepare_nonleaf_item)
@@ -426,6 +453,17 @@ STUB_INPUT(keyboard_gui_snake_handle_input)
 STUB_ACTION(keyboard_gui_snake_action)
 STUB_PREPARE(keyboard_gui_prepare_about)
 STUB_PREPARE(keyboard_gui_post_about)
+
+STUB_PREPARE(keyboard_gui_fido_prepare_status)
+STUB_PREPARE(keyboard_gui_fido_post_status)
+STUB_PREPARE(keyboard_gui_fido_prepare_toggle)
+STUB_PREPARE(keyboard_gui_fido_post_toggle)
+STUB_ACTION(keyboard_gui_fido_toggle_action)
+STUB_PREPARE(keyboard_gui_fido_prepare_reset)
+STUB_PREPARE(keyboard_gui_fido_post_reset)
+STUB_ACTION(keyboard_gui_fido_reset_action)
+STUB_PREPARE(keyboard_gui_fido_prepare_pin)
+STUB_PREPARE(keyboard_gui_fido_post_pin)
 STUB_PREPARE(keyboard_gui_prepare_passwords_add)
 STUB_PREPARE(keyboard_gui_prepare_passwords_delete)
 
@@ -453,6 +491,7 @@ STUB_ICON(bluetooth_target)
 STUB_ICON(led_pattern_icon)
 STUB_ICON(wifi_setting_icon)
 STUB_ICON(keyboard_meter_icon)
+STUB_ICON(keyboard_lock_icon)
 STUB_ICON(keyboard_meter_reset_icon)
 STUB_ICON(password_icon)
 STUB_ICON(password_add_icon)

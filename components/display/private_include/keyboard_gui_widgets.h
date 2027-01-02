@@ -355,6 +355,20 @@ esp_err_t keyboard_gui_post_about(struct menu_item *self);
 esp_err_t keyboard_gui_prepare_passwords_add(struct menu_item *self);
 esp_err_t keyboard_gui_prepare_passwords_input(struct menu_item *self);
 esp_err_t keyboard_gui_prepare_passwords_delete(struct menu_item *self);
+
+/**
+ * @brief Security Key (FIDO/SSH) menu item callbacks.
+ */
+esp_err_t keyboard_gui_fido_prepare_status(struct menu_item *self);
+esp_err_t keyboard_gui_fido_post_status(struct menu_item *self);
+esp_err_t keyboard_gui_fido_prepare_toggle(struct menu_item *self);
+esp_err_t keyboard_gui_fido_post_toggle(struct menu_item *self);
+esp_err_t keyboard_gui_fido_toggle_action(void *user_ctx);
+esp_err_t keyboard_gui_fido_prepare_reset(struct menu_item *self);
+esp_err_t keyboard_gui_fido_post_reset(struct menu_item *self);
+esp_err_t keyboard_gui_fido_reset_action(void *user_ctx);
+esp_err_t keyboard_gui_fido_prepare_pin(struct menu_item *self);
+esp_err_t keyboard_gui_fido_post_pin(struct menu_item *self);
 esp_err_t keyboard_gui_passwords_prepare_picker(struct menu_item *self);
 esp_err_t keyboard_gui_post_passwords(struct menu_item *self);
 
