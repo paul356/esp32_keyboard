@@ -910,6 +910,11 @@ static void test_select_parser(void)
     CHECK(sel.kind == PM_BACKUP_KIND_NAME_LIST && sel.offset == 0xFFFFu &&
           sel.name_len == 0);
 
+    uint8_t ok3[4] = { PM_BACKUP_KIND_REVISION, 0x34, 0x12, 0 };
+    CHECK(pm_backup_parse_select(ok3, sizeof(ok3), &sel) == PM_OK);
+    CHECK(sel.kind == PM_BACKUP_KIND_REVISION && sel.offset == 0x1234u &&
+          sel.name_len == 0 && sel.name[0] == '\0');
+
     uint8_t ok2[7] = { PM_BACKUP_KIND_RECORD, 0x34, 0x12, 3, 'A', ' ', 'B' };
     CHECK(pm_backup_parse_select(ok2, sizeof(ok2), &sel) == PM_OK);
     CHECK(sel.kind == PM_BACKUP_KIND_RECORD && sel.offset == 0x1234u &&
@@ -944,9 +949,13 @@ static void test_select_parser(void)
     CHECK(pm_backup_parse_select(bad_kind0_name_len, 4, &sel) == PM_ERR_INVALID_ARG);
     uint8_t bad_kind1_name_len[4] = { 1, 0, 0, 1 };
     CHECK(pm_backup_parse_select(bad_kind1_name_len, 4, &sel) == PM_ERR_INVALID_ARG);
+    uint8_t bad_kind3_name_len[4] = { PM_BACKUP_KIND_REVISION, 0, 0, 1 };
+    CHECK(pm_backup_parse_select(bad_kind3_name_len, 4, &sel) == PM_ERR_INVALID_ARG);
+    uint8_t six3[6] = { PM_BACKUP_KIND_REVISION, 0, 0, 0, 'a', 'b' };
+    CHECK(pm_backup_parse_select(six3, 6, &sel) == PM_ERR_INVALID_ARG);
     uint8_t five[5] = { 0, 0, 0, 0, 0 };
     CHECK(pm_backup_parse_select(five, 5, &sel) == PM_ERR_INVALID_ARG);
-    uint8_t bad_kind[4] = { 3, 0, 0, 0 };
+    uint8_t bad_kind[4] = { 4, 0, 0, 0 };
     CHECK(pm_backup_parse_select(bad_kind, 4, &sel) == PM_ERR_INVALID_ARG);
     uint8_t bad_kind_ff[4] = { 255, 0, 0, 0 };
     CHECK(pm_backup_parse_select(bad_kind_ff, 4, &sel) == PM_ERR_INVALID_ARG);
@@ -1338,12 +1347,29 @@ static void test_session_fail_closed_and_independence(void)
     /* Invalid kind/name clears a prior valid selection (fail closed). */
     CHECK(pm_backup_select(&vault, &session, PM_BACKUP_KIND_META, 0, NULL, 0) == PM_OK);
     CHECK(!session_is_clear(&session));
-    CHECK(pm_backup_select(&vault, &session, 3, 0, NULL, 0) == PM_ERR_INVALID_ARG);
+    CHECK(pm_backup_select(&vault, &session, 4, 0, NULL, 0) == PM_ERR_INVALID_ARG);
     CHECK(session_is_clear(&session));
     uint8_t chunk[PM_BACKUP_MAX_BLOB_LEN];
     size_t chunk_len = 99;
     CHECK(pm_backup_read_chunk(&session, 22, chunk, sizeof(chunk), &chunk_len) == PM_OK);
     CHECK(chunk_len == 0);
+
+    /* Kind 3 revision works with no revision callback (reads as 0) and
+     * requires initialized metadata. */
+    CHECK(pm_backup_select(&vault, &session, PM_BACKUP_KIND_REVISION, 0, NULL, 0) == PM_OK);
+    CHECK(session.valid && session.kind == PM_BACKUP_KIND_REVISION &&
+          session.offset == 0 && session.data_len == PM_BACKUP_REVISION_LEN);
+    CHECK(pm_backup_read_chunk(&session, 4, chunk, sizeof(chunk), &chunk_len) == PM_OK);
+    CHECK(chunk_len == 4u);
+    for (size_t i = 0; i < chunk_len; i++) {
+        CHECK(chunk[i] == 0u);
+    }
+    CHECK(pm_backup_select(&vault, &session, PM_BACKUP_KIND_REVISION, 8, NULL, 0) == PM_OK);
+    CHECK(pm_backup_read_chunk(&session, 8, chunk, sizeof(chunk), &chunk_len) == PM_OK);
+    CHECK(chunk_len == 0u);
+    CHECK(pm_backup_select(&vault, &session, PM_BACKUP_KIND_REVISION, 9, NULL, 0) ==
+          PM_ERR_INVALID_ARG);
+    CHECK(session_is_clear(&session));
 
     CHECK(pm_backup_select(&vault, &session, PM_BACKUP_KIND_META, 0, "SiteOne", 7) ==
           PM_ERR_INVALID_ARG);
@@ -1415,6 +1441,9 @@ static void test_session_fail_closed_and_independence(void)
     CHECK(pm_backup_select(&vault, &session, PM_BACKUP_KIND_NAME_LIST, 0, NULL, 0) ==
           PM_ERR_NOT_INITIALIZED);
     CHECK(pm_backup_select(&vault, &session, PM_BACKUP_KIND_RECORD, 0, "SiteOne", 7) ==
+          PM_ERR_NOT_INITIALIZED);
+    CHECK(session_is_clear(&session));
+    CHECK(pm_backup_select(&vault, &session, PM_BACKUP_KIND_REVISION, 0, NULL, 0) ==
           PM_ERR_NOT_INITIALIZED);
     CHECK(session_is_clear(&session));
 

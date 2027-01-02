@@ -24,15 +24,18 @@ extern "C" {
 #define PM_BACKUP_KIND_META      0u
 #define PM_BACKUP_KIND_NAME_LIST 1u
 #define PM_BACKUP_KIND_RECORD    2u
+#define PM_BACKUP_KIND_REVISION  3u
+#define PM_BACKUP_REVISION_LEN   8u
 
 #define PM_BACKUP_MAX_BLOB_LEN \
     ((PM_RECORD_BLOB_MAX > PM_META_BLOB_LEN) ? PM_RECORD_BLOB_MAX : PM_META_BLOB_LEN)
 
 /* Parsed 0xE102 select frame:
  * [0]=kind, [1]=offset_lo, [2]=offset_hi, [3]=name_len, [4..]=name bytes.
- * kind 0 (raw meta) and 1 (name-list) require a 4-byte frame with
- * name_len=0. kind 2 (raw record) requires a valid trimmed 1..15-byte
- * non-reserved plaintext name and frame length 4+name_len (<= 19). */
+ * kind 0 (raw meta), 1 (name-list) and 3 (8-byte little-endian
+ * vault_revision) require a 4-byte frame with name_len=0. kind 2 (raw
+ * record) requires a valid trimmed 1..15-byte non-reserved plaintext name
+ * and frame length 4+name_len (<= 19). */
 typedef struct {
     uint8_t kind;
     uint16_t offset;
@@ -62,7 +65,7 @@ void pm_backup_session_init(pm_backup_session_t *session);
 void pm_backup_session_clear(pm_backup_session_t *session);
 
 /* Parse one 4..19-byte select frame. Rejects wrong length, unknown kind,
- * name bytes for kind 0/1, invalid/untrimmed/reserved names for kind 2. */
+ * name bytes for kinds 0/1/3, invalid/untrimmed/reserved names for kind 2. */
 pm_status_t pm_backup_parse_select(const uint8_t *payload, size_t len,
                                    pm_backup_select_t *out);
 
